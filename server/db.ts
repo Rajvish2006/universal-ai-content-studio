@@ -297,6 +297,15 @@ const MIGRATIONS: Migration[] = [
       ALTER TABLE content_projects ADD COLUMN production_brief_json TEXT NOT NULL DEFAULT '{}';
     `,
   },
+  {
+    version: 6,
+    name: 'subtitles_and_upload_captions',
+    sql: `
+      ALTER TABLE content_projects ADD COLUMN subtitle_path TEXT;
+      ALTER TABLE content_projects ADD COLUMN subtitle_style TEXT NOT NULL DEFAULT 'Bold';
+      ALTER TABLE content_projects ADD COLUMN caption_text TEXT NOT NULL DEFAULT '';
+    `,
+  },
 ];
 
 export function runMigrations(db: Database.Database): void {

@@ -54,3 +54,22 @@
 .danger-zone{border:1px solid #59262d;background:#1a1013}
 .danger-btn{background:#9b2c36;color:#fff;border:0;border-radius:7px;padding:8px 14px;font-size:11px;font-weight:600;cursor:pointer}
 .danger-btn:disabled{opacity:.45;cursor:not-allowed}
+
+.auth-field textarea,.panel textarea{border:1px solid #2b2e3a;background:#0b0d14;border-radius:7px;color:#ebebf2;padding:9px 11px;font-size:12px;font-family:inherit;outline:none;resize:vertical;line-height:1.45}
+.auth-field textarea:focus,.panel textarea:focus{border-color:#7d5ef2}
+
+.batch-list{display:grid;gap:12px;margin-top:12px}
+.batch-card{padding:14px;border-radius:10px;background:#0c0e15;border:1px solid #232735;display:grid;gap:10px}
+.batch-card.focused{border-color:#7d5ef2;box-shadow:0 0 0 1px #7d5ef244}
+.batch-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap}
+.progress-track{height:7px;width:100%;border-radius:999px;background:#181b26;overflow:hidden}
+.progress-fill{height:100%;border-radius:999px;background:linear-gradient(90deg,#7952fa,#48c78e);transition:width .3s ease}
+.phase-pills{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+@media(max-width:720px){.phase-pills{grid-template-columns:1fr}}
+.phase-pill{padding:8px 10px;border-radius:7px;background:#121521;border:1px solid #232635;font-size:11px;color:#989cb0;display:flex;justify-content:space-between;align-items:center}
+.phase-pill.active{border-color:#7d5ef2;background:#1d1834;color:#dfd7ff}
+.phase-pill.done{border-color:#235942;background:#122920;color:#7ce8b4}
+.batch-items-list{display:grid;gap:6px;max-height:260px;overflow-y:auto;padding-right:2px}
+.batch-item-row{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:7px 10px;border-radius:7px;background:#11141e;border:1px solid #1f2330;font-size:11px}
+@keyframes studioSpin{to{transform:rotate(360deg)}}
+.spin{animation:studioSpin .9s linear infinite}

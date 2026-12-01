@@ -20,6 +20,7 @@ export interface PlanMonthInput {
   language?: string;
   tone?: string;
   durationSeconds?: number;
+  subtitleStyle?: string;
   autoResearch: boolean;
   autoRender: boolean;
   includeNarration: boolean;
@@ -40,6 +41,7 @@ export interface CreateBatchFromTrendsInput {
   language?: string;
   tone?: string;
   durationSeconds?: number;
+  subtitleStyle?: string;
   autoRender: boolean;
   includeNarration: boolean;
   provider?: 'gemini' | 'ollama';
@@ -110,8 +112,8 @@ export function buildRollingWaveSlots(params: {
       const itemInWave = slots.length % (rollingWindowDays * postsPerDay);
       const generateAtMs =
         waveIndex === 0
-          ? baseMs + itemInWave * 1500
-          : baseMs + triggerDelayDays * 86_400_000 + itemInWave * 5000;
+          ? baseMs - 100 + itemInWave * 10
+          : baseMs + triggerDelayDays * 86_400_000 + itemInWave * 1000;
 
       slots.push({
         slotIso: slotDate.toISOString(),
@@ -224,6 +226,7 @@ export async function planChannelMonth(
         publish_window_end: string;
         posts_per_day: number;
         preferred_feed_url: string;
+        subtitle_style?: string;
       }
     | undefined;
 
@@ -236,15 +239,17 @@ export async function planChannelMonth(
 
   const contentKind = input.contentKind.trim().slice(0, 80) || 'Educational Explainer';
   const contentBrief = input.contentBrief.trim().slice(0, 300);
+  const subtitleStyle = (input.subtitleStyle || channel.subtitle_style || 'Bold').trim().slice(0, 40);
   const rollingWindowDays = Math.min(7, Math.max(1, Math.round(input.rollingWindowDays || 3)));
   const waveLeadDays = Math.min(3, Math.max(1, Math.round(input.waveLeadDays || 1)));
 
   db.prepare(
-    'UPDATE channels SET content_kind = ?, content_brief = ?, style = ?, posts_per_day = ?, updated_at = ? WHERE id = ? AND owner_uid = ?',
+    'UPDATE channels SET content_kind = ?, content_brief = ?, style = ?, subtitle_style = ?, posts_per_day = ?, updated_at = ? WHERE id = ? AND owner_uid = ?',
   ).run(
     contentKind,
     contentBrief,
     contentKind,
+    subtitleStyle,
     Math.min(3, Math.max(1, Math.round(input.postsPerDay || 1))),
     nowIso(),
     channel.id,
@@ -299,8 +304,8 @@ export async function planChannelMonth(
       owner_uid, channel_id, trend_id, title, hook, topic, language, duration_seconds, tone,
       script, description, hashtags_json, provider_name, model_id,
       approval_status, status, batch_id, scheduled_publish_at, auto_render, include_narration,
-      wave_index, generate_at, production_brief_json, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, '', '', '[]', ?, ?, 'pending_review', 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      subtitle_style, wave_index, generate_at, production_brief_json, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, '', '', '[]', ?, ?, 'pending_review', 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   const insertJob = db.prepare(`
@@ -334,6 +339,7 @@ export async function planChannelMonth(
         slot.slotIso,
         input.autoRender ? 1 : 0,
         input.includeNarration ? 1 : 0,
+        subtitleStyle,
         slot.waveIndex,
         slot.generateAt,
         briefJson,
@@ -412,6 +418,7 @@ export async function createRollingBatchFromTrends(
         publish_window_start: string;
         publish_window_end: string;
         posts_per_day: number;
+        subtitle_style?: string;
       }
     | undefined;
   if (!channel) {
@@ -446,6 +453,7 @@ export async function createRollingBatchFromTrends(
   }).slice(0, validTrends.length);
 
   const contentKind = input.contentKind.trim().slice(0, 80) || 'News Breakdown';
+  const subtitleStyle = (input.subtitleStyle || channel.subtitle_style || 'Bold').trim().slice(0, 40);
   const batchId = `batch_${crypto.randomBytes(5).toString('hex')}`;
   const now = nowIso();
   const briefJson = JSON.stringify({
@@ -460,8 +468,8 @@ export async function createRollingBatchFromTrends(
       owner_uid, channel_id, trend_id, title, hook, topic, language, duration_seconds, tone,
       script, description, hashtags_json, provider_name, model_id,
       approval_status, status, batch_id, scheduled_publish_at, auto_render, include_narration,
-      wave_index, generate_at, production_brief_json, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, '', '', '[]', ?, ?, 'pending_review', 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      subtitle_style, wave_index, generate_at, production_brief_json, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, '', '', '[]', ?, ?, 'pending_review', 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   const insertJob = db.prepare(`
@@ -497,6 +505,7 @@ export async function createRollingBatchFromTrends(
         slot.slotIso,
         input.autoRender ? 1 : 0,
         input.includeNarration ? 1 : 0,
+        subtitleStyle,
         slot.waveIndex,
         slot.generateAt,
         briefJson,

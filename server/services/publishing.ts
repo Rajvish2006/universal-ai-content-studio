@@ -7,11 +7,18 @@ import { resolveSafePath } from '../security.ts';
 import { ensureValidAccessToken } from './oauth.ts';
 import { getMediaStorageStatus, isValidDefaultBucketUrl, uploadAndSignVideoForMeta } from './storage.ts';
 
+import { buildSrtSubtitles, mapLanguageToIso639 } from './media.ts';
+
 export interface YouTubePublishOptions {
   privacyStatus?: 'private' | 'unlisted' | 'public';
   publishAt?: string | null;
   confirmLive?: boolean;
   confirmationText?: string;
+  title?: string;
+  captionText?: string;
+  uploadSubtitles?: boolean;
+  subtitleLanguage?: string;
+  srtContent?: string;
 }
 
 export interface InstagramPublishOptions {
@@ -19,6 +26,7 @@ export interface InstagramPublishOptions {
   shareToFeed?: boolean;
   confirmLive?: boolean;
   confirmationText?: string;
+  includeSubtitlesInCaption?: boolean;
 }
 
 function appendJobEvent(db: Database.Database, jobId: number, ownerUid: string, message: string, progress?: number) {
@@ -52,9 +60,17 @@ export async function publishToYouTube(
         id: number;
         channel_id: number;
         title: string;
+        hook: string;
+        script: string;
         description: string;
+        caption_text: string;
+        language: string;
+        duration_seconds: number;
         hashtags_json: string;
+        scenes_json: string;
         rendered_path: string | null;
+        subtitle_path: string | null;
+        subtitle_style: string;
         approval_status: string;
         status: string;
       }
@@ -190,12 +206,19 @@ export async function publishToYouTube(
   try {
     appendJobEvent(db, jobId, ownerUid, `Initiating YouTube resumable upload (${privacy})...`, 10);
 
+    const videoTitle = (options.title || project.title || 'AI Short').trim().slice(0, 100);
+    const defaultDescription = `${project.description || ''}\n\n${hashtags.map((h) => `#${h}`).join(' ')}`.trim();
+    const finalDescription = (options.captionText || project.caption_text || defaultDescription).trim().slice(0, 5000);
+    const isoLang = mapLanguageToIso639(options.subtitleLanguage || project.language);
+
     const metadata = {
       snippet: {
-        title: project.title.slice(0, 100),
-        description: `${project.description}\n\n${hashtags.map((h) => `#${h}`).join(' ')}`.trim().slice(0, 5000),
+        title: videoTitle,
+        description: finalDescription,
         tags: hashtags,
         categoryId: '22',
+        defaultLanguage: isoLang,
+        defaultAudioLanguage: isoLang,
       },
       status: {
         privacyStatus: privacy,
@@ -252,7 +275,7 @@ export async function publishToYouTube(
 
       if (putRes.status === 308) {
         offset = end;
-        const pct = Math.min(95, 35 + Math.round((offset / fileBuffer.length) * 60));
+        const pct = Math.min(92, 35 + Math.round((offset / fileBuffer.length) * 57));
         appendJobEvent(db, jobId, ownerUid, `Uploaded ${offset}/${fileBuffer.length} bytes`, pct);
         continue;
       }
@@ -272,18 +295,95 @@ export async function publishToYouTube(
       throw new Error('YouTube upload completed without returning a video ID.');
     }
 
+    // Optional native .srt Closed Caption track upload (in addition to burned-in MP4 captions)
+    let captionTrackUploaded = false;
+    let captionTrackNote = 'Burned-in captions included in video.';
+    if (options.uploadSubtitles !== false) {
+      let srtText = (options.srtContent || '').trim();
+      if (!srtText && project.subtitle_path) {
+        try {
+          const safeSrtPath = resolveSafePath(EXPORTS_DIR, project.subtitle_path);
+          if (fs.existsSync(safeSrtPath)) srtText = fs.readFileSync(safeSrtPath, 'utf8');
+        } catch {
+          // fall through to generated SRT
+        }
+      }
+      if (!srtText && (project.script || project.hook || project.title)) {
+        srtText = buildSrtSubtitles({
+          duration: project.duration_seconds || 35,
+          title: project.title,
+          hook: project.hook,
+          scriptText: project.script,
+          suggestedScenes: JSON.parse(project.scenes_json || '[]'),
+        });
+      }
+
+      const canUploadCaptions =
+        account.granted_scopes.includes('youtube.force-ssl') || account.granted_scopes.includes('youtubepartner');
+      if (srtText && canUploadCaptions) {
+        try {
+          appendJobEvent(db, jobId, ownerUid, `Uploading .srt Closed Captions (${isoLang}) to YouTube...`, 95);
+          const boundary = `cc_${crypto.randomBytes(12).toString('hex')}`;
+          const captionSnippet = JSON.stringify({
+            snippet: {
+              videoId,
+              language: isoLang,
+              name: `${options.subtitleLanguage || project.language || 'English'} Captions`,
+              isDraft: false,
+            },
+          });
+          const multipartBody =
+            `--${boundary}\r\n` +
+            `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+            `${captionSnippet}\r\n` +
+            `--${boundary}\r\n` +
+            `Content-Type: application/x-subrip; charset=UTF-8\r\n\r\n` +
+            `${srtText}\r\n` +
+            `--${boundary}--`;
+          const capRes = await fetchFn(
+            'https://www.googleapis.com/upload/youtube/v3/captions?uploadType=multipart&part=snippet',
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${accessToken}`,
+                'Content-Type': `multipart/related; boundary=${boundary}`,
+              },
+              body: multipartBody,
+            },
+          );
+          if (capRes.ok) {
+            captionTrackUploaded = true;
+            captionTrackNote = `Native YouTube CC track (${isoLang}) uploaded + burned-in captions.`;
+          } else {
+            const capErr = redactSecrets(await capRes.text().catch(() => ''));
+            captionTrackNote = `Video uploaded with burned-in captions; CC track upload returned HTTP ${capRes.status} (${capErr.slice(0, 120)}).`;
+          }
+        } catch (capErr) {
+          captionTrackNote = `Video uploaded with burned-in captions; CC track skipped (${redactSecrets(capErr).slice(0, 120)}).`;
+        }
+      } else if (srtText && !canUploadCaptions) {
+        captionTrackNote =
+          'Video uploaded with burned-in captions. Reconnect YouTube OAuth to grant youtube.force-ssl for native .srt CC track upload.';
+      }
+    }
+
     const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
     const doneAt = nowIso();
     db.prepare(
       `UPDATE publishing_jobs SET status = 'published', stage = 'completed', progress = 100, platform_post_id = ?, platform_url = ?, updated_at = ? WHERE id = ?`,
     ).run(videoId, videoUrl, doneAt, jobId);
-    db.prepare('UPDATE content_projects SET status = ?, updated_at = ? WHERE id = ?').run('published', doneAt, project.id);
+    db.prepare('UPDATE content_projects SET status = ?, caption_text = COALESCE(NULLIF(?, \'\'), caption_text), updated_at = ? WHERE id = ?').run(
+      'published',
+      finalDescription,
+      doneAt,
+      project.id,
+    );
     db.prepare(
       `INSERT INTO published_posts (owner_uid, channel_id, content_id, platform, platform_post_id, platform_url, privacy_status, scheduled_publish_at, published_at)
        VALUES (?, ?, ?, 'youtube', ?, ?, ?, ?, ?)`,
     ).run(ownerUid, channel.id, project.id, videoId, videoUrl, privacy, publishAt, doneAt);
 
-    appendJobEvent(db, jobId, ownerUid, `Published to YouTube (${privacy}): ${videoUrl}`, 100);
+    appendJobEvent(db, jobId, ownerUid, `Published to YouTube (${privacy}): ${videoUrl} · ${captionTrackNote}`, 100);
     addOwnerLog(db, ownerUid, 'publisher', `YouTube video uploaded (${privacy}): ${videoUrl}`, channel.id);
 
     return {
@@ -293,6 +393,9 @@ export async function publishToYouTube(
       video_url: videoUrl,
       privacy_status: privacy,
       publish_at: publishAt,
+      caption_track_uploaded: captionTrackUploaded,
+      caption_track_note: captionTrackNote,
+      subtitles_burned_in: (project.subtitle_style || 'Bold').toLowerCase() !== 'none',
       job_id: jobId,
     };
   } catch (err) {
@@ -324,7 +427,10 @@ export async function publishToInstagramReel(
         id: number;
         channel_id: number;
         title: string;
+        script: string;
         description: string;
+        caption_text: string;
+        subtitle_style: string;
         hashtags_json: string;
         rendered_path: string | null;
         staged_video_url: string | null;
@@ -459,7 +565,16 @@ export async function publishToInstagramReel(
   let cleanupStorage: (() => Promise<void>) | null = null;
   try {
     const hashtags = (JSON.parse(project.hashtags_json || '[]') as string[]).slice(0, 20).join(' ');
-    const caption = (options.caption || `${project.title}\n\n${project.description}\n\n${hashtags}`).trim().slice(0, 2200);
+    const baseCaption = (
+      options.caption ||
+      project.caption_text ||
+      `${project.title}\n\n${project.description}\n\n${hashtags}`
+    ).trim();
+    const transcriptAddon =
+      options.includeSubtitlesInCaption && project.script && !options.caption
+        ? `\n\n[Captions]\n${project.script.trim()}`
+        : '';
+    const caption = `${baseCaption}${transcriptAddon}`.trim().slice(0, 2200);
 
     if (!containerId) {
       let videoUrl = '';
@@ -570,7 +685,9 @@ export async function publishToInstagramReel(
     db.prepare(
       `UPDATE publishing_jobs SET status = 'published', stage = 'completed', progress = 100, platform_post_id = ?, platform_url = ?, updated_at = ? WHERE id = ?`,
     ).run(pubJson.id, permalink, doneAt, jobId);
-    db.prepare('UPDATE content_projects SET status = ?, updated_at = ? WHERE id = ?').run('published', doneAt, project.id);
+    db.prepare(
+      'UPDATE content_projects SET status = ?, caption_text = COALESCE(NULLIF(?, \'\'), caption_text), updated_at = ? WHERE id = ?',
+    ).run('published', caption, doneAt, project.id);
     db.prepare(
       `INSERT INTO published_posts (owner_uid, channel_id, content_id, platform, platform_post_id, platform_url, privacy_status, published_at)
        VALUES (?, ?, ?, 'instagram', ?, ?, 'public', ?)`,
@@ -585,6 +702,7 @@ export async function publishToInstagramReel(
       media_id: pubJson.id,
       container_id: containerId,
       permalink,
+      subtitles_burned_in: (project.subtitle_style || 'Bold').toLowerCase() !== 'none',
       job_id: jobId,
     };
   } catch (err) {

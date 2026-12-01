@@ -7,16 +7,27 @@ import http from 'node:http';
 import { openDatabase } from '../server/db.ts';
 import { createStudioApp } from '../server/app.ts';
 import type { TokenVerifier } from '../server/auth.ts';
-import { GeminiProvider, isPaidOnlyGeminiModel, validateStructuredDraftPayload } from '../server/services/llm.ts';
+import {
+  GeminiProvider,
+  OllamaProvider,
+  extractJsonFromModelText,
+  isPaidOnlyGeminiModel,
+  validateStructuredDraftPayload,
+} from '../server/services/llm.ts';
 import { getMediaStorageStatus, isValidDefaultBucketUrl } from '../server/services/storage.ts';
 import { buildGoogleNewsRssUrl, parseFeedXml } from '../server/services/research.ts';
 import { buildMonthScheduleSlots, planChannelMonth } from '../server/services/autopilot.ts';
 import { assertSafeExternalHttpUrl, decryptJson, encryptJson, signOAuthState, verifyOAuthState } from '../server/security.ts';
-import { isWithinChannelPublishWindow, recoverInterruptedJobs, setSchedulerPaused } from '../server/services/scheduler.ts';
+import {
+  isWithinChannelPublishWindow,
+  processNextPendingJob,
+  recoverInterruptedJobs,
+  setSchedulerPaused,
+} from '../server/services/scheduler.ts';
 import { publishToYouTube } from '../server/services/publishing.ts';
 import { getRedirectUri, isLegacyDeadPort8000Redirect } from '../server/services/oauth.ts';
 import { EXPORTS_DIR, config, validateOllamaUrl } from '../server/config.ts';
-import { detectMediaToolchain, probeMediaDuration, resolveFfmpegBinary } from '../server/services/media.ts';
+import { buildSrtSubtitles, detectMediaToolchain, probeMediaDuration, resolveFfmpegBinary } from '../server/services/media.ts';
 
 function makeTempDb() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-test-'));
@@ -794,10 +805,308 @@ test('Bundled FFmpeg, Rolling 3-Day Waves, Research Batch Actions & Flexible Can
     db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});test('Ollama HTTP 400 Fallback, Detailed Error Surfacing & Think-Tag JSON Extraction', async () => {
+  const extracted = extractJsonFromModelText(
+    `<think>Let me craft the JSON draft...</think>\n\`\`\`json\n{"title":"AI Note","hook":"Watch this","script":"Hello world","description":"Desc"}\n\`\`\``,
+  ) as { title: string; script: string };
+  assert.equal(extracted.title, 'AI Note');
+  assert.equal(extracted.script, 'Hello world');
+
+  const origFetch = globalThis.fetch;
+  try {
+    // 1. /api/generate rejects format:json with HTTP 400 -> auto-falls back to /api/chat and resolves available model
+    const calls: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.endsWith('/api/tags')) {
+        return new Response(JSON.stringify({ models: [{ name: 'qwen2.5:7b' }] }), { status: 200 });
+      }
+      if (url.endsWith('/api/generate')) {
+        return new Response(JSON.stringify({ error: 'json format unsupported on generate' }), { status: 400 });
+      }
+      if (url.endsWith('/api/chat')) {
+        return new Response(
+          JSON.stringify({
+            message: {
+              content:
+                '<think>reasoning</think>\n```json\n{"title":"Ollama Recovered Title","hook":"Quick hook","script":"Full script content here.","description":"Video desc","hashtags":["ai"]}\n```',
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected Ollama URL: ${url}`);
+    }) as typeof fetch;
+
+    const provider = new OllamaProvider('https://mock-ollama.trycloudflare.com', 'llama3.2');
+    const draft = await provider.generateDraft({
+      platform: 'youtube',
+      niche: 'Technology',
+      topic: 'Local LLMs',
+      language: 'English',
+      audience: 'Creators',
+      durationSeconds: 30,
+      tone: 'Clear',
+      style: 'Explainer',
+    });
+    assert.equal(draft.title, 'Ollama Recovered Title');
+    assert.equal(draft.model, 'qwen2.5:7b');
+    assert.ok(calls.some((u) => u.endsWith('/api/generate')));
+    assert.ok(calls.some((u) => u.endsWith('/api/chat')));
+
+    // 2. Hard HTTP 400 from Ollama exposes detailed Ollama {"error": ...} message
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/tags')) {
+        return new Response(JSON.stringify({ models: [{ name: 'llama3.2:latest' }] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ error: 'num_ctx exceeds available VRAM' }), { status: 400 });
+    }) as typeof fetch;
+
+    await assert.rejects(
+      () =>
+        provider.generateDraft({
+          platform: 'youtube',
+          niche: 'Technology',
+          topic: 'Fail case',
+          language: 'English',
+          audience: 'Creators',
+          durationSeconds: 30,
+          tone: 'Clear',
+          style: 'Explainer',
+        }),
+      (err: unknown) => {
+        const msg = (err as Error).message;
+        return msg.includes('HTTP 400') && msg.includes('num_ctx exceeds available VRAM');
+      },
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });
 
+test('Script-First Scheduler Ordering, Non-Blocking Async Render (202), & Batch-Wise Progress API', async () => {
+  setSchedulerPaused(true);
+  const { db, tmpDir } = makeTempDb();
+  const srv = await startTestServer(db);
+  const origFetch = globalThis.fetch;
 
+  try {
+    const chRes = await fetch(srv.baseUrl + '/api/channels', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ name: 'Batch Flow YT', platform: 'youtube', niche_id: 1, duration_seconds: 10 }),
+    });
+    assert.equal(chRes.status, 201);
+    const channel = await chRes.json();
 
+    // 1. Seed two items in same batch: one 'render' job created BEFORE a 'generate' job -> scheduler must still pick 'generate' FIRST
+    const now = new Date().toISOString();
+    const pRenderReady = db
+      .prepare(
+        `INSERT INTO content_projects (owner_uid, channel_id, batch_id, title, hook, topic, duration_seconds, script, description, hashtags_json, status, wave_index, created_at, updated_at)
+         VALUES ('user_a_uid', ?, 'batch_order_1', 'Item A', 'Hook A', 'Topic A', 4, 'Script A', 'Desc A', '[]', 'draft', 0, ?, ?)`,
+      )
+      .run(channel.id, now, now);
+    const pScriptNeeded = db
+      .prepare(
+        `INSERT INTO content_projects (owner_uid, channel_id, batch_id, title, hook, topic, duration_seconds, script, description, hashtags_json, provider_name, model_id, status, auto_render, wave_index, created_at, updated_at)
+         VALUES ('user_a_uid', ?, 'batch_order_1', 'Item B', '', 'Topic B', 4, '', '', '[]', 'ollama', 'llama3.2', 'queued', 0, 0, ?, ?)`,
+      )
+      .run(channel.id, now, now);
 
+    const renderId = Number(pRenderReady.lastInsertRowid);
+    const genId = Number(pScriptNeeded.lastInsertRowid);
 
+    const setRes = await fetch(srv.baseUrl + '/api/settings', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ llm_provider: 'ollama', ollama_url: 'https://mock-ollama.trycloudflare.com', ollama_model: 'llama3.2' }),
+    });
+    assert.equal(setRes.status, 200);
+
+    db.prepare(
+      "INSERT INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, idempotency_key, scheduled_at, created_at, updated_at) VALUES ('user_a_uid', ?, ?, 'render', 'pending', 'queued_render', 'k-render-first', ?, ?, ?)",
+    ).run(channel.id, renderId, now, now, now);
+    db.prepare(
+      "INSERT INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, idempotency_key, scheduled_at, created_at, updated_at) VALUES ('user_a_uid', ?, ?, 'generate', 'pending', 'queued_wave_1', 'k-gen-second', ?, ?, ?)",
+    ).run(channel.id, genId, now, now, now);
+
+    // Mock Ollama so script generation completes cleanly in one tick
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/tags')) {
+        return new Response(JSON.stringify({ models: [{ name: 'llama3.2' }] }), { status: 200 });
+      }
+      if (url.endsWith('/api/generate')) {
+        return new Response(
+          JSON.stringify({
+            response: JSON.stringify({
+              title: 'Script B Generated First',
+              hook: 'Hook B',
+              script: 'Body B line one.',
+              description: 'Desc B',
+              hashtags: ['shorts'],
+            }),
+          }),
+          { status: 200 },
+        );
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    setSchedulerPaused(false);
+    const processed = await processNextPendingJob(db, false);
+    globalThis.fetch = origFetch;
+    setSchedulerPaused(true);
+    assert.equal(processed, true);
+
+    const genJobRow = db.prepare("SELECT status FROM publishing_jobs WHERE idempotency_key = 'k-gen-second'").get() as { status: string };
+    const renderJobRow = db.prepare("SELECT status FROM publishing_jobs WHERE idempotency_key = 'k-render-first'").get() as { status: string };
+    assert.equal(genJobRow.status, 'ready', 'Generate job should run BEFORE pending render job');
+    assert.equal(renderJobRow.status, 'pending', 'Render job remains pending until script generation tick completes');
+
+    // 2. Non-blocking async render returns 202 and /api/batches summarizes script vs video counts accurately
+    const asyncRenderRes = await fetch(`${srv.baseUrl}/api/content/${renderId}/render`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ async: true, subtitle_style: 'High Contrast', include_narration: false }),
+    });
+    assert.equal(asyncRenderRes.status, 202);
+    const asyncJson = await asyncRenderRes.json();
+    assert.equal(asyncJson.queued, true);
+    assert.equal(asyncJson.subtitle_style, 'High Contrast');
+
+    const batchesRes = await fetch(srv.baseUrl + '/api/batches', {
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(batchesRes.status, 200);
+    const batches = await batchesRes.json();
+    const batch = batches.find((b: { batch_id: string }) => b.batch_id === 'batch_order_1');
+    assert.ok(batch);
+    assert.equal(batch.total_items, 2);
+    assert.equal(batch.scripts_completed, 2);
+    assert.equal(batch.videos_completed, 0);
+    assert.equal(batch.current_phase, 'rendering_videos');
+  } finally {
+    globalThis.fetch = origFetch;
+    setSchedulerPaused(false);
+    await srv.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('SRT Subtitle Generation/Export & YouTube Closed Caption Upload (youtube.force-ssl)', async () => {
+  const { db, tmpDir } = makeTempDb();
+  const srv = await startTestServer(db);
+  const safeExportDir = path.join(EXPORTS_DIR, 'user_a_uid', 'channel-cc');
+  fs.mkdirSync(safeExportDir, { recursive: true });
+  const renderedFile = path.join(safeExportDir, 'content-cc.mp4');
+  fs.writeFileSync(renderedFile, Buffer.from('fake-mp4-for-captions-test'));
+
+  try {
+    // 1. Verify SRT builder format
+    const srt = buildSrtSubtitles({
+      duration: 6,
+      title: 'Captions Test',
+      hook: 'Watch this subtitle line.',
+      scriptText: 'Second line explains captions.',
+    });
+    assert.ok(srt.includes('00:00:00,000 -->'));
+    assert.ok(srt.includes('Watch this subtitle line.'));
+
+    const now = new Date().toISOString();
+    db.prepare("INSERT OR IGNORE INTO users (uid, email, email_verified, display_name, created_at, updated_at) VALUES ('user_a_uid', 'a@test.com', 1, 'A', ?, ?)").run(now, now);
+    const chRes = await fetch(srv.baseUrl + '/api/channels', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ name: 'YT CC Channel', platform: 'youtube', niche_id: 1 }),
+    });
+    assert.equal(chRes.status, 201);
+    const ch = await chRes.json();
+
+    const enc = encryptJson({ access_token: 'yt-cc-token', obtained_at: now });
+    db.prepare(
+      `UPDATE platform_accounts
+       SET connected = 1, account_id = 'UC_CC', account_label = 'YT CC Channel', account_type = 'youtube_channel',
+           granted_scopes = 'https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.force-ssl',
+           token_ciphertext = ?, updated_at = ?
+       WHERE channel_id = ? AND owner_uid = 'user_a_uid'`,
+    ).run(enc, now, ch.id);
+
+    const projRes = db
+      .prepare(
+        `INSERT INTO content_projects (owner_uid, channel_id, title, hook, topic, script, description, hashtags_json, approval_status, rendered_path, subtitle_style, status, created_at, updated_at)
+         VALUES ('user_a_uid', ?, 'CC Short', 'Caption hook line', 'Topic', 'Main voiceover sentence.', 'Desc', '["#shorts"]', 'approved', ?, 'Bold', 'ready', ?, ?)`,
+      )
+      .run(ch.id, renderedFile, now, now);
+    const contentId = Number(projRes.lastInsertRowid);
+
+    // 2. Verify authenticated SRT download route
+    const srtRes = await fetch(`${srv.baseUrl}/api/exports/${ch.id}/${contentId}/subtitles?download=1`, {
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(srtRes.status, 200);
+    assert.ok((srtRes.headers.get('content-disposition') || '').includes(`content-${contentId}.srt`));
+    const downloadedSrt = await srtRes.text();
+    assert.ok(downloadedSrt.includes('Caption hook line'));
+
+    // 3. Publish live with custom captionText and uploadSubtitles=true -> calls YouTube videos AND captions endpoints
+    const simOffRes = await fetch(srv.baseUrl + '/api/settings', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ simulation_mode: false }),
+    });
+    assert.equal(simOffRes.status, 200);
+    let videoInitPayload: Record<string, unknown> | null = null;
+    let captionsCalled = false;
+    let captionMultipartBody = '';
+
+    const mockYtFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes('youtube/v3/videos?uploadType=resumable')) {
+        videoInitPayload = JSON.parse(String(init?.body || '{}'));
+        return new Response(null, { status: 200, headers: { location: 'https://upload.youtube.mock/cc-session' } });
+      }
+      if (url === 'https://upload.youtube.mock/cc-session') {
+        return new Response(JSON.stringify({ id: 'ytCC777' }), { status: 200 });
+      }
+      if (url.includes('youtube/v3/captions?uploadType=multipart')) {
+        captionsCalled = true;
+        captionMultipartBody = String(init?.body || '');
+        return new Response(JSON.stringify({ id: 'capTrack1' }), { status: 200 });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const pubResult = await publishToYouTube(
+      db,
+      'user_a_uid',
+      contentId,
+      {
+        confirmLive: true,
+        privacyStatus: 'private',
+        title: 'Custom Shorts Title #shorts',
+        captionText: 'Custom caption with subtitles #ai',
+        uploadSubtitles: true,
+        subtitleLanguage: 'English',
+      },
+      mockYtFetch,
+    );
+
+    assert.equal(pubResult.status, 'published');
+    assert.equal(pubResult.caption_track_uploaded, true);
+    assert.equal(captionsCalled, true);
+    assert.equal((videoInitPayload as { snippet?: { title?: string; description?: string } } | null)?.snippet?.title, 'Custom Shorts Title #shorts');
+    assert.equal((videoInitPayload as { snippet?: { description?: string } } | null)?.snippet?.description, 'Custom caption with subtitles #ai');
+    assert.ok(captionMultipartBody.includes('Caption hook line'));
+  } finally {
+    fs.rmSync(renderedFile, { force: true });
+    await srv.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
 

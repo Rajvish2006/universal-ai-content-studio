@@ -19,6 +19,7 @@ import { resolveSafePath } from './security.ts';
 import { createLlmProvider, ProviderError } from './services/llm.ts';
 import { discoverNicheTrends } from './services/research.ts';
 import {
+  buildSrtSubtitles,
   cancelRenderJobProcess,
   detectMediaToolchain,
   getOwnerAssetDir,
@@ -604,6 +605,7 @@ export function createStudioApp(
         language: typeof req.body?.language === 'string' ? req.body.language : undefined,
         tone: typeof req.body?.tone === 'string' ? req.body.tone : undefined,
         durationSeconds: req.body?.duration_seconds ? Number(req.body.duration_seconds) : undefined,
+        subtitleStyle: typeof req.body?.subtitle_style === 'string' ? req.body.subtitle_style : undefined,
         autoRender: req.body?.auto_render !== false,
         includeNarration: Boolean(req.body?.include_narration),
         provider: req.body?.provider === 'ollama' ? 'ollama' : req.body?.provider === 'gemini' ? 'gemini' : undefined,
@@ -832,7 +834,13 @@ export function createStudioApp(
         sourced_facts: JSON.parse(String(r.sourced_facts_json || '[]')),
         creative_suggestions: JSON.parse(String(r.creative_suggestions_json || '[]')),
         production_brief: JSON.parse(String(r.production_brief_json || '{}')),
+        subtitle_style: String(r.subtitle_style || 'Bold'),
+        caption_text: String(r.caption_text || ''),
         rendered_url: r.rendered_path ? `/api/exports/${r.channel_id}/${r.id}` : null,
+        subtitle_url:
+          r.subtitle_path || r.rendered_path || r.script
+            ? `/api/exports/${r.channel_id}/${r.id}/subtitles`
+            : null,
       })),
     );
   });
@@ -840,34 +848,62 @@ export function createStudioApp(
   app.patch('/api/content/:content_id', requireAuth, (req: AuthedRequest, res) => {
     const uid = req.authUser!.uid;
     const contentId = Number(req.params.content_id);
-    const existing = db.prepare('SELECT id FROM content_projects WHERE id = ? AND owner_uid = ?').get(contentId, uid);
+    const existing = db
+      .prepare('SELECT id, channel_id, subtitle_path FROM content_projects WHERE id = ? AND owner_uid = ?')
+      .get(contentId, uid) as { id: number; channel_id: number; subtitle_path: string | null } | undefined;
     if (!existing) return res.status(404).json({ detail: 'Content project not found' });
 
     const updates: string[] = [];
     const params: unknown[] = [];
+    let coreContentChanged = false;
     if (typeof req.body?.title === 'string') {
       updates.push('title = ?');
       params.push(req.body.title.trim().slice(0, 200));
+      coreContentChanged = true;
     }
     if (typeof req.body?.hook === 'string') {
       updates.push('hook = ?');
       params.push(req.body.hook.trim().slice(0, 500));
+      coreContentChanged = true;
     }
     if (typeof req.body?.script === 'string') {
       updates.push('script = ?');
       params.push(req.body.script.slice(0, 8000));
+      coreContentChanged = true;
     }
     if (typeof req.body?.description === 'string') {
       updates.push('description = ?');
       params.push(req.body.description.slice(0, 4000));
+      coreContentChanged = true;
     }
     if (Array.isArray(req.body?.hashtags)) {
       updates.push('hashtags_json = ?');
       params.push(JSON.stringify(req.body.hashtags.slice(0, 20)));
+      coreContentChanged = true;
+    }
+    if (typeof req.body?.caption_text === 'string') {
+      updates.push('caption_text = ?');
+      params.push(req.body.caption_text.slice(0, 5000));
+    }
+    if (typeof req.body?.subtitle_style === 'string' && ['Bold', 'Minimal', 'High Contrast', 'None'].includes(req.body.subtitle_style)) {
+      updates.push('subtitle_style = ?');
+      params.push(req.body.subtitle_style);
+    }
+    if (typeof req.body?.srt_content === 'string') {
+      const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, '_');
+      const targetDir = path.join(EXPORTS_DIR, safeUid, `channel-${existing.channel_id}`);
+      fs.mkdirSync(targetDir, { recursive: true });
+      const targetSrt = resolveSafePath(EXPORTS_DIR, existing.subtitle_path || path.join(targetDir, `content-${contentId}.srt`));
+      fs.writeFileSync(targetSrt, req.body.srt_content.slice(0, 50000), 'utf8');
+      updates.push('subtitle_path = ?');
+      params.push(targetSrt);
     }
     if (updates.length > 0) {
-      // Any content edit resets approval to pending_review
-      updates.push("approval_status = 'pending_review'", 'approved_at = NULL', 'updated_at = ?');
+      if (coreContentChanged) {
+        // Core script/title edits reset approval to pending_review
+        updates.push("approval_status = 'pending_review'", 'approved_at = NULL');
+      }
+      updates.push('updated_at = ?');
       params.push(nowIso(), contentId, uid);
       db.prepare(`UPDATE content_projects SET ${updates.join(', ')} WHERE id = ? AND owner_uid = ?`).run(...params);
     }
@@ -1006,11 +1042,13 @@ export function createStudioApp(
       | {
           id: number;
           channel_id: number;
+          batch_id: string | null;
           title: string;
           hook: string;
           duration_seconds: number;
           script: string;
           scenes_json: string;
+          subtitle_style?: string;
         }
       | undefined;
     if (!project) return res.status(404).json({ detail: 'Content project not found' });
@@ -1028,7 +1066,35 @@ export function createStudioApp(
       return res.status(404).json({ detail: 'Requested channel video asset was not found.' });
     }
 
+    const subtitleStyle = ['Bold', 'Minimal', 'High Contrast', 'None'].includes(String(req.body?.subtitle_style))
+      ? String(req.body.subtitle_style)
+      : project.subtitle_style || 'Bold';
+    const includeNarration = Boolean(req.body?.include_narration);
     const now = nowIso();
+
+    // Non-blocking background queue mode for smooth UI transitions
+    if (req.body?.async === true) {
+      const queuedJob = db
+        .prepare(
+          `INSERT INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, attempts, idempotency_key, created_at, updated_at)
+           VALUES (?, ?, ?, 'render', 'pending', 'queued_render', 0, 0, ?, ?, ?)`,
+        )
+        .run(uid, project.channel_id, project.id, createDeterministicIdempotencyKey(`render-${project.id}`), now, now);
+      const jobId = Number(queuedJob.lastInsertRowid);
+      db.prepare(
+        "UPDATE content_projects SET include_narration = ?, subtitle_style = ?, status = 'rendering', updated_at = ? WHERE id = ?",
+      ).run(includeNarration ? 1 : 0, subtitleStyle, now, project.id);
+      void processNextPendingJob(db);
+      return res.status(202).json({
+        queued: true,
+        job_id: jobId,
+        content_id: project.id,
+        batch_id: project.batch_id || `single-${project.id}`,
+        status: 'rendering',
+        subtitle_style: subtitleStyle,
+      });
+    }
+
     const jobRes = db
       .prepare(
         `INSERT INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, attempts, idempotency_key, created_at, updated_at)
@@ -1037,7 +1103,9 @@ export function createStudioApp(
       .run(uid, project.channel_id, project.id, createDeterministicIdempotencyKey('render'), now, now);
     const jobId = Number(jobRes.lastInsertRowid);
 
-    db.prepare("UPDATE content_projects SET status = 'rendering', updated_at = ? WHERE id = ?").run(now, project.id);
+    db.prepare(
+      "UPDATE content_projects SET include_narration = ?, subtitle_style = ?, status = 'rendering', updated_at = ? WHERE id = ?",
+    ).run(includeNarration ? 1 : 0, subtitleStyle, now, project.id);
 
     const userSettings = getOrInitUserSettings(db, uid);
     const suggestedScenes = JSON.parse(project.scenes_json || '[]') as Array<{
@@ -1047,27 +1115,25 @@ export function createStudioApp(
     }>;
 
     try {
-      const { outputPath, encoder, mode } = await runPersistentRenderJob(db, {
+      const { outputPath, subtitlePath, encoder, mode } = await runPersistentRenderJob(db, {
         jobId,
         ownerUid: uid,
         channelId: project.channel_id,
         contentId: project.id,
         assetPath: asset?.path || null,
         durationSeconds: project.duration_seconds || 35,
-        includeNarration: Boolean(req.body?.include_narration),
+        includeNarration,
         ttsProvider: userSettings.tts_provider,
+        subtitleStyle,
         title: project.title,
         hook: project.hook,
         scriptText: project.script,
         suggestedScenes,
       });
       const doneAt = nowIso();
-      db.prepare("UPDATE content_projects SET rendered_path = ?, render_encoder = ?, status = 'ready', updated_at = ? WHERE id = ?").run(
-        outputPath,
-        encoder,
-        doneAt,
-        project.id,
-      );
+      db.prepare(
+        "UPDATE content_projects SET rendered_path = ?, subtitle_path = ?, render_encoder = ?, subtitle_style = ?, status = 'ready', updated_at = ? WHERE id = ?",
+      ).run(outputPath, subtitlePath, encoder, subtitleStyle, doneAt, project.id);
       db.prepare("UPDATE publishing_jobs SET status = 'ready', stage = 'rendered', progress = 100, updated_at = ? WHERE id = ?").run(
         doneAt,
         jobId,
@@ -1077,8 +1143,10 @@ export function createStudioApp(
         content_id: project.id,
         encoder,
         render_mode: mode,
+        subtitle_style: subtitleStyle,
         caption_alignment: 'estimated_from_script',
         url: `/api/exports/${project.channel_id}/${project.id}`,
+        subtitle_url: `/api/exports/${project.channel_id}/${project.id}/subtitles`,
       });
     } catch (err) {
       const msg = redactSecrets(err);
@@ -1111,6 +1179,7 @@ export function createStudioApp(
         language: typeof req.body?.language === 'string' ? req.body.language : undefined,
         tone: typeof req.body?.tone === 'string' ? req.body.tone : undefined,
         durationSeconds: req.body?.duration_seconds ? Number(req.body.duration_seconds) : undefined,
+        subtitleStyle: typeof req.body?.subtitle_style === 'string' ? req.body.subtitle_style : undefined,
         autoResearch: req.body?.auto_research !== false,
         autoRender: req.body?.auto_render !== false,
         includeNarration: Boolean(req.body?.include_narration),
@@ -1287,8 +1356,8 @@ export function createStudioApp(
     const uid = req.authUser!.uid;
     const contentId = Number(req.params.content_id);
     const project = db
-      .prepare('SELECT id, rendered_path FROM content_projects WHERE id = ? AND owner_uid = ?')
-      .get(contentId, uid) as { id: number; rendered_path: string | null } | undefined;
+      .prepare('SELECT id, rendered_path, subtitle_path FROM content_projects WHERE id = ? AND owner_uid = ?')
+      .get(contentId, uid) as { id: number; rendered_path: string | null; subtitle_path: string | null } | undefined;
     if (!project) return res.status(404).json({ detail: 'Content project not found' });
 
     if (project.rendered_path) {
@@ -1299,8 +1368,16 @@ export function createStudioApp(
         // ignore
       }
     }
+    if (project.subtitle_path) {
+      try {
+        const safeSrtPath = resolveSafePath(EXPORTS_DIR, project.subtitle_path);
+        fs.rmSync(safeSrtPath, { force: true });
+      } catch {
+        // ignore
+      }
+    }
     db.prepare(
-      "UPDATE content_projects SET rendered_path = NULL, render_encoder = NULL, staged_video_url = NULL, staged_storage_path = NULL, gemini_file_uri = NULL, status = 'draft', updated_at = ? WHERE id = ? AND owner_uid = ?",
+      "UPDATE content_projects SET rendered_path = NULL, subtitle_path = NULL, render_encoder = NULL, staged_video_url = NULL, staged_storage_path = NULL, gemini_file_uri = NULL, status = 'draft', updated_at = ? WHERE id = ? AND owner_uid = ?",
     ).run(nowIso(), contentId, uid);
     res.json({ cleaned: true });
   });
@@ -1325,6 +1402,213 @@ export function createStudioApp(
     } catch {
       return res.status(403).json({ detail: 'Access denied' });
     }
+  });
+
+  app.get('/api/exports/:channel_id/:content_id/subtitles', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const channelId = Number(req.params.channel_id);
+    const contentId = Number(req.params.content_id);
+    const project = db
+      .prepare(
+        'SELECT id, title, hook, duration_seconds, script, scenes_json, subtitle_path FROM content_projects WHERE id = ? AND channel_id = ? AND owner_uid = ?',
+      )
+      .get(contentId, channelId, uid) as
+      | {
+          id: number;
+          title: string;
+          hook: string;
+          duration_seconds: number;
+          script: string;
+          scenes_json: string;
+          subtitle_path: string | null;
+        }
+      | undefined;
+    if (!project) {
+      return res.status(404).json({ detail: 'Content subtitles not found for this user' });
+    }
+
+    let srtContent = '';
+    if (project.subtitle_path) {
+      try {
+        const safeSrt = resolveSafePath(EXPORTS_DIR, project.subtitle_path);
+        if (fs.existsSync(safeSrt)) {
+          srtContent = fs.readFileSync(safeSrt, 'utf8');
+        }
+      } catch {
+        // fallback below
+      }
+    }
+
+    if (!srtContent) {
+      srtContent = buildSrtSubtitles({
+        duration: project.duration_seconds || 35,
+        title: project.title,
+        hook: project.hook,
+        scriptText: project.script,
+        suggestedScenes: JSON.parse(project.scenes_json || '[]'),
+      });
+    }
+
+    res.setHeader('Content-Type', 'application/x-subrip; charset=utf-8');
+    if (req.query.download === '1') {
+      res.setHeader('Content-Disposition', `attachment; filename="content-${contentId}.srt"`);
+    }
+    return res.send(srtContent);
+  });
+
+  // --- Batch-Wise Pipeline Aggregation (Scripts -> Videos -> Ready/Published) ---
+  app.get('/api/batches', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const rows = db
+      .prepare(
+        `SELECT cp.id, cp.channel_id, cp.batch_id, cp.title, cp.topic, cp.status, cp.approval_status,
+                cp.script, cp.rendered_path, cp.subtitle_path, cp.subtitle_style, cp.caption_text,
+                cp.auto_render, cp.wave_index, cp.generate_at, cp.scheduled_publish_at, cp.production_brief_json,
+                cp.created_at, cp.updated_at,
+                c.name AS channel_name, c.platform AS channel_platform,
+                (SELECT pj.id FROM publishing_jobs pj WHERE pj.content_id = cp.id AND pj.owner_uid = cp.owner_uid ORDER BY pj.id DESC LIMIT 1) AS job_id,
+                (SELECT pj.job_type FROM publishing_jobs pj WHERE pj.content_id = cp.id AND pj.owner_uid = cp.owner_uid ORDER BY pj.id DESC LIMIT 1) AS job_type,
+                (SELECT pj.status FROM publishing_jobs pj WHERE pj.content_id = cp.id AND pj.owner_uid = cp.owner_uid ORDER BY pj.id DESC LIMIT 1) AS job_status,
+                (SELECT pj.stage FROM publishing_jobs pj WHERE pj.content_id = cp.id AND pj.owner_uid = cp.owner_uid ORDER BY pj.id DESC LIMIT 1) AS job_stage,
+                (SELECT pj.progress FROM publishing_jobs pj WHERE pj.content_id = cp.id AND pj.owner_uid = cp.owner_uid ORDER BY pj.id DESC LIMIT 1) AS job_progress,
+                (SELECT pj.error FROM publishing_jobs pj WHERE pj.content_id = cp.id AND pj.owner_uid = cp.owner_uid ORDER BY pj.id DESC LIMIT 1) AS job_error
+         FROM content_projects cp
+         JOIN channels c ON c.id = cp.channel_id
+         WHERE cp.owner_uid = ?
+         ORDER BY cp.created_at DESC
+         LIMIT 250`,
+      )
+      .all(uid) as Array<Record<string, unknown>>;
+
+    const groups = new Map<string, Array<Record<string, unknown>>>();
+    for (const r of rows) {
+      const explicitBatchId = typeof r.batch_id === 'string' && r.batch_id.trim() ? r.batch_id.trim() : '';
+      const hasRenderOrActive =
+        Boolean(r.rendered_path) ||
+        ['queued', 'rendering', 'failed'].includes(String(r.status || '')) ||
+        Boolean(r.job_id);
+      if (!explicitBatchId && !hasRenderOrActive) continue;
+      const key = explicitBatchId || `single-${r.id}`;
+      const list = groups.get(key) || [];
+      list.push(r);
+      groups.set(key, list);
+    }
+
+    const batches = Array.from(groups.entries())
+      .slice(0, 25)
+      .map(([batchId, items]) => {
+        const sortedItems = [...items].sort((a, b) => Number(a.wave_index || 0) - Number(b.wave_index || 0) || Number(a.id) - Number(b.id));
+        const first = sortedItems[0];
+        let contentKind = '';
+        try {
+          contentKind = String(JSON.parse(String(first.production_brief_json || '{}')).content_kind || '');
+        } catch {
+          contentKind = '';
+        }
+
+        const totalItems = sortedItems.length;
+        const scriptsCompleted = sortedItems.filter((i) => String(i.script || '').trim().length > 0).length;
+        const scriptsPending = sortedItems.filter(
+          (i) => String(i.script || '').trim().length === 0 && i.status !== 'canceled' && i.status !== 'failed',
+        ).length;
+        const videosCompleted = sortedItems.filter((i) => Boolean(i.rendered_path)).length;
+        const videosRendering = sortedItems.filter(
+          (i) => i.status === 'rendering' || (i.job_type === 'render' && (i.job_status === 'pending' || i.job_status === 'running')),
+        ).length;
+        const publishedCount = sortedItems.filter((i) => i.status === 'published').length;
+        const approvedCount = sortedItems.filter((i) => i.approval_status === 'approved').length;
+        const failedCount = sortedItems.filter((i) => i.status === 'failed' || i.job_status === 'failed').length;
+        const canceledCount = sortedItems.filter((i) => i.status === 'canceled').length;
+        const expectsRender = sortedItems.some((i) => Number(i.auto_render) === 1 || Boolean(i.rendered_path) || i.job_type === 'render');
+
+        let currentPhase = 'ready_for_review';
+        if (canceledCount === totalItems) {
+          currentPhase = 'canceled';
+        } else if (publishedCount === totalItems) {
+          currentPhase = 'published';
+        } else if (scriptsPending > 0 && sortedItems.some((i) => i.job_type === 'generate' && (i.job_status === 'pending' || i.job_status === 'running'))) {
+          currentPhase = 'generating_scripts';
+        } else if (videosRendering > 0) {
+          currentPhase = 'rendering_videos';
+        } else if (expectsRender && videosCompleted >= totalItems - canceledCount && totalItems - canceledCount > 0) {
+          currentPhase = 'completed';
+        } else if (failedCount > 0 && scriptsPending === 0 && videosRendering === 0) {
+          currentPhase = 'failed';
+        }
+
+        const activeDenom = Math.max(1, totalItems - canceledCount);
+        const overallProgress = expectsRender
+          ? Math.min(100, Math.round(((scriptsCompleted + videosCompleted) / (activeDenom * 2)) * 100))
+          : Math.min(100, Math.round((scriptsCompleted / activeDenom) * 100));
+
+        const waveMap = new Map<
+          number,
+          { wave_index: number; total: number; scripts_done: number; videos_done: number; next_generate_at: string | null }
+        >();
+        for (const it of sortedItems) {
+          const wIdx = Number(it.wave_index || 0);
+          const cur = waveMap.get(wIdx) || {
+            wave_index: wIdx,
+            total: 0,
+            scripts_done: 0,
+            videos_done: 0,
+            next_generate_at: it.generate_at ? String(it.generate_at) : null,
+          };
+          cur.total++;
+          if (String(it.script || '').trim().length > 0) cur.scripts_done++;
+          if (Boolean(it.rendered_path)) cur.videos_done++;
+          waveMap.set(wIdx, cur);
+        }
+
+        return {
+          batch_id: batchId,
+          is_batch: Boolean(first.batch_id),
+          channel_id: Number(first.channel_id),
+          channel_name: String(first.channel_name || ''),
+          platform: String(first.channel_platform || ''),
+          content_kind: contentKind,
+          created_at: String(first.created_at),
+          total_items: totalItems,
+          scripts_completed: scriptsCompleted,
+          scripts_pending: scriptsPending,
+          videos_completed: videosCompleted,
+          videos_rendering: videosRendering,
+          published_count: publishedCount,
+          approved_count: approvedCount,
+          failed_count: failedCount,
+          canceled_count: canceledCount,
+          expects_render: expectsRender,
+          current_phase: currentPhase,
+          overall_progress: overallProgress,
+          waves: Array.from(waveMap.values()).sort((a, b) => a.wave_index - b.wave_index),
+          items: sortedItems.map((it) => ({
+            id: Number(it.id),
+            title: String(it.title || ''),
+            topic: String(it.topic || ''),
+            status: String(it.status || ''),
+            approval_status: String(it.approval_status || ''),
+            wave_index: Number(it.wave_index || 0),
+            generate_at: it.generate_at ? String(it.generate_at) : null,
+            scheduled_publish_at: it.scheduled_publish_at ? String(it.scheduled_publish_at) : null,
+            subtitle_style: String(it.subtitle_style || 'Bold'),
+            caption_text: String(it.caption_text || ''),
+            has_script: String(it.script || '').trim().length > 0,
+            rendered_url: it.rendered_path ? `/api/exports/${it.channel_id}/${it.id}` : null,
+            subtitle_url:
+              it.subtitle_path || it.rendered_path || String(it.script || '').trim()
+                ? `/api/exports/${it.channel_id}/${it.id}/subtitles`
+                : null,
+            job_id: it.job_id ? Number(it.job_id) : null,
+            job_type: it.job_type ? String(it.job_type) : null,
+            job_status: it.job_status ? String(it.job_status) : null,
+            job_stage: it.job_stage ? String(it.job_stage) : null,
+            job_progress: it.job_progress !== null && it.job_progress !== undefined ? Number(it.job_progress) : 0,
+            job_error: it.job_error ? String(it.job_error) : null,
+          })),
+        };
+      });
+
+    res.json(batches);
   });
 
   // --- Persistent Queue & Scheduler Controls ---
@@ -1438,6 +1722,11 @@ export function createStudioApp(
           privacyStatus: req.body?.privacy_status || 'private',
           publishAt: req.body?.publish_at || null,
           confirmLive: Boolean(req.body?.confirm_live),
+          title: typeof req.body?.title === 'string' ? req.body.title : undefined,
+          captionText: typeof req.body?.caption_text === 'string' ? req.body.caption_text : undefined,
+          uploadSubtitles: req.body?.upload_subtitles !== false,
+          subtitleLanguage: typeof req.body?.subtitle_language === 'string' ? req.body.subtitle_language : undefined,
+          srtContent: typeof req.body?.srt_content === 'string' ? req.body.srt_content : undefined,
         },
         fetchFn,
       );
@@ -1460,6 +1749,7 @@ export function createStudioApp(
           caption: typeof req.body?.caption === 'string' ? req.body.caption : undefined,
           shareToFeed: req.body?.share_to_feed !== false,
           confirmLive: Boolean(req.body?.confirm_live),
+          includeSubtitlesInCaption: Boolean(req.body?.include_subtitles_in_caption),
         },
         fetchFn,
       );

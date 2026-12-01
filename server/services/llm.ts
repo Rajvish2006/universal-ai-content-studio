@@ -443,6 +443,45 @@ export class GeminiProvider implements LLMProvider {
   }
 }
 
+function parseOllamaErrorDetail(rawText: string): string {
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = JSON.parse(trimmed) as { error?: unknown; message?: unknown };
+    if (typeof parsed.error === 'string' && parsed.error.trim()) return parsed.error.trim();
+    if (typeof parsed.message === 'string' && parsed.message.trim()) return parsed.message.trim();
+  } catch {
+    // non-JSON body (e.g. Cloudflare / proxy message)
+  }
+  return trimmed.slice(0, 260);
+}
+
+export function extractJsonFromModelText(rawText: string): unknown {
+  const stripped = String(rawText || '')
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/```json\s*/gi, '```')
+    .replace(/```/g, '')
+    .trim();
+  if (!stripped) {
+    throw new ProviderError('Model returned an empty output body.', 502, 'EMPTY_OUTPUT', true);
+  }
+  try {
+    return JSON.parse(stripped);
+  } catch {
+    const firstBrace = stripped.indexOf('{');
+    const lastBrace = stripped.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      const candidate = stripped.slice(firstBrace, lastBrace + 1);
+      try {
+        return JSON.parse(candidate);
+      } catch {
+        // fall through to malformed error
+      }
+    }
+    throw new ProviderError('Ollama returned malformed JSON output.', 502, 'MALFORMED_OUTPUT', true);
+  }
+}
+
 export class OllamaProvider implements LLMProvider {
   readonly name = 'ollama' as const;
   private baseUrl: string;
@@ -484,7 +523,13 @@ export class OllamaProvider implements LLMProvider {
         );
       }
       if (!res.ok) {
-        throw new ProviderError(`Ollama returned HTTP ${res.status} when listing models.`, 502, 'PROVIDER_OUTAGE', true);
+        const detail = parseOllamaErrorDetail(await res.text().catch(() => ''));
+        throw new ProviderError(
+          `Ollama returned HTTP ${res.status} when listing models${detail ? `: ${detail}` : '.'}`,
+          502,
+          'PROVIDER_OUTAGE',
+          true,
+        );
       }
       const data = (await res.json()) as { models?: Array<{ name?: string }> };
       return (data.models || [])
@@ -504,31 +549,47 @@ export class OllamaProvider implements LLMProvider {
     }
   }
 
-  async generateDraft(
-    input: DraftGenerationInput,
-    modelOverride?: string,
-    _options?: { freeTierOnly?: boolean },
-  ): Promise<StructuredDraftOutput> {
-    const baseUrl = this.getValidatedBaseUrl();
-    const modelId = (modelOverride || this.defaultModel || '').trim();
-    if (!modelId) {
-      throw new ProviderError('OLLAMA_MODEL is not configured.', 422, 'MISSING_OLLAMA_MODEL', false);
-    }
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 45000);
+  private async resolveAvailableModel(baseUrl: string, requestedModel: string): Promise<string> {
     try {
-      const res = await fetch(`${baseUrl}/api/generate`, {
+      const tags = await this.listModels();
+      if (tags.length === 0) return requestedModel;
+      const lower = requestedModel.toLowerCase();
+      const exact = tags.find((m) => m.id.toLowerCase() === lower);
+      if (exact) return exact.id;
+      const withLatest = tags.find((m) => m.id.toLowerCase() === `${lower}:latest`);
+      if (withLatest) return withLatest.id;
+      const prefix = tags.find((m) => m.id.toLowerCase().startsWith(`${lower}:`));
+      if (prefix) return prefix.id;
+      const nonEmbed = tags.filter((m) => !/embed|nomic|mxbai|bge/i.test(m.id));
+      if (nonEmbed.length > 0 && lower === 'llama3.2') {
+        // Auto-pick first chat/generation model if generic default llama3.2 was never pulled
+        return nonEmbed[0].id;
+      }
+      throw new ProviderError(
+        `Ollama model "${requestedModel}" is not installed on ${baseUrl}. Available models: ${tags.map((t) => t.id).join(', ')}`,
+        400,
+        'UNSUPPORTED_MODEL',
+        false,
+      );
+    } catch (err) {
+      if (err instanceof ProviderError && err.code === 'UNSUPPORTED_MODEL') throw err;
+      return requestedModel;
+    }
+  }
+
+  private async callOllamaCompletion(
+    baseUrl: string,
+    endpoint: '/api/generate' | '/api/chat',
+    body: Record<string, unknown>,
+  ): Promise<{ ok: boolean; status: number; errorDetail: string; text: string }> {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 120000);
+    try {
+      const res = await fetch(`${baseUrl}${endpoint}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: ctrl.signal,
-        body: JSON.stringify({
-          model: modelId,
-          prompt:
-            buildDraftPrompt(input) +
-            '\nReturn JSON object with keys: title, hook, script, description, hashtags, suggested_scenes, sourced_facts, creative_suggestions, claims_to_check, cited_source_urls.',
-          format: 'json',
-          stream: false,
-        }),
+        body: JSON.stringify(body),
       });
       if (res.status === 403) {
         throw new ProviderError(
@@ -538,30 +599,109 @@ export class OllamaProvider implements LLMProvider {
           false,
         );
       }
-      if (res.status === 404) {
+      const rawText = await res.text().catch(() => '');
+      if (!res.ok) {
+        return { ok: false, status: res.status, errorDetail: parseOllamaErrorDetail(rawText), text: '' };
+      }
+      let jsonBody: { response?: string; message?: { content?: string }; error?: string } = {};
+      try {
+        jsonBody = JSON.parse(rawText) as typeof jsonBody;
+      } catch {
+        return { ok: false, status: 502, errorDetail: 'Ollama returned invalid JSON wrapper.', text: '' };
+      }
+      if (jsonBody.error) {
+        return { ok: false, status: 400, errorDetail: String(jsonBody.error), text: '' };
+      }
+      const content = endpoint === '/api/chat' ? jsonBody.message?.content || jsonBody.response || '' : jsonBody.response || '';
+      return { ok: true, status: res.status, errorDetail: '', text: String(content) };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async generateDraft(
+    input: DraftGenerationInput,
+    modelOverride?: string,
+    _options?: { freeTierOnly?: boolean },
+  ): Promise<StructuredDraftOutput> {
+    const baseUrl = this.getValidatedBaseUrl();
+    const requestedModel = (modelOverride || this.defaultModel || '').trim();
+    if (!requestedModel) {
+      throw new ProviderError('OLLAMA_MODEL is not configured.', 422, 'MISSING_OLLAMA_MODEL', false);
+    }
+
+    const promptText =
+      buildDraftPrompt(input) +
+      '\nReturn ONLY a valid JSON object with keys: title, hook, script, description, hashtags, suggested_scenes, sourced_facts, creative_suggestions, claims_to_check, cited_source_urls.';
+    const systemText =
+      'You are a factual short-form video script editor. Respond ONLY with a valid JSON object matching the schema. Do not include markdown fences or extra commentary.';
+
+    try {
+      const modelId = await this.resolveAvailableModel(baseUrl, requestedModel);
+
+      // 1) Standard Ollama /api/generate with JSON mode
+      let attempt = await this.callOllamaCompletion(baseUrl, '/api/generate', {
+        model: modelId,
+        prompt: promptText,
+        format: 'json',
+        stream: false,
+      });
+
+      // 2) Fallback: if HTTP 400/404/422 (e.g. proxy or model rejects `format: 'json'` or prefers /api/chat), retry cleanly
+      if (!attempt.ok && [400, 404, 422].includes(attempt.status)) {
+        const chatAttempt = await this.callOllamaCompletion(baseUrl, '/api/chat', {
+          model: modelId,
+          messages: [
+            { role: 'system', content: systemText },
+            { role: 'user', content: promptText },
+          ],
+          format: 'json',
+          stream: false,
+        });
+        if (chatAttempt.ok) {
+          attempt = chatAttempt;
+        } else if (chatAttempt.status === 400) {
+          // 3) Final fallback: /api/chat without `format: 'json'` for models/proxies rejecting format parameter
+          const plainChatAttempt = await this.callOllamaCompletion(baseUrl, '/api/chat', {
+            model: modelId,
+            messages: [
+              { role: 'system', content: systemText },
+              { role: 'user', content: promptText },
+            ],
+            stream: false,
+          });
+          if (plainChatAttempt.ok) {
+            attempt = plainChatAttempt;
+          } else {
+            attempt = plainChatAttempt;
+          }
+        } else {
+          attempt = chatAttempt;
+        }
+      }
+
+      if (!attempt.ok) {
+        if (attempt.status === 404) {
+          throw new ProviderError(
+            `Ollama model "${modelId}" was not found on ${baseUrl}${attempt.errorDetail ? ` (${attempt.errorDetail})` : ''}. Pull the model (e.g. ollama pull ${modelId}) or select another model in Settings.`,
+            400,
+            'UNSUPPORTED_MODEL',
+            false,
+          );
+        }
         throw new ProviderError(
-          `Ollama model "${modelId}" was not found on ${baseUrl}. Pull the model or update OLLAMA_MODEL.`,
-          400,
-          'UNSUPPORTED_MODEL',
-          false,
+          `Ollama request failed with HTTP ${attempt.status}${attempt.errorDetail ? `: ${attempt.errorDetail}` : '.'}`,
+          attempt.status === 429 ? 429 : attempt.status === 400 ? 400 : 502,
+          'PROVIDER_ERROR',
+          attempt.status >= 500 || attempt.status === 429,
         );
       }
-      if (!res.ok) {
-        throw new ProviderError(`Ollama request failed with HTTP ${res.status}.`, res.status === 429 ? 429 : 502, 'PROVIDER_ERROR', res.status >= 500);
-      }
-      const data = (await res.json()) as { response?: string };
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(data.response || '');
-      } catch {
-        throw new ProviderError('Ollama returned malformed JSON output.', 502, 'MALFORMED_OUTPUT', true);
-      }
+
+      const parsed = extractJsonFromModelText(attempt.text);
       return validateStructuredDraftPayload(parsed, 'ollama', modelId, input.sourceMaterial?.url);
     } catch (err) {
       if (err instanceof ProviderError) throw err;
       throw new ProviderError(`Ollama failure: ${redactSecrets(err)}`, 503, 'PROVIDER_OUTAGE', true);
-    } finally {
-      clearTimeout(timer);
     }
   }
 }

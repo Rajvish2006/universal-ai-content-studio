@@ -256,13 +256,98 @@ function escapeAssText(raw: string, maxChars = 140): string {
     .slice(0, maxChars);
 }
 
-function buildStoryboardAss(params: {
+function formatSrtTime(totalSeconds: number): string {
+  const s = Math.max(0, totalSeconds);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = Math.floor(s % 60);
+  const ms = Math.floor((s - Math.floor(s)) * 1000);
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
+}
+
+export function mapLanguageToIso639(language?: string | null): string {
+  const lower = String(language || 'English').trim().toLowerCase();
+  if (lower.startsWith('hi') && !lower.includes('hinglish')) return 'hi';
+  if (lower.startsWith('es') || lower.includes('spanish')) return 'es';
+  if (lower.startsWith('fr')) return 'fr';
+  if (lower.startsWith('de')) return 'de';
+  if (lower.startsWith('pt')) return 'pt';
+  if (lower.startsWith('ja')) return 'ja';
+  return 'en';
+}
+
+function extractCaptionSegments(params: {
+  duration: number;
+  title?: string;
+  hook?: string;
+  scriptText?: string;
+  suggestedScenes?: Array<{ timestamp_range?: string; visual_cue?: string; narration_line?: string }>;
+}): Array<{ start: number; end: number; main: string; cue: string }> {
+  const scenes = (params.suggestedScenes || []).filter((s) => (s.narration_line || s.visual_cue || '').trim());
+  const scriptLines = (params.scriptText || '')
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+  const hookClean = (params.hook || '').trim();
+  const combinedLines =
+    hookClean && (!scriptLines.length || !scriptLines[0].toLowerCase().includes(hookClean.toLowerCase().slice(0, 20)))
+      ? [hookClean, ...scriptLines]
+      : scriptLines.length > 0
+        ? scriptLines
+        : [hookClean || params.title || 'Automated short-form video.'];
+
+  const chunks: Array<{ main: string; cue: string }> =
+    scenes.length > 0
+      ? scenes.map((s) => ({
+          main: escapeAssText(s.narration_line || s.visual_cue || '', 150),
+          cue: escapeAssText(s.visual_cue ? `Visual: ${s.visual_cue}` : '', 90),
+        }))
+      : combinedLines.slice(0, 10).map((line) => ({ main: escapeAssText(line, 150), cue: '' }));
+
+  const safeChunks = chunks.length > 0 ? chunks : [{ main: escapeAssText(params.title || 'Short-form draft'), cue: '' }];
+  const slice = params.duration / safeChunks.length;
+  return safeChunks.map((chunk, idx) => ({
+    start: idx * slice,
+    end: idx === safeChunks.length - 1 ? params.duration : (idx + 1) * slice,
+    main: chunk.main,
+    cue: chunk.cue,
+  }));
+}
+
+export function buildSrtSubtitles(params: {
   duration: number;
   title?: string;
   hook?: string;
   scriptText?: string;
   suggestedScenes?: Array<{ timestamp_range?: string; visual_cue?: string; narration_line?: string }>;
 }): string {
+  const duration = Math.min(180, Math.max(5, Number(params.duration) || 35));
+  const segments = extractCaptionSegments({ ...params, duration });
+  return segments
+    .map(
+      (seg, idx) =>
+        `${idx + 1}\n${formatSrtTime(seg.start)} --> ${formatSrtTime(seg.end)}\n${seg.main}`,
+    )
+    .join('\n\n')
+    .concat('\n');
+}
+
+function buildStoryboardAss(params: {
+  duration: number;
+  title?: string;
+  hook?: string;
+  scriptText?: string;
+  suggestedScenes?: Array<{ timestamp_range?: string; visual_cue?: string; narration_line?: string }>;
+  subtitleStyle?: string;
+}): string {
+  const styleChoice = (params.subtitleStyle || 'Bold').toLowerCase();
+  const sceneStyle =
+    styleChoice === 'minimal'
+      ? 'Style: Scene,Noto Sans,42,&H00FFFFFF,&H000000FF,&H00000000,&H60000000,0,0,0,0,100,100,0,0,1,3,2,2,75,75,180,1'
+      : styleChoice === 'high contrast'
+        ? 'Style: Scene,Noto Sans,56,&H0000FFFF,&H000000FF,&H00000000,&HE0000000,-1,0,0,0,100,100,0,0,3,20,0,5,70,70,150,1'
+        : 'Style: Scene,Noto Sans,50,&H00F8FAFC,&H000000FF,&H000F172A,&HC0090B11,-1,0,0,0,100,100,0,0,3,18,0,5,75,75,140,1';
+
   const header = `[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
@@ -272,7 +357,7 @@ WrapStyle: 1
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Title,Noto Sans,56,&H00FFFFFF,&H000000FF,&H000F172A,&HB0090B11,-1,0,0,0,100,100,0,0,3,16,0,8,70,70,150,1
-Style: Scene,Noto Sans,50,&H00F8FAFC,&H000000FF,&H000F172A,&HC0090B11,-1,0,0,0,100,100,0,0,3,18,0,5,75,75,140,1
+${sceneStyle}
 Style: Cue,Noto Sans,34,&H0093C5FD,&H000000FF,&H000F172A,&HA0090B11,0,0,0,0,100,100,0,0,3,12,0,2,75,75,170,1
 
 [Events]
@@ -285,28 +370,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     lines.push(`Dialogue: 0,0:00:00.00,${formatAssTime(params.duration)},Title,,0,0,0,,${headline}`);
   }
 
-  const scenes = (params.suggestedScenes || []).filter((s) => (s.narration_line || s.visual_cue || '').trim());
-  const chunks: Array<{ main: string; cue: string }> =
-    scenes.length > 0
-      ? scenes.map((s) => ({
-          main: escapeAssText(s.narration_line || s.visual_cue || '', 150),
-          cue: escapeAssText(s.visual_cue ? `Visual: ${s.visual_cue}` : '', 90),
-        }))
-      : (params.scriptText || params.title || 'Automated short-form video.')
-          .split(/(?<=[.!?])\s+|\n+/)
-          .map((x) => x.trim())
-          .filter(Boolean)
-          .slice(0, 8)
-          .map((line) => ({ main: escapeAssText(line, 150), cue: '' }));
-
-  const safeChunks = chunks.length > 0 ? chunks : [{ main: escapeAssText(params.title || 'Short-form draft'), cue: '' }];
-  const slice = params.duration / safeChunks.length;
-  safeChunks.forEach((chunk, idx) => {
-    const start = idx * slice;
-    const end = idx === safeChunks.length - 1 ? params.duration : (idx + 1) * slice;
-    lines.push(`Dialogue: 0,${formatAssTime(start)},${formatAssTime(end)},Scene,,0,0,0,,${chunk.main}`);
-    if (chunk.cue) {
-      lines.push(`Dialogue: 0,${formatAssTime(start)},${formatAssTime(end)},Cue,,0,0,0,,${chunk.cue}`);
+  const segments = extractCaptionSegments(params);
+  segments.forEach((seg) => {
+    lines.push(`Dialogue: 0,${formatAssTime(seg.start)},${formatAssTime(seg.end)},Scene,,0,0,0,,${seg.main}`);
+    if (seg.cue) {
+      lines.push(`Dialogue: 0,${formatAssTime(seg.start)},${formatAssTime(seg.end)},Cue,,0,0,0,,${seg.cue}`);
     }
   });
 
@@ -324,12 +392,13 @@ export async function runPersistentRenderJob(
     durationSeconds: number;
     includeNarration?: boolean;
     ttsProvider?: string;
+    subtitleStyle?: string;
     title?: string;
     hook?: string;
     scriptText?: string;
     suggestedScenes?: Array<{ timestamp_range?: string; visual_cue?: string; narration_line?: string }>;
   },
-): Promise<{ outputPath: string; encoder: string; mode: 'user_footage' | 'ai_synthesized' }> {
+): Promise<{ outputPath: string; subtitlePath: string; encoder: string; mode: 'user_footage' | 'ai_synthesized' }> {
   const toolchain = await detectMediaToolchain();
   if (!toolchain.ffmpegAvailable) {
     throw new Error(
@@ -348,8 +417,10 @@ export async function runPersistentRenderJob(
   }
 
   const outputPath = getOwnerExportPath(params.ownerUid, params.channelId, params.contentId);
+  const subtitlePath = outputPath.replace(/\.mp4$/, '.srt');
   const assPath = outputPath.replace(/\.mp4$/, '.ass');
   const duration = Math.min(180, Math.max(5, Number(params.durationSeconds) || 35));
+  const burnSubtitles = (params.subtitleStyle || 'Bold').trim().toLowerCase() !== 'none';
 
   const appendJobLog = (line: string, progress?: number) => {
     const job = db
@@ -370,9 +441,10 @@ export async function runPersistentRenderJob(
     await generateOptionalNarration(params.scriptText, narrationPath, activeTtsProvider);
   }
 
+  // Always write persistent .srt subtitle track for closed captions & download
   fs.writeFileSync(
-    assPath,
-    buildStoryboardAss({
+    subtitlePath,
+    buildSrtSubtitles({
       duration,
       title: params.title,
       hook: params.hook,
@@ -381,6 +453,21 @@ export async function runPersistentRenderJob(
     }),
     'utf8',
   );
+
+  if (burnSubtitles) {
+    fs.writeFileSync(
+      assPath,
+      buildStoryboardAss({
+        duration,
+        title: params.title,
+        hook: params.hook,
+        scriptText: params.scriptText,
+        suggestedScenes: params.suggestedScenes,
+        subtitleStyle: params.subtitleStyle,
+      }),
+      'utf8',
+    );
+  }
 
   const safeAssFilterPath = assPath.replace(/\\/g, '/').replace(/:/g, '\\:');
   const renderMode: 'user_footage' | 'ai_synthesized' = resolvedInput ? 'user_footage' : 'ai_synthesized';
@@ -400,9 +487,10 @@ export async function runPersistentRenderJob(
         ? ['-i', narrationPath]
         : ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo'];
 
+      const subtitleFilter = burnSubtitles ? `ass=${safeAssFilterPath},` : '';
       const vf = resolvedInput
-        ? `scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,eq=brightness=-0.10:contrast=1.06,ass=${safeAssFilterPath},drawbox=x=0:y=1906:w=iw*(t/${duration}):h=14:color=0x38bdf8@0.9:t=fill`
-        : `ass=${safeAssFilterPath},drawbox=x=0:y=1906:w=iw*(t/${duration}):h=14:color=0x38bdf8@0.9:t=fill`;
+        ? `scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,eq=brightness=-0.10:contrast=1.06,${subtitleFilter}drawbox=x=0:y=1906:w=iw*(t/${duration}):h=14:color=0x38bdf8@0.9:t=fill`
+        : `${subtitleFilter}drawbox=x=0:y=1906:w=iw*(t/${duration}):h=14:color=0x38bdf8@0.9:t=fill`;
 
       const args = [
         '-y',
@@ -470,7 +558,7 @@ export async function runPersistentRenderJob(
 
   let usedEncoder: 'h264_nvenc' | 'libx264' = toolchain.nvencAvailable ? 'h264_nvenc' : 'libx264';
   appendJobLog(
-    `Starting vertical 1080x1920 render (${renderMode}, ${usedEncoder})...`,
+    `Starting vertical 1080x1920 render (${renderMode}, ${usedEncoder}, subtitles=${params.subtitleStyle || 'Bold'})...`,
     35,
   );
 
@@ -499,15 +587,15 @@ export async function runPersistentRenderJob(
   }
 
   appendJobLog(
-    `Render complete (${renderMode}, ${usedEncoder}). Captions are estimated from script timing.`,
+    `Render complete (${renderMode}, ${usedEncoder}) with .srt subtitle track ready.`,
     100,
   );
   addOwnerLog(
     db,
     params.ownerUid,
     'renderer',
-    `Rendered content #${params.contentId} (${renderMode}, ${usedEncoder}).`,
+    `Rendered content #${params.contentId} (${renderMode}, ${usedEncoder}) + .srt subtitles.`,
     params.channelId,
   );
-  return { outputPath, encoder: usedEncoder, mode: renderMode };
+  return { outputPath, subtitlePath, encoder: usedEncoder, mode: renderMode };
 }

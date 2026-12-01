@@ -434,6 +434,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
   const [drafts, setDrafts] = useState([]);
   const [assets, setAssets] = useState([]);
   const [jobs, setJobs] = useState([]);
+  const [batches, setBatches] = useState([]);
   const [published, setPublished] = useState([]);
   const [logs, setLogs] = useState([]);
   const [dashboard, setDashboard] = useState(null);
@@ -442,10 +443,11 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const [preselectedTrend, setPreselectedTrend] = useState(null);
+  const [focusedBatchId, setFocusedBatchId] = useState('');
 
   async function load() {
     try {
-      const [d, c, n, t, p, a, j, pub, l, s] = await Promise.all([
+      const [d, c, n, t, p, a, j, b, pub, l, s] = await Promise.all([
         api('/dashboard'),
         api('/channels'),
         api('/niches'),
@@ -453,6 +455,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
         api('/content'),
         api('/assets'),
         api('/jobs'),
+        api('/batches'),
         api('/published'),
         api('/logs'),
         api(`/settings?origin=${encodeURIComponent(window.location.origin)}`),
@@ -464,6 +467,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
       setDrafts(p);
       setAssets(a);
       setJobs(j);
+      setBatches(b);
       setPublished(pub);
       setLogs(l);
       setSettings(s);
@@ -473,11 +477,52 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
     }
   }
 
+  const hasActiveWork = useMemo(
+    () =>
+      jobs.some((j) => j.status === 'pending' || j.status === 'running') ||
+      batches.some((b) => b.current_phase === 'generating_scripts' || b.current_phase === 'rendering_videos'),
+    [jobs, batches],
+  );
+
   useEffect(() => {
     load();
-    const timer = setInterval(load, 15000);
-    return () => clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    const timer = setInterval(load, hasActiveWork ? 2500 : 15000);
+    return () => clearInterval(timer);
+  }, [hasActiveWork]);
+
+  function navigateToBatchQueue(batchId) {
+    if (batchId) setFocusedBatchId(batchId);
+    setPage('Publishing & Queue');
+    try {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch {
+      // ignore
+    }
+  }
+
+  async function downloadSrtFile(subtitleUrl, contentId) {
+    try {
+      const token = await getFreshIdToken(false);
+      const resp = await fetch(`${subtitleUrl}${subtitleUrl.includes('?') ? '&' : '?'}download=1`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!resp.ok) throw new Error('Could not download .srt subtitles.');
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `content-${contentId}.srt`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (e) {
+      setError(e.message);
+    }
+  }
 
   async function act(fn, message) {
     setBusy(true);
@@ -658,6 +703,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
                 setPreselectedTrend(trendInfo);
                 setPage('Content & Media');
               }}
+              onBatchQueued={(batchId) => navigateToBatchQueue(batchId)}
             />
           )}
           {page === 'Content & Media' && (
@@ -670,6 +716,8 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
               firebaseUser={firebaseUser}
               preselectedTrend={preselectedTrend}
               onClearPreselectedTrend={() => setPreselectedTrend(null)}
+              onNavigateToQueue={(batchId) => navigateToBatchQueue(batchId)}
+              onDownloadSrt={downloadSrtFile}
               act={act}
               busy={busy}
               setError={setError}
@@ -681,11 +729,14 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
               channels={channels}
               drafts={drafts}
               jobs={jobs}
+              batches={batches}
+              focusedBatchId={focusedBatchId}
               published={published}
               logs={logs}
               dashboard={dashboard}
               settings={settings}
               firebaseUser={firebaseUser}
+              onDownloadSrt={downloadSrtFile}
               act={act}
               busy={busy}
             />
@@ -1201,7 +1252,7 @@ function ChannelManager({ channels, niches, settings, act, busy, setError, setNo
   );
 }
 
-function TrendManager({ trends, niches, channels, act, busy, setNotice, onDraftFromTrend }) {
+function TrendManager({ trends, niches, channels, act, busy, setNotice, onDraftFromTrend, onBatchQueued }) {
   const [niche, setNiche] = useState('');
   const [topicQuery, setTopicQuery] = useState('');
   const [feedUrl, setFeedUrl] = useState('');
@@ -1270,7 +1321,7 @@ function TrendManager({ trends, niches, channels, act, busy, setNotice, onDraftF
   async function submitBatchFromSources(e) {
     e.preventDefault();
     if (!selectedIds.length || !batchChannelId) return;
-    await act(async () => {
+    const queued = await act(async () => {
       const res = await api('/trends/create-batch', {
         method: 'POST',
         body: JSON.stringify({
@@ -1287,9 +1338,13 @@ function TrendManager({ trends, niches, channels, act, busy, setNotice, onDraftF
       setShowBatchForm(false);
       setSelectedIds([]);
       setNotice(
-        `Queued ${res.total_planned} batch video(s) across ${res.waves.length} rolling ${res.rolling_window_days}-day wave(s). Wave 1 (${res.immediate_wave_count}) is generating now.`,
+        `Queued ${res.total_planned} batch video(s) across ${res.waves.length} rolling ${res.rolling_window_days}-day wave(s). Wave 1 scripts generate first, then videos render automatically.`,
       );
+      return res;
     });
+    if (queued?.batch_id) {
+      onBatchQueued?.(queued.batch_id);
+    }
   }
 
   return (
@@ -1591,6 +1646,8 @@ function ContentAndMediaManager({
   firebaseUser,
   preselectedTrend,
   onClearPreselectedTrend,
+  onNavigateToQueue,
+  onDownloadSrt,
   act,
   busy,
   setError,
@@ -1609,6 +1666,7 @@ function ContentAndMediaManager({
   const [ollamaUrlInput, setOllamaUrlInput] = useState(settings.ollama_url || '');
   const [rights, setRights] = useState('user_owned');
   const [includeNarration, setIncludeNarration] = useState(false);
+  const [subtitleStyle, setSubtitleStyle] = useState('Bold');
   const [previewUrls, setPreviewUrls] = useState({});
 
   // Guided production questions (when picking content or planning)
@@ -1639,6 +1697,7 @@ function ContentAndMediaManager({
       }
       if (channels[0].content_brief) setPlanBrief(channels[0].content_brief);
       if (channels[0].audience) setAudience(channels[0].audience);
+      if (channels[0].subtitle_style) setSubtitleStyle(channels[0].subtitle_style);
     }
   }, [channels, channelId]);
 
@@ -1655,11 +1714,12 @@ function ContentAndMediaManager({
     setModelError('');
     try {
       const res = await api(`/ai/models?provider=${encodeURIComponent(targetProvider)}`);
-      setModels(res.models || []);
-      if (res.configured_model) {
+      const list = res.models || [];
+      setModels(list);
+      if (res.configured_model && (list.length === 0 || list.some((m) => m.id === res.configured_model))) {
         setSelectedModel(res.configured_model);
-      } else if (res.models?.length) {
-        setSelectedModel(res.models[0].id);
+      } else if (list.length) {
+        setSelectedModel(list[0].id);
       } else {
         setSelectedModel('');
       }
@@ -1689,37 +1749,69 @@ function ContentAndMediaManager({
 
   async function submitDraft(e, autoRenderAfter = false) {
     if (e) e.preventDefault();
-    await act(async () => {
-      const created = await api('/content/generate', {
-        method: 'POST',
-        body: JSON.stringify({
-          channel_id: Number(channelId),
-          trend_id: trendId ? Number(trendId) : null,
-          topic,
-          content_kind: contentKind,
-          audience,
-          cta,
-          angle,
-          language,
-          tone,
-          duration_seconds: Number(durationSeconds),
-          provider,
-          model: selectedModel || undefined,
-        }),
-      });
-      if (autoRenderAfter && created?.id) {
-        await api(`/content/${created.id}/render`, {
+    const renderInfo = await act(
+      async () => {
+        const created = await api('/content/generate', {
           method: 'POST',
-          body: JSON.stringify({ include_narration: includeNarration }),
+          body: JSON.stringify({
+            channel_id: Number(channelId),
+            trend_id: trendId ? Number(trendId) : null,
+            topic,
+            content_kind: contentKind,
+            audience,
+            cta,
+            angle,
+            language,
+            tone,
+            duration_seconds: Number(durationSeconds),
+            provider,
+            model: selectedModel || undefined,
+          }),
         });
-      }
-    }, autoRenderAfter ? 'AI draft generated & vertical MP4 rendered' : 'Structured draft generated — review required before publishing');
+        if (autoRenderAfter && created?.id) {
+          const queued = await api(`/content/${created.id}/render`, {
+            method: 'POST',
+            body: JSON.stringify({
+              include_narration: includeNarration,
+              subtitle_style: subtitleStyle,
+              async: true,
+            }),
+          });
+          return queued;
+        }
+        return null;
+      },
+      autoRenderAfter
+        ? 'Script drafted — rendering video with subtitles in Publishing & Queue'
+        : 'Structured draft generated — review required before publishing',
+    );
     setTopic('');
+    if (autoRenderAfter && renderInfo?.queued) {
+      onNavigateToQueue?.(renderInfo.batch_id || `single-${renderInfo.content_id}`);
+    }
+  }
+
+  async function triggerAsyncRender(draft) {
+    const queued = await act(
+      () =>
+        api(`/content/${draft.id}/render`, {
+          method: 'POST',
+          body: JSON.stringify({
+            include_narration: includeNarration,
+            subtitle_style: subtitleStyle,
+            async: true,
+          }),
+        }),
+      `Queued video render for "${draft.title}"`,
+    );
+    if (queued?.queued) {
+      onNavigateToQueue?.(queued.batch_id || `single-${draft.id}`);
+    }
   }
 
   async function submitMonthPlan(e) {
     e.preventDefault();
-    await act(async () => {
+    const planned = await act(async () => {
       const res = await api(`/channels/${channelId}/plan-month`, {
         method: 'POST',
         body: JSON.stringify({
@@ -1735,6 +1827,7 @@ function ContentAndMediaManager({
           language,
           tone,
           duration_seconds: Number(durationSeconds),
+          subtitle_style: subtitleStyle,
           auto_research: planAutoResearch,
           auto_render: planAutoRender,
           include_narration: includeNarration,
@@ -1743,9 +1836,13 @@ function ContentAndMediaManager({
         }),
       });
       setNotice(
-        `Planned ${res.total_planned} ${res.content_kind} video(s) across ${res.days} days in ${res.waves.length} rolling ${res.rolling_window_days}-day wave(s). Wave 1 (${res.immediate_wave_count} video(s)) is generating now; next wave triggers after 2 days.`,
+        `Planned ${res.total_planned} ${res.content_kind} video(s) across ${res.days} days (${res.waves.length} waves). Generating scripts first, then rendering videos in Publishing & Queue.`,
       );
+      return res;
     });
+    if (planned?.batch_id) {
+      onNavigateToQueue?.(planned.batch_id);
+    }
   }
 
   async function loadVideoPreview(draft) {
@@ -2092,14 +2189,25 @@ function ContentAndMediaManager({
               <span>Include free Gemini 3.8 Flash-Lite TTS voiceover during render</span>
             </label>
           )}
-          <label>
-            Rights declaration
-            <select value={rights} onChange={(e) => setRights(e.target.value)}>
-              <option value="user_owned">User owned footage</option>
-              <option value="licensed">Licensed stock/music</option>
-              <option value="original_ai">Original AI media</option>
-            </select>
-          </label>
+          <div className="two-col" style={{ marginTop: 6 }}>
+            <label>
+              Rights declaration
+              <select value={rights} onChange={(e) => setRights(e.target.value)}>
+                <option value="user_owned">User owned footage</option>
+                <option value="licensed">Licensed stock/music</option>
+                <option value="original_ai">Original AI media</option>
+              </select>
+            </label>
+            <label>
+              Burned-in &amp; .srt Subtitle Style
+              <select value={subtitleStyle} onChange={(e) => setSubtitleStyle(e.target.value)}>
+                <option value="Bold">Bold (High-visibility Shorts/Reels)</option>
+                <option value="High Contrast">High Contrast (Boxed captions)</option>
+                <option value="Minimal">Minimal Clean</option>
+                <option value="None">None (.srt file only)</option>
+              </select>
+            </label>
+          </div>
           <input
             type="file"
             accept=".mp4,.mov,.mkv,.webm,video/mp4,video/quicktime,video/webm,video/x-matroska"
@@ -2251,19 +2359,10 @@ function ContentAndMediaManager({
                 </button>
                 <button
                   className="button secondary"
-                  disabled={busy || d.status === 'canceled' || d.status === 'published'}
-                  onClick={() =>
-                    act(
-                      () =>
-                        api(`/content/${d.id}/render`, {
-                          method: 'POST',
-                          body: JSON.stringify({ include_narration: includeNarration }),
-                        }),
-                      'Render complete',
-                    )
-                  }
+                  disabled={busy || d.status === 'canceled' || d.status === 'published' || d.status === 'rendering'}
+                  onClick={() => triggerAsyncRender(d)}
                 >
-                  <Video size={14} /> Render MP4
+                  <Video size={14} /> {d.status === 'rendering' ? 'Rendering…' : 'Render MP4'}
                 </button>
                 {d.status !== 'canceled' && d.status !== 'published' && (
                   <button
@@ -2272,6 +2371,11 @@ function ContentAndMediaManager({
                     onClick={() => act(() => api(`/content/${d.id}/cancel`, { method: 'POST' }), `Canceled draft #${d.id}`)}
                   >
                     <XCircle size={13} /> Cancel Item
+                  </button>
+                )}
+                {d.subtitle_url && (
+                  <button className="button secondary" onClick={() => onDownloadSrt(d.subtitle_url, d.id)}>
+                    <Download size={13} /> .srt Subtitles
                   </button>
                 )}
                 {d.rendered_url && (
@@ -2345,14 +2449,83 @@ function ContentAndMediaManager({
   );
 }
 
-function PublishingAndQueue({ channels, drafts, jobs, published, dashboard, settings, firebaseUser, act, busy }) {
+function PublishingAndQueue({
+  channels,
+  drafts,
+  jobs,
+  batches,
+  focusedBatchId,
+  published,
+  dashboard,
+  settings,
+  firebaseUser,
+  onDownloadSrt,
+  act,
+  busy,
+}) {
   const [selectedDraftId, setSelectedDraftId] = useState('');
   const [privacyStatus, setPrivacyStatus] = useState('private');
   const [publishAt, setPublishAt] = useState('');
   const [confirmLive, setConfirmLive] = useState(false);
 
+  // Subtitle & Caption controls for Video / Shorts / Reels upload
+  const [uploadTitle, setUploadTitle] = useState('');
+  const [uploadCaption, setUploadCaption] = useState('');
+  const [uploadSubtitles, setUploadSubtitles] = useState(true);
+  const [subtitleLanguage, setSubtitleLanguage] = useState('English');
+  const [showSrtEditor, setShowSrtEditor] = useState(false);
+  const [srtDraftText, setSrtDraftText] = useState('');
+
   const selectedDraft = drafts.find((d) => String(d.id) === selectedDraftId);
   const selectedChannel = selectedDraft ? channels.find((c) => c.id === selectedDraft.channel_id) : null;
+
+  useEffect(() => {
+    if (!selectedDraft) {
+      setUploadTitle('');
+      setUploadCaption('');
+      setSrtDraftText('');
+      return;
+    }
+    setUploadTitle(selectedDraft.title || '');
+    const tags = (selectedDraft.hashtags || []).join(' ');
+    const defaultCap =
+      selectedDraft.caption_text ||
+      (selectedChannel?.platform === 'instagram'
+        ? `${selectedDraft.title || ''}\n\n${selectedDraft.description || ''}\n\n${tags}`
+        : `${selectedDraft.description || ''}\n\n${tags}`
+      ).trim();
+    setUploadCaption(defaultCap);
+    setSubtitleLanguage(selectedDraft.language || 'English');
+    setSrtDraftText('');
+    setShowSrtEditor(false);
+  }, [selectedDraftId]);
+
+  async function loadSrtForEditor() {
+    if (!selectedDraft?.subtitle_url) return;
+    const token = await getFreshIdToken(false);
+    const resp = await fetch(selectedDraft.subtitle_url, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (resp.ok) {
+      setSrtDraftText(await resp.text());
+    }
+    setShowSrtEditor(true);
+  }
+
+  async function saveUploadMetadata() {
+    if (!selectedDraft) return;
+    await act(
+      () =>
+        api(`/content/${selectedDraft.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            caption_text: uploadCaption,
+            ...(showSrtEditor && srtDraftText.trim() ? { srt_content: srtDraftText } : {}),
+          }),
+        }),
+      'Upload caption & subtitles saved',
+    );
+  }
 
   async function publishInstagramWithDefaultBucket(draft) {
     if (
@@ -2379,18 +2552,204 @@ function PublishingAndQueue({ channels, drafts, jobs, published, dashboard, sett
     }
     return api(`/publish/instagram/${draft.id}`, {
       method: 'POST',
-      body: JSON.stringify({ confirm_live: confirmLive }),
+      body: JSON.stringify({
+        confirm_live: confirmLive,
+        caption: uploadCaption || undefined,
+        include_subtitles_in_caption: uploadSubtitles,
+      }),
     });
   }
 
+  const orderedBatches = useMemo(() => {
+    if (!focusedBatchId) return batches;
+    return [...batches].sort((a, b) => (a.batch_id === focusedBatchId ? -1 : b.batch_id === focusedBatchId ? 1 : 0));
+  }, [batches, focusedBatchId]);
+
+  const ytHasCaptionScope = Boolean(
+    selectedChannel?.granted_scopes?.includes('youtube.force-ssl') ||
+      selectedChannel?.granted_scopes?.includes('youtubepartner'),
+  );
+
   return (
     <>
+      <section className="panel" style={{ marginBottom: 14 }}>
+        <div className="panel-header">
+          <div>
+            <h2>Batch-Wise Pipeline Progress (Scripts First → Video Renders)</h2>
+            <p>
+              Tracks each batch &amp; render wave live: all wave scripts generate first, then videos render with burned-in &amp; .srt subtitles.
+            </p>
+          </div>
+          <span className="meta-chip ok">{orderedBatches.length} batch / render group(s)</span>
+        </div>
+        {orderedBatches.length ? (
+          <div className="batch-list">
+            {orderedBatches.map((b) => {
+              const scriptsDone = b.scripts_completed >= b.total_items - b.canceled_count && b.total_items > b.canceled_count;
+              const videosDone = b.videos_completed >= b.total_items - b.canceled_count && b.total_items > b.canceled_count;
+              const phaseLabel =
+                b.current_phase === 'generating_scripts'
+                  ? '1/3 Generating Scripts'
+                  : b.current_phase === 'rendering_videos'
+                    ? '2/3 Rendering Videos'
+                    : b.current_phase === 'completed'
+                      ? 'Completed (Ready to Publish)'
+                      : b.current_phase === 'published'
+                        ? 'Published'
+                        : b.current_phase === 'canceled'
+                          ? 'Canceled'
+                          : b.current_phase === 'failed'
+                            ? 'Attention Needed'
+                            : 'Scripts Ready';
+
+              return (
+                <article
+                  key={b.batch_id}
+                  className={`batch-card ${focusedBatchId === b.batch_id ? 'focused' : ''}`}
+                >
+                  <div className="batch-head">
+                    <div>
+                      <b>
+                        {b.is_batch ? `Batch ${b.batch_id}` : `Video #${b.items[0]?.id}`} · {b.channel_name} ({b.platform})
+                      </b>
+                      <div className="muted" style={{ marginTop: 2 }}>
+                        {b.content_kind ? `${b.content_kind} · ` : ''}
+                        {b.videos_completed}/{b.total_items} videos completed · {b.scripts_completed}/{b.total_items} scripts done
+                        {b.failed_count > 0 ? ` · ${b.failed_count} failed` : ''}
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                      <span
+                        className={`badge ${
+                          b.current_phase === 'completed' || b.current_phase === 'published'
+                            ? 'active'
+                            : 'paused'
+                        }`}
+                      >
+                        {(b.current_phase === 'generating_scripts' || b.current_phase === 'rendering_videos') && (
+                          <LoaderCircle size={12} className="spin" style={{ marginRight: 4, verticalAlign: 'middle' }} />
+                        )}
+                        {phaseLabel} ({b.overall_progress}%)
+                      </span>
+                      {b.is_batch && b.current_phase !== 'canceled' && b.current_phase !== 'published' && (
+                        <button
+                          type="button"
+                          className="delete-link"
+                          disabled={busy}
+                          onClick={() =>
+                            act(() => api(`/batches/${b.batch_id}/cancel`, { method: 'POST' }), `Batch ${b.batch_id} canceled`)
+                          }
+                        >
+                          <XCircle size={13} /> Cancel Batch
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="progress-track">
+                    <div className="progress-fill" style={{ width: `${b.overall_progress}%` }} />
+                  </div>
+
+                  <div className="phase-pills">
+                    <div className={`phase-pill ${scriptsDone ? 'done' : b.current_phase === 'generating_scripts' ? 'active' : ''}`}>
+                      <span>1. Scripts Rendered</span>
+                      <b>
+                        {b.scripts_completed}/{b.total_items}
+                      </b>
+                    </div>
+                    <div className={`phase-pill ${videosDone ? 'done' : b.current_phase === 'rendering_videos' ? 'active' : ''}`}>
+                      <span>2. Videos + Subtitles</span>
+                      <b>
+                        {b.videos_completed}/{b.total_items}
+                      </b>
+                    </div>
+                    <div className={`phase-pill ${b.published_count === b.total_items ? 'done' : ''}`}>
+                      <span>3. Approved / Published</span>
+                      <b>
+                        {b.approved_count} ok · {b.published_count} live
+                      </b>
+                    </div>
+                  </div>
+
+                  {b.waves?.length > 1 && (
+                    <div className="meta-chips" style={{ margin: 0 }}>
+                      {b.waves.map((w) => (
+                        <span className="meta-chip" key={w.wave_index}>
+                          Wave {w.wave_index + 1}: {w.scripts_done}/{w.total} scripts · {w.videos_done}/{w.total} videos
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="batch-items-list">
+                    {b.items.map((it) => (
+                      <div className="batch-item-row" key={it.id}>
+                        <div style={{ minWidth: 200, flex: 1 }}>
+                          <b>
+                            #{it.id} · {it.title}
+                          </b>
+                          <div className="muted">
+                            Script: {it.has_script ? 'Done' : it.status === 'canceled' ? 'Canceled' : 'Pending'} · Video:{' '}
+                            {it.rendered_url
+                              ? `Rendered (${it.subtitle_style} captions)`
+                              : it.job_type === 'render' && it.job_status === 'running'
+                                ? `Rendering ${it.job_progress}%`
+                                : it.status}
+                            {it.job_error ? ` · ${it.job_error}` : ''}
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                          {it.subtitle_url && (
+                            <button
+                              type="button"
+                              className="button secondary"
+                              onClick={() => onDownloadSrt(it.subtitle_url, it.id)}
+                            >
+                              <Download size={12} /> .srt
+                            </button>
+                          )}
+                          {it.rendered_url && (
+                            <button
+                              type="button"
+                              className="button secondary"
+                              onClick={() => setSelectedDraftId(String(it.id))}
+                            >
+                              Upload / Captions
+                            </button>
+                          )}
+                          {it.status !== 'canceled' && it.status !== 'published' && (
+                            <button
+                              type="button"
+                              className="delete-link"
+                              disabled={busy}
+                              onClick={() =>
+                                act(() => api(`/content/${it.id}/cancel`, { method: 'POST' }), `Canceled #${it.id}`)
+                              }
+                            >
+                              Cancel
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        ) : (
+          <p className="muted" style={{ marginTop: 10 }}>
+            No batch or render runs yet. Click "Create &amp; Render Video" or "Plan 30 Days" to start.
+          </p>
+        )}
+      </section>
+
       <div className="two-col">
         <section className="panel">
           <div className="panel-header">
             <div>
-              <h2>Explicit Publish Controls</h2>
-              <p>Simulation mode is {settings.simulation_mode ? 'ON' : 'OFF'}. Live publishing requires an approved draft, rendered MP4, connected OAuth, and explicit confirmation.</p>
+              <h2>Explicit Publish Controls &amp; Subtitles / Captions</h2>
+              <p>Simulation mode is {settings.simulation_mode ? 'ON' : 'OFF'}. Review video caption, hashtags, and .srt closed captions before uploading.</p>
             </div>
           </div>
 
@@ -2406,6 +2765,104 @@ function PublishingAndQueue({ channels, drafts, jobs, published, dashboard, sett
                 ))}
               </select>
             </label>
+
+            {selectedDraft && (
+              <>
+                {selectedChannel?.platform === 'youtube' && (
+                  <label className="auth-field">
+                    Upload Title (YouTube / Shorts, max 100 chars)
+                    <input value={uploadTitle} maxLength={100} onChange={(e) => setUploadTitle(e.target.value)} />
+                  </label>
+                )}
+
+                <label className="auth-field">
+                  {selectedChannel?.platform === 'youtube'
+                    ? 'YouTube Description, Caption & Hashtags'
+                    : 'Instagram Reel Caption & Hashtags'}
+                  <textarea
+                    rows={4}
+                    value={uploadCaption}
+                    onChange={(e) => setUploadCaption(e.target.value)}
+                    placeholder="Edit caption, description, and hashtags before uploading…"
+                  />
+                </label>
+
+                <div className="checklist">
+                  <div className="checklist-item" style={{ flexWrap: 'wrap', gap: 8 }}>
+                    <span>
+                      <b>Subtitles &amp; Captions (.srt)</b> — Style: <code>{selectedDraft.subtitle_style || 'Bold'}</code>
+                    </span>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      {selectedDraft.subtitle_url && (
+                        <>
+                          <button
+                            type="button"
+                            className="button secondary"
+                            onClick={() => (showSrtEditor ? setShowSrtEditor(false) : loadSrtForEditor())}
+                          >
+                            {showSrtEditor ? 'Hide .srt' : 'Edit .srt Captions'}
+                          </button>
+                          <button
+                            type="button"
+                            className="button secondary"
+                            onClick={() => onDownloadSrt(selectedDraft.subtitle_url, selectedDraft.id)}
+                          >
+                            <Download size={12} /> Download .srt
+                          </button>
+                        </>
+                      )}
+                      <button type="button" className="button secondary" disabled={busy} onClick={saveUploadMetadata}>
+                        Save Caption
+                      </button>
+                    </div>
+                  </div>
+
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11 }}>
+                    <input type="checkbox" checked={uploadSubtitles} onChange={(e) => setUploadSubtitles(e.target.checked)} />
+                    <span>
+                      {selectedChannel?.platform === 'youtube'
+                        ? 'Upload native .srt Closed Caption track to YouTube on publish (plus burned-in captions)'
+                        : 'Include script caption transcript in Instagram Reel caption if needed'}
+                    </span>
+                  </label>
+
+                  {selectedChannel?.platform === 'youtube' && uploadSubtitles && (
+                    <div className="meta-chips" style={{ margin: 0 }}>
+                      <span className={`meta-chip ${ytHasCaptionScope ? 'ok' : 'warn'}`}>
+                        {ytHasCaptionScope
+                          ? 'YouTube CC upload scope granted (youtube.force-ssl)'
+                          : 'Burned-in captions ready · Reconnect YouTube OAuth to upload native .srt CC track'}
+                      </span>
+                    </div>
+                  )}
+
+                  {selectedChannel?.platform === 'youtube' && (
+                    <label className="auth-field">
+                      Subtitle / Audio Language
+                      <select value={subtitleLanguage} onChange={(e) => setSubtitleLanguage(e.target.value)}>
+                        {['English', 'Hindi', 'Hinglish', 'Spanish'].map((x) => (
+                          <option key={x} value={x}>
+                            {x}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+
+                  {showSrtEditor && (
+                    <label className="auth-field">
+                      SRT Subtitle Cue Editor
+                      <textarea
+                        rows={6}
+                        value={srtDraftText}
+                        onChange={(e) => setSrtDraftText(e.target.value)}
+                        style={{ fontFamily: 'monospace', fontSize: 11 }}
+                      />
+                    </label>
+                  )}
+                </div>
+              </>
+            )}
 
             {selectedChannel?.platform === 'youtube' && (
               <>
@@ -2448,7 +2905,7 @@ function PublishingAndQueue({ channels, drafts, jobs, published, dashboard, sett
 
             <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11 }}>
               <input type="checkbox" checked={confirmLive} onChange={(e) => setConfirmLive(e.target.checked)} />
-              <span>I confirm publishing this approved video asset to the connected platform.</span>
+              <span>I confirm publishing this approved video asset with captions/subtitles to the connected platform.</span>
             </label>
 
             {selectedDraft && selectedChannel && (
@@ -2465,9 +2922,14 @@ function PublishingAndQueue({ channels, drafts, jobs, published, dashboard, sett
                             privacy_status: privacyStatus,
                             publish_at: publishAt ? new Date(publishAt).toISOString() : null,
                             confirm_live: confirmLive,
+                            title: uploadTitle || undefined,
+                            caption_text: uploadCaption || undefined,
+                            upload_subtitles: uploadSubtitles,
+                            subtitle_language: subtitleLanguage,
+                            srt_content: showSrtEditor && srtDraftText.trim() ? srtDraftText : undefined,
                           }),
                         }),
-                      settings.simulation_mode ? 'Simulation completed (not sent to YouTube)' : 'YouTube upload completed',
+                      settings.simulation_mode ? 'Simulation completed (not sent to YouTube)' : 'YouTube upload + captions completed',
                     );
                   } else {
                     act(

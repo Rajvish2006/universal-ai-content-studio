@@ -64,8 +64,8 @@ export function recoverInterruptedJobs(db: Database.Database): number {
   return running.length;
 }
 
-export async function processNextPendingJob(db: Database.Database): Promise<boolean> {
-  if (workerPaused || workerActive) return false;
+export async function processNextPendingJob(db: Database.Database, chainNext = true): Promise<boolean> {
+  if (workerPaused || workerActive || !db.open) return false;
   workerActive = true;
 
   try {
@@ -76,7 +76,14 @@ export async function processNextPendingJob(db: Database.Database): Promise<bool
          WHERE status IN ('pending', 'scheduled')
            AND (scheduled_at IS NULL OR scheduled_at <= ?)
            AND (next_retry_at IS NULL OR next_retry_at <= ?)
-         ORDER BY created_at ASC
+         ORDER BY
+           CASE
+             WHEN job_type = 'generate' THEN 0
+             WHEN job_type = 'render' THEN 1
+             ELSE 2
+           END ASC,
+           COALESCE(scheduled_at, created_at) ASC,
+           created_at ASC
          LIMIT 1`,
       )
       .get(now, now) as
@@ -289,7 +296,7 @@ export async function processNextPendingJob(db: Database.Database): Promise<bool
 
         const project = db
           .prepare(
-            'SELECT title, hook, duration_seconds, script, scenes_json, include_narration, auto_publish, approval_status, scheduled_publish_at, staged_video_url FROM content_projects WHERE id = ? AND owner_uid = ?',
+            'SELECT title, hook, duration_seconds, script, scenes_json, include_narration, subtitle_style, auto_publish, approval_status, scheduled_publish_at, staged_video_url FROM content_projects WHERE id = ? AND owner_uid = ?',
           )
           .get(job.content_id, job.owner_uid) as
           | {
@@ -299,6 +306,7 @@ export async function processNextPendingJob(db: Database.Database): Promise<bool
               script: string;
               scenes_json: string;
               include_narration: number;
+              subtitle_style?: string;
               auto_publish: number;
               approval_status: string;
               scheduled_publish_at: string | null;
@@ -314,7 +322,7 @@ export async function processNextPendingJob(db: Database.Database): Promise<bool
           narration_line?: string;
         }>;
 
-        const { outputPath, encoder } = await runPersistentRenderJob(db, {
+        const { outputPath, subtitlePath, encoder } = await runPersistentRenderJob(db, {
           jobId: job.id,
           ownerUid: job.owner_uid,
           channelId: channel.id,
@@ -323,6 +331,7 @@ export async function processNextPendingJob(db: Database.Database): Promise<bool
           durationSeconds: project.duration_seconds || channel.duration_seconds,
           includeNarration: Boolean(project.include_narration),
           ttsProvider: userSettings.tts_provider,
+          subtitleStyle: project.subtitle_style || 'Bold',
           title: project.title,
           hook: project.hook,
           scriptText: project.script,
@@ -330,12 +339,9 @@ export async function processNextPendingJob(db: Database.Database): Promise<bool
         });
 
         const ts = nowIso();
-        db.prepare("UPDATE content_projects SET rendered_path = ?, render_encoder = ?, status = 'ready', updated_at = ? WHERE id = ?").run(
-          outputPath,
-          encoder,
-          ts,
-          job.content_id,
-        );
+        db.prepare(
+          "UPDATE content_projects SET rendered_path = ?, subtitle_path = ?, render_encoder = ?, status = 'ready', updated_at = ? WHERE id = ?",
+        ).run(outputPath, subtitlePath, encoder, ts, job.content_id);
         db.prepare("UPDATE publishing_jobs SET status = 'ready', stage = 'rendered', progress = 100, updated_at = ? WHERE id = ?").run(
           ts,
           job.id,
@@ -391,5 +397,24 @@ export async function processNextPendingJob(db: Database.Database): Promise<bool
     }
   } finally {
     workerActive = false;
+    if (chainNext && !workerPaused && db.open) {
+      const nowCheck = nowIso();
+      const hasMore = db
+        .prepare(
+          `SELECT 1 FROM publishing_jobs
+           WHERE status IN ('pending', 'scheduled')
+             AND (scheduled_at IS NULL OR scheduled_at <= ?)
+             AND (next_retry_at IS NULL OR next_retry_at <= ?)
+           LIMIT 1`,
+        )
+        .get(nowCheck, nowCheck);
+      if (hasMore) {
+        setImmediate(() => {
+          if (!workerPaused && db.open) {
+            void processNextPendingJob(db, true);
+          }
+        });
+      }
+    }
   }
 }
