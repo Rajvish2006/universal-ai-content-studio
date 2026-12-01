@@ -267,6 +267,27 @@ const MIGRATIONS: Migration[] = [
       ALTER TABLE user_settings ADD COLUMN free_tier_only INTEGER NOT NULL DEFAULT 1;
     `,
   },
+  {
+    version: 3,
+    name: 'autopilot_and_channel_content_brief',
+    sql: `
+      ALTER TABLE channels ADD COLUMN content_kind TEXT NOT NULL DEFAULT 'Educational Explainer';
+      ALTER TABLE channels ADD COLUMN content_brief TEXT NOT NULL DEFAULT '';
+      ALTER TABLE channels ADD COLUMN preferred_feed_url TEXT NOT NULL DEFAULT '';
+      ALTER TABLE content_projects ADD COLUMN batch_id TEXT;
+      ALTER TABLE content_projects ADD COLUMN scheduled_publish_at TEXT;
+      ALTER TABLE content_projects ADD COLUMN auto_render INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE content_projects ADD COLUMN include_narration INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE content_projects ADD COLUMN auto_publish INTEGER NOT NULL DEFAULT 0;
+    `,
+  },
+  {
+    version: 4,
+    name: 'per_user_ollama_url',
+    sql: `
+      ALTER TABLE user_settings ADD COLUMN ollama_url TEXT NOT NULL DEFAULT '';
+    `,
+  },
 ];
 
 export function runMigrations(db: Database.Database): void {
@@ -337,6 +358,7 @@ export function getOrInitUserSettings(db: Database.Database, ownerUid: string) {
         free_tier_only: number;
         llm_provider: string;
         gemini_model: string;
+        ollama_url: string;
         ollama_model: string;
         tts_provider: string;
         updated_at: string;
@@ -346,8 +368,8 @@ export function getOrInitUserSettings(db: Database.Database, ownerUid: string) {
   if (!row) {
     const now = nowIso();
     db.prepare(
-      `INSERT INTO user_settings (owner_uid, simulation_mode, automation_enabled, free_tier_only, llm_provider, gemini_model, ollama_model, tts_provider, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO user_settings (owner_uid, simulation_mode, automation_enabled, free_tier_only, llm_provider, gemini_model, ollama_url, ollama_model, tts_provider, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       ownerUid,
       config.simulationMode ? 1 : 0,
@@ -355,6 +377,7 @@ export function getOrInitUserSettings(db: Database.Database, ownerUid: string) {
       config.freeTierOnly ? 1 : 0,
       config.llmProvider,
       config.geminiModel,
+      config.ollamaUrl,
       config.ollamaModel,
       config.ttsProvider,
       now,

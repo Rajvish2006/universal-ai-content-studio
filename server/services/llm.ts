@@ -1,5 +1,5 @@
 import { GoogleGenAI, Type } from '@google/genai';
-import { config, redactSecrets } from '../config.ts';
+import { config, redactSecrets, validateOllamaUrl } from '../config.ts';
 
 export interface DraftGenerationInput {
   platform: 'youtube' | 'instagram';
@@ -445,18 +445,40 @@ export class OllamaProvider implements LLMProvider {
   private defaultModel: string;
 
   constructor(baseUrl: string = config.ollamaUrl, defaultModel: string = config.ollamaModel) {
-    this.baseUrl = baseUrl.replace(/\/+$/, '');
+    this.baseUrl = String(baseUrl || '').trim().replace(/\/+$/, '');
     this.defaultModel = defaultModel.trim();
   }
 
-  async listModels(): Promise<AvailableModelInfo[]> {
+  private getValidatedBaseUrl(): string {
     if (!this.baseUrl) {
-      throw new ProviderError('OLLAMA_URL is not configured in environment settings.', 503, 'MISSING_OLLAMA_URL', false);
+      throw new ProviderError(
+        'Ollama URL is not configured. Paste your tunnel or local URL (e.g. https://...trycloudflare.com or http://127.0.0.1:11434) in Settings.',
+        503,
+        'MISSING_OLLAMA_URL',
+        false,
+      );
     }
+    try {
+      return validateOllamaUrl(this.baseUrl);
+    } catch (err) {
+      throw new ProviderError(err instanceof Error ? err.message : 'Invalid Ollama URL.', 400, 'INVALID_OLLAMA_URL', false);
+    }
+  }
+
+  async listModels(): Promise<AvailableModelInfo[]> {
+    const baseUrl = this.getValidatedBaseUrl();
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 8000);
     try {
-      const res = await fetch(`${this.baseUrl}/api/tags`, { signal: ctrl.signal });
+      const res = await fetch(`${baseUrl}/api/tags`, { signal: ctrl.signal });
+      if (res.status === 403) {
+        throw new ProviderError(
+          'Ollama returned HTTP 403 Forbidden. If using Cloudflare Tunnel, restart it with: cloudflared tunnel --url http://localhost:11434 --http-host-header="localhost:11434"',
+          403,
+          'OLLAMA_FORBIDDEN',
+          false,
+        );
+      }
       if (!res.ok) {
         throw new ProviderError(`Ollama returned HTTP ${res.status} when listing models.`, 502, 'PROVIDER_OUTAGE', true);
       }
@@ -468,7 +490,7 @@ export class OllamaProvider implements LLMProvider {
     } catch (err) {
       if (err instanceof ProviderError) throw err;
       throw new ProviderError(
-        `Could not connect to Ollama at ${this.baseUrl}: ${redactSecrets(err)}`,
+        `Could not connect to Ollama at ${baseUrl}: ${redactSecrets(err)}`,
         503,
         'PROVIDER_OUTAGE',
         true,
@@ -483,9 +505,7 @@ export class OllamaProvider implements LLMProvider {
     modelOverride?: string,
     _options?: { freeTierOnly?: boolean },
   ): Promise<StructuredDraftOutput> {
-    if (!this.baseUrl) {
-      throw new ProviderError('OLLAMA_URL is not configured.', 503, 'MISSING_OLLAMA_URL', false);
-    }
+    const baseUrl = this.getValidatedBaseUrl();
     const modelId = (modelOverride || this.defaultModel || '').trim();
     if (!modelId) {
       throw new ProviderError('OLLAMA_MODEL is not configured.', 422, 'MISSING_OLLAMA_MODEL', false);
@@ -493,7 +513,7 @@ export class OllamaProvider implements LLMProvider {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 45000);
     try {
-      const res = await fetch(`${this.baseUrl}/api/generate`, {
+      const res = await fetch(`${baseUrl}/api/generate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: ctrl.signal,
@@ -506,9 +526,17 @@ export class OllamaProvider implements LLMProvider {
           stream: false,
         }),
       });
+      if (res.status === 403) {
+        throw new ProviderError(
+          'Ollama returned HTTP 403 Forbidden. If using Cloudflare Tunnel, restart it with: cloudflared tunnel --url http://localhost:11434 --http-host-header="localhost:11434"',
+          403,
+          'OLLAMA_FORBIDDEN',
+          false,
+        );
+      }
       if (res.status === 404) {
         throw new ProviderError(
-          `Ollama model "${modelId}" was not found on ${this.baseUrl}. Pull the model or update OLLAMA_MODEL.`,
+          `Ollama model "${modelId}" was not found on ${baseUrl}. Pull the model or update OLLAMA_MODEL.`,
           400,
           'UNSUPPORTED_MODEL',
           false,
@@ -536,10 +564,10 @@ export class OllamaProvider implements LLMProvider {
 
 export function createLlmProvider(
   providerName: 'gemini' | 'ollama',
-  overrides?: { geminiModel?: string; ollamaModel?: string },
+  overrides?: { geminiModel?: string; ollamaUrl?: string; ollamaModel?: string },
 ): LLMProvider {
   if (providerName === 'ollama') {
-    return new OllamaProvider(config.ollamaUrl, overrides?.ollamaModel || config.ollamaModel);
+    return new OllamaProvider(overrides?.ollamaUrl || config.ollamaUrl, overrides?.ollamaModel || config.ollamaModel);
   }
   return new GeminiProvider(config.geminiApiKey, overrides?.geminiModel || config.geminiModel);
 }

@@ -2,7 +2,7 @@ import type Database from 'better-sqlite3';
 import { addOwnerLog, getOrInitUserSettings, nowIso } from '../db.ts';
 import { createLlmProvider } from './llm.ts';
 import { runPersistentRenderJob } from './media.ts';
-import { publishToInstagramReel, publishToYouTube } from './publishing.ts';
+import { publishToInstagramReel, publishToYouTube, createDeterministicIdempotencyKey } from './publishing.ts';
 
 let workerPaused = false;
 let workerActive = false;
@@ -106,6 +106,7 @@ export async function processNextPendingJob(db: Database.Database): Promise<bool
           language: string;
           audience: string;
           style: string;
+          content_kind?: string;
           tone: string;
           duration_seconds: number;
           timezone: string;
@@ -166,6 +167,8 @@ export async function processNextPendingJob(db: Database.Database): Promise<bool
               trend_id: number | null;
               provider_name: string;
               model_id: string;
+              auto_render: number;
+              approval_status: string;
             }
           | undefined;
         if (!project) throw new Error('Draft record missing');
@@ -190,6 +193,7 @@ export async function processNextPendingJob(db: Database.Database): Promise<bool
         const providerName = (project.provider_name || userSettings.llm_provider || 'gemini') as 'gemini' | 'ollama';
         const provider = createLlmProvider(providerName, {
           geminiModel: userSettings.gemini_model,
+          ollamaUrl: userSettings.ollama_url,
           ollamaModel: userSettings.ollama_model,
         });
 
@@ -202,7 +206,7 @@ export async function processNextPendingJob(db: Database.Database): Promise<bool
             audience: channel.audience,
             durationSeconds: project.duration_seconds || channel.duration_seconds,
             tone: project.tone || channel.tone,
-            style: channel.style,
+            style: channel.content_kind || channel.style,
             sourceMaterial: trend
               ? {
                   title: trend.source_title,
@@ -215,6 +219,7 @@ export async function processNextPendingJob(db: Database.Database): Promise<bool
               : null,
           },
           project.model_id || undefined,
+          { freeTierOnly: Boolean(userSettings.free_tier_only) },
         );
 
         const ts = nowIso();
@@ -248,24 +253,65 @@ export async function processNextPendingJob(db: Database.Database): Promise<bool
           job.id,
         );
         addOwnerLog(db, job.owner_uid, 'pipeline', `Structured draft #${project.id} generated (${generated.provider}:${generated.model}).`, channel.id);
+
+        if (project.auto_render === 1) {
+          db.prepare(
+            `INSERT INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, idempotency_key, created_at, updated_at)
+             VALUES (?, ?, ?, 'render', 'pending', 'queued_render', 0, ?, ?, ?)`,
+          ).run(
+            job.owner_uid,
+            channel.id,
+            project.id,
+            createDeterministicIdempotencyKey(`auto-render-${project.id}`),
+            ts,
+            ts,
+          );
+        }
       } else if (job.job_type === 'render' && job.content_id) {
         const asset = db
-          .prepare("SELECT * FROM media_assets WHERE channel_id = ? AND owner_uid = ? AND asset_type = 'video' ORDER BY created_at ASC LIMIT 1")
+          .prepare("SELECT * FROM media_assets WHERE channel_id = ? AND owner_uid = ? AND asset_type = 'video' ORDER BY created_at DESC LIMIT 1")
           .get(channel.id, job.owner_uid) as { path: string } | undefined;
-        if (!asset) throw new Error('No video asset imported for this channel.');
 
         const project = db
-          .prepare('SELECT duration_seconds, script FROM content_projects WHERE id = ? AND owner_uid = ?')
-          .get(job.content_id, job.owner_uid) as { duration_seconds: number; script: string } | undefined;
+          .prepare(
+            'SELECT title, hook, duration_seconds, script, scenes_json, include_narration, auto_publish, approval_status, scheduled_publish_at, staged_video_url FROM content_projects WHERE id = ? AND owner_uid = ?',
+          )
+          .get(job.content_id, job.owner_uid) as
+          | {
+              title: string;
+              hook: string;
+              duration_seconds: number;
+              script: string;
+              scenes_json: string;
+              include_narration: number;
+              auto_publish: number;
+              approval_status: string;
+              scheduled_publish_at: string | null;
+              staged_video_url: string | null;
+            }
+          | undefined;
+        if (!project) throw new Error('Content project not found for rendering.');
+
+        const userSettings = getOrInitUserSettings(db, job.owner_uid);
+        const suggestedScenes = JSON.parse(project.scenes_json || '[]') as Array<{
+          timestamp_range?: string;
+          visual_cue?: string;
+          narration_line?: string;
+        }>;
 
         const { outputPath, encoder } = await runPersistentRenderJob(db, {
           jobId: job.id,
           ownerUid: job.owner_uid,
           channelId: channel.id,
           contentId: job.content_id,
-          assetPath: asset.path,
-          durationSeconds: project?.duration_seconds || channel.duration_seconds,
-          scriptText: project?.script,
+          assetPath: asset?.path || null,
+          durationSeconds: project.duration_seconds || channel.duration_seconds,
+          includeNarration: Boolean(project.include_narration),
+          ttsProvider: userSettings.tts_provider,
+          title: project.title,
+          hook: project.hook,
+          scriptText: project.script,
+          suggestedScenes,
         });
 
         const ts = nowIso();
@@ -279,10 +325,37 @@ export async function processNextPendingJob(db: Database.Database): Promise<bool
           ts,
           job.id,
         );
+
+        if (
+          project.auto_publish === 1 &&
+          project.approval_status === 'approved' &&
+          channel.platform === 'youtube'
+        ) {
+          db.prepare(
+            `INSERT OR IGNORE INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, scheduled_at, idempotency_key, created_at, updated_at)
+             VALUES (?, ?, ?, 'publish_youtube', 'scheduled', 'awaiting_publish_window', 0, ?, ?, ?, ?)`,
+          ).run(
+            job.owner_uid,
+            channel.id,
+            job.content_id,
+            project.scheduled_publish_at || ts,
+            createDeterministicIdempotencyKey(`auto-pub-yt-${job.content_id}`),
+            ts,
+            ts,
+          );
+        }
       } else if (job.job_type === 'publish_youtube' && job.content_id) {
         await publishToYouTube(db, job.owner_uid, job.content_id, { confirmLive: true, privacyStatus: 'private' });
+        db.prepare("UPDATE publishing_jobs SET status = 'published', stage = 'published', progress = 100, updated_at = ? WHERE id = ?").run(
+          nowIso(),
+          job.id,
+        );
       } else if (job.job_type === 'publish_instagram' && job.content_id) {
         await publishToInstagramReel(db, job.owner_uid, job.content_id, { confirmLive: true });
+        db.prepare("UPDATE publishing_jobs SET status = 'published', stage = 'published', progress = 100, updated_at = ? WHERE id = ?").run(
+          nowIso(),
+          job.id,
+        );
       }
       return true;
     } catch (err) {

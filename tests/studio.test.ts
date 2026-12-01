@@ -9,11 +9,13 @@ import { createStudioApp } from '../server/app.ts';
 import type { TokenVerifier } from '../server/auth.ts';
 import { GeminiProvider, isPaidOnlyGeminiModel, validateStructuredDraftPayload } from '../server/services/llm.ts';
 import { getMediaStorageStatus, isValidDefaultBucketUrl } from '../server/services/storage.ts';
-import { parseFeedXml } from '../server/services/research.ts';
+import { buildGoogleNewsRssUrl, parseFeedXml } from '../server/services/research.ts';
+import { buildMonthScheduleSlots, planChannelMonth } from '../server/services/autopilot.ts';
 import { assertSafeExternalHttpUrl, decryptJson, encryptJson, signOAuthState, verifyOAuthState } from '../server/security.ts';
 import { isWithinChannelPublishWindow, recoverInterruptedJobs } from '../server/services/scheduler.ts';
 import { publishToYouTube } from '../server/services/publishing.ts';
-import { EXPORTS_DIR, config } from '../server/config.ts';
+import { getRedirectUri, isLegacyDeadPort8000Redirect } from '../server/services/oauth.ts';
+import { EXPORTS_DIR, config, validateOllamaUrl } from '../server/config.ts';
 
 function makeTempDb() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-test-'));
@@ -453,5 +455,200 @@ test('All-Free Mode & Default Bucket Staging: blocks paid Gemini models, validat
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('OAuth Redirect URI Resolution: ignores legacy port 8000, honors trusted active origins, and rejects spoofed hosts', () => {
+  const prevGoogleRedirect = config.googleRedirectUri;
+  const prevAppUrl = config.appUrl;
+  try {
+    config.googleRedirectUri = 'http://127.0.0.1:8000/api/oauth/youtube/callback';
+    config.appUrl = 'https://ais-dev-example.asia-southeast1.run.app';
+
+    assert.equal(isLegacyDeadPort8000Redirect('http://127.0.0.1:8000/api/oauth/youtube/callback'), true);
+    assert.equal(
+      getRedirectUri('youtube', 'https://universal-ai-content-studio.ai.studio'),
+      'https://universal-ai-content-studio.ai.studio/api/oauth/youtube/callback',
+    );
+    assert.equal(
+      getRedirectUri('youtube', 'http://127.0.0.1:3000'),
+      'http://127.0.0.1:3000/api/oauth/youtube/callback',
+    );
+    assert.equal(
+      getRedirectUri('youtube', 'https://evil-phish.example.com'),
+      'https://ais-dev-example.asia-southeast1.run.app/api/oauth/youtube/callback',
+    );
+  } finally {
+    config.googleRedirectUri = prevGoogleRedirect;
+    config.appUrl = prevAppUrl;
+  }
+});
+
+test('Autonomous FFmpeg Video Synthesis, Universal RSS <source> Extraction, and 30-Day Month Planner', async () => {
+  const { db, tmpDir } = makeTempDb();
+  const srv = await startTestServer(db);
+  const prevGeminiKey = config.geminiApiKey;
+  const prevGeminiModel = config.geminiModel;
+  let renderedOutputToClean = '';
+
+  try {
+    // 1. Universal Google News RSS URL & <source> publisher extraction
+    const gnewsUrl = buildGoogleNewsRssUrl('AI tools Anime');
+    assert.ok(gnewsUrl.startsWith('https://news.google.com/rss/search?'));
+    const gnewsXml = `
+      <rss version="2.0"><channel><item>
+        <title>New Open-Source Video Model Launches</title>
+        <link>https://news.google.com/rss/articles/CBMi123</link>
+        <pubDate>Tue, 01 Dec 2026 08:00:00 GMT</pubDate>
+        <source url="https://techcrunch.com">TechCrunch</source>
+      </item></channel></rss>
+    `;
+    const parsed = parseFeedXml(gnewsXml, 'Google News RSS', '2026-12-01T09:00:00.000Z');
+    assert.equal(parsed.length, 1);
+    assert.equal(parsed[0].publisher, 'TechCrunch');
+    assert.equal(parsed[0].verified, true);
+
+    // 2. Create a channel with chosen content_kind & content_brief (no uploaded footage!)
+    const chRes = await fetch(srv.baseUrl + '/api/channels', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        name: 'Autonomous AI Shorts',
+        platform: 'youtube',
+        niche_id: 1,
+        content_kind: 'News Breakdown',
+        content_brief: 'Daily developer tool launches',
+        duration_seconds: 10,
+      }),
+    });
+    assert.equal(chRes.status, 201);
+    const channel = await chRes.json();
+    assert.equal(channel.content_kind, 'News Breakdown');
+
+    // 3. Create a draft directly & render MP4 WITHOUT uploading any video asset
+    const now = new Date().toISOString();
+    const projRes = db
+      .prepare(
+        `INSERT INTO content_projects (
+           owner_uid, channel_id, title, hook, topic, duration_seconds, script, description,
+           hashtags_json, scenes_json, status, created_at, updated_at
+         ) VALUES ('user_a_uid', ?, 'AI Video Render Test', 'FFmpeg builds this video directly!', 'AI Video', 5,
+           'Scene one explains autonomous video creation. Scene two wraps up cleanly.', 'Desc',
+           '["#shorts"]', '[{"timestamp_range":"0-2.5s","visual_cue":"Card 1","narration_line":"Autonomous vertical video synthesis."}]',
+           'draft', ?, ?)`,
+      )
+      .run(channel.id, now, now);
+    const contentId = Number(projRes.lastInsertRowid);
+
+    const renderRes = await fetch(`${srv.baseUrl}/api/content/${contentId}/render`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ include_narration: false }),
+    });
+    assert.equal(renderRes.status, 200);
+    const renderJson = await renderRes.json();
+    assert.equal(renderJson.render_mode, 'ai_synthesized');
+    const rowAfterRender = db.prepare('SELECT rendered_path, status FROM content_projects WHERE id = ?').get(contentId) as {
+      rendered_path: string;
+      status: string;
+    };
+    assert.equal(rowAfterRender.status, 'ready');
+    assert.ok(fs.existsSync(rowAfterRender.rendered_path));
+    assert.ok(fs.statSync(rowAfterRender.rendered_path).size > 5000);
+    renderedOutputToClean = rowAfterRender.rendered_path;
+
+    // 4. 30-day schedule slot builder & planChannelMonth
+    const slots = buildMonthScheduleSlots({
+      days: 30,
+      postsPerDay: 1,
+      publishWindowStart: '09:00',
+      publishWindowEnd: '21:00',
+    });
+    assert.equal(slots.length, 30);
+
+    config.geminiApiKey = 'fake-key-for-planning-test';
+    config.geminiModel = 'gemini-2.5-flash';
+    const plan = await planChannelMonth(db, 'user_a_uid', {
+      channelId: channel.id,
+      days: 30,
+      postsPerDay: 1,
+      contentKind: 'Top Tips / Listicle',
+      contentBrief: 'Daily AI productivity tips',
+      autoResearch: false,
+      autoRender: true,
+      includeNarration: false,
+    });
+    assert.equal(plan.total_planned, 30);
+    assert.equal(plan.content_ids.length, 30);
+
+    // 5. Batch approve & schedule explicit rendered draft
+    const schedRes = await fetch(`${srv.baseUrl}/api/content/approve-and-schedule`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ channel_id: channel.id, schedule_live: true, confirm_schedule: true }),
+    });
+    assert.equal(schedRes.status, 200);
+    const schedJson = await schedRes.json();
+    assert.equal(schedJson.approved, 1); // Only the drafted/non-queued item with script!
+    assert.equal(schedJson.scheduled, 1);
+  } finally {
+    config.geminiApiKey = prevGeminiKey;
+    config.geminiModel = prevGeminiModel;
+    if (renderedOutputToClean && fs.existsSync(renderedOutputToClean)) {
+      fs.rmSync(renderedOutputToClean, { force: true });
+    }
+    await srv.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Ollama Per-User Tunnel URL Persistence & SSRF Validation', async () => {
+  const { db, tmpDir } = makeTempDb();
+  const srv = await startTestServer(db);
+  try {
+    assert.equal(
+      validateOllamaUrl('https://example-tunnel.trycloudflare.com/api/'),
+      'https://example-tunnel.trycloudflare.com',
+    );
+    assert.throws(() => validateOllamaUrl('http://169.254.169.254/latest/meta-data/'));
+
+    const badPatch = await fetch(srv.baseUrl + '/api/settings', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ ollama_url: 'http://169.254.169.254' }),
+    });
+    assert.equal(badPatch.status, 400);
+
+    const goodPatch = await fetch(srv.baseUrl + '/api/settings', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        llm_provider: 'ollama',
+        ollama_url: 'https://presentations-olive-discounted-bruce.trycloudflare.com/',
+        ollama_model: 'llama3.2',
+      }),
+    });
+    assert.equal(goodPatch.status, 200);
+
+    const settingsA = await (
+      await fetch(srv.baseUrl + '/api/settings', { headers: { Authorization: 'Bearer token-user-a' } })
+    ).json();
+    assert.equal(settingsA.llm_provider, 'ollama');
+    assert.equal(settingsA.ollama_url, 'https://presentations-olive-discounted-bruce.trycloudflare.com');
+    assert.equal(settingsA.ollama_model, 'llama3.2');
+    assert.equal(settingsA.ollama_configured, true);
+
+    const settingsB = await (
+      await fetch(srv.baseUrl + '/api/settings', { headers: { Authorization: 'Bearer token-user-b' } })
+    ).json();
+    assert.equal(settingsB.ollama_url, '');
+  } finally {
+    await srv.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
+
 
 

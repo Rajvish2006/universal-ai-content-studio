@@ -9,12 +9,31 @@ export const STARTER_FEEDS: Record<string, Array<{ url: string; publisher: strin
   ],
   'artificial intelligence': [
     { url: 'https://techcrunch.com/category/artificial-intelligence/feed/', publisher: 'TechCrunch AI' },
+    { url: 'https://news.google.com/rss/search?q=artificial+intelligence+AI&hl=en-US&gl=US&ceid=US:en', publisher: 'Google News' },
   ],
-  gaming: [{ url: 'https://www.pcgamer.com/rss/', publisher: 'PC Gamer' }],
-  science: [{ url: 'https://www.sciencedaily.com/rss/top/science.xml', publisher: 'ScienceDaily' }],
-  business: [{ url: 'https://feeds.feedburner.com/entrepreneur/latest', publisher: 'Entrepreneur' }],
-  finance: [{ url: 'https://feeds.content.dowjones.io/public/rss/mw_topstories', publisher: 'MarketWatch' }],
+  gaming: [
+    { url: 'https://www.pcgamer.com/rss/', publisher: 'PC Gamer' },
+    { url: 'https://news.google.com/rss/search?q=video+games+gaming&hl=en-US&gl=US&ceid=US:en', publisher: 'Google News' },
+  ],
+  science: [
+    { url: 'https://www.sciencedaily.com/rss/top/science.xml', publisher: 'ScienceDaily' },
+  ],
+  business: [
+    { url: 'https://feeds.feedburner.com/entrepreneur/latest', publisher: 'Entrepreneur' },
+    { url: 'https://news.google.com/rss/search?q=business+startups&hl=en-US&gl=US&ceid=US:en', publisher: 'Google News' },
+  ],
+  finance: [
+    { url: 'https://feeds.content.dowjones.io/public/rss/mw_topstories', publisher: 'MarketWatch' },
+  ],
+  'news and current affairs': [
+    { url: 'https://feeds.bbci.co.uk/news/world/rss.xml', publisher: 'BBC News' },
+  ],
 };
+
+export function buildGoogleNewsRssUrl(query: string): string {
+  const clean = query.trim().slice(0, 120) || 'technology';
+  return `https://news.google.com/rss/search?q=${encodeURIComponent(clean)}&hl=en-US&gl=US&ceid=US:en`;
+}
 
 function stripHtmlAndCdata(raw: string): string {
   return raw
@@ -73,6 +92,8 @@ export function parseFeedXml(
     const block = match[1];
     const title = stripHtmlAndCdata(extractTag(block, 'title'));
     const rawLink = isAtom ? extractAtomLink(block) : stripHtmlAndCdata(extractTag(block, 'link'));
+    const sourcePublisher = stripHtmlAndCdata(extractTag(block, 'source'));
+    const publisher = sourcePublisher || defaultPublisher;
     const pubDateRaw = stripHtmlAndCdata(
       extractTag(block, isAtom ? 'published' : 'pubDate') || extractTag(block, 'updated'),
     );
@@ -97,16 +118,16 @@ export function parseFeedXml(
       if (!Number.isNaN(d.getTime())) parsedIso = d.toISOString();
     }
 
-    const verified = Boolean(validUrl && parsedIso && defaultPublisher);
+    const verified = Boolean(validUrl && parsedIso && publisher);
     const verificationNote = verified
-      ? `Fetched directly from ${defaultPublisher} RSS/Atom feed.`
+      ? `Fetched directly from ${publisher} RSS/Atom feed.`
       : 'Partial metadata: publication date or publisher could not be confirmed.';
 
     rows.push({
       topic: title.slice(0, 300),
       source_title: title.slice(0, 300),
       source_url: rawLink,
-      publisher: defaultPublisher,
+      publisher,
       published_at: parsedIso,
       fetched_at: fetchedAt,
       verified,
@@ -129,6 +150,7 @@ export async function discoverNicheTrends(
   nicheId: number,
   channelId: number | null = null,
   customFeedUrl?: string,
+  topicQuery?: string,
 ) {
   const niche = db
     .prepare('SELECT * FROM niches WHERE id = ? AND (owner_uid IS NULL OR owner_uid = ?)')
@@ -145,19 +167,12 @@ export async function discoverNicheTrends(
   } else {
     const lower = niche.name.toLowerCase();
     const matched = Object.entries(STARTER_FEEDS).find(([key]) => lower.includes(key));
-    feedList = matched ? matched[1] : [];
-  }
-
-  if (feedList.length === 0) {
-    return {
-      discovered: 0,
-      duplicates_skipped: 0,
-      source_count: 0,
-      niche: niche.name,
-      errors: [
-        `No starter RSS feeds configured for "${niche.name}". Provide a verified HTTPS RSS/Atom feed URL to discover sources.`,
-      ],
-    };
+    feedList = matched ? [...matched[1]] : [];
+    const searchQuery = [topicQuery?.trim(), niche.name].filter(Boolean).join(' ');
+    const gnewsUrl = buildGoogleNewsRssUrl(searchQuery);
+    if (!feedList.some((f) => f.url === gnewsUrl)) {
+      feedList.push({ url: gnewsUrl, publisher: 'Google News RSS' });
+    }
   }
 
   const fetchedAt = nowIso();

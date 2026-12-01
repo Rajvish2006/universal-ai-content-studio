@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3';
-import { config, redactSecrets } from '../config.ts';
+import { config, isAllowedAppOrigin, redactSecrets } from '../config.ts';
 import { addOwnerLog, nowIso } from '../db.ts';
 import { decryptJson, encryptJson, signOAuthState, verifyOAuthState } from '../security.ts';
 
@@ -12,10 +12,18 @@ export interface StoredOAuthTokens {
   obtained_at: string;
 }
 
+export function isLegacyDeadPort8000Redirect(uri: string): boolean {
+  return /^https?:\/\/(127\.0\.0\.1|localhost):8000(\/|$)/i.test(uri.trim());
+}
+
 export function getRedirectUri(platform: 'youtube' | 'instagram', originFromRequest?: string): string {
-  if (platform === 'youtube' && config.googleRedirectUri) return config.googleRedirectUri;
-  if (platform === 'instagram' && config.metaRedirectUri) return config.metaRedirectUri;
-  const base = (config.appUrl || originFromRequest || 'http://127.0.0.1:3000').replace(/\/+$/, '');
+  const explicitOverride = (platform === 'youtube' ? config.googleRedirectUri : config.metaRedirectUri).trim();
+  if (explicitOverride && !isLegacyDeadPort8000Redirect(explicitOverride)) {
+    return explicitOverride.replace(/\/+$/, '');
+  }
+  const cleanOrigin = (originFromRequest || '').trim().replace(/\/+$/, '');
+  const trustedOrigin = cleanOrigin && isAllowedAppOrigin(cleanOrigin) ? cleanOrigin : '';
+  const base = (trustedOrigin || config.appUrl || 'http://127.0.0.1:3000').replace(/\/+$/, '');
   return `${base}/api/oauth/${platform}/callback`;
 }
 
@@ -63,7 +71,7 @@ export function startChannelOAuth(
       state,
     });
     return {
-      authUrl: `https://accounts.google.com/o/oauth2/auth?${params.toString()}`,
+      authUrl: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`,
       redirectUri,
     };
   }

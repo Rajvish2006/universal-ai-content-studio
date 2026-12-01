@@ -6,6 +6,7 @@ import {
   BarChart3,
   CheckCircle2,
   Clapperboard,
+  Copy,
   Download,
   FlaskConical,
   KeyRound,
@@ -440,6 +441,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
+  const [preselectedTrend, setPreselectedTrend] = useState(null);
 
   async function load() {
     try {
@@ -453,7 +455,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
         api('/jobs'),
         api('/published'),
         api('/logs'),
-        api('/settings'),
+        api(`/settings?origin=${encodeURIComponent(window.location.origin)}`),
       ]);
       setDashboard(d);
       setChannels(c);
@@ -645,7 +647,18 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
             <ChannelManager channels={channels} niches={niches} settings={settings} act={act} busy={busy} setError={setError} setNotice={setNotice} load={load} />
           )}
           {page === 'Research & Review' && (
-            <TrendManager trends={trends} niches={niches} channels={channels} act={act} busy={busy} onDraftFromTrend={() => setPage('Content & Media')} />
+            <TrendManager
+              trends={trends}
+              niches={niches}
+              channels={channels}
+              act={act}
+              busy={busy}
+              setNotice={setNotice}
+              onDraftFromTrend={(trendInfo) => {
+                setPreselectedTrend(trendInfo);
+                setPage('Content & Media');
+              }}
+            />
           )}
           {page === 'Content & Media' && (
             <ContentAndMediaManager
@@ -655,9 +668,12 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
               assets={assets}
               settings={settings}
               firebaseUser={firebaseUser}
+              preselectedTrend={preselectedTrend}
+              onClearPreselectedTrend={() => setPreselectedTrend(null)}
               act={act}
               busy={busy}
               setError={setError}
+              setNotice={setNotice}
             />
           )}
           {page === 'Publishing & Queue' && (
@@ -872,6 +888,8 @@ function ChannelManager({ channels, niches, settings, act, busy, setError, setNo
   const [platform, setPlatform] = useState('youtube');
   const [niche, setNiche] = useState('');
   const [language, setLanguage] = useState('English');
+  const [contentKind, setContentKind] = useState('Educational Explainer');
+  const [contentBrief, setContentBrief] = useState('');
   const [timezone, setTimezone] = useState('Asia/Kolkata');
   const [windowStart, setWindowStart] = useState('09:00');
   const [windowEnd, setWindowEnd] = useState('21:00');
@@ -915,6 +933,8 @@ function ChannelManager({ channels, niches, settings, act, busy, setError, setNo
             platform,
             niche_id: Number(niche),
             language,
+            content_kind: contentKind,
+            content_brief: contentBrief,
             timezone,
             publish_window_start: windowStart,
             publish_window_end: windowEnd,
@@ -924,6 +944,7 @@ function ChannelManager({ channels, niches, settings, act, busy, setError, setNo
       'Channel profile added',
     );
     setName('');
+    setContentBrief('');
   }
 
   async function startOAuthPopup(channel) {
@@ -940,6 +961,20 @@ function ChannelManager({ channels, niches, settings, act, busy, setError, setNo
     }
   }
 
+  function copyUri(uri, label) {
+    if (!uri) return;
+    navigator.clipboard?.writeText(uri).then(
+      () => {
+        setNotice(`${label} copied to clipboard`);
+        setTimeout(() => setNotice(''), 2500);
+      },
+      () => setError(`Copy manually: ${uri}`),
+    );
+  }
+
+  const youtubeRedirectUri = settings.youtube_redirect_uri || `${window.location.origin}/api/oauth/youtube/callback`;
+  const metaRedirectUri = settings.meta_redirect_uri || `${window.location.origin}/api/oauth/instagram/callback`;
+
   return (
     <>
       <div className="callout" style={{ marginBottom: 14 }}>
@@ -949,6 +984,42 @@ function ChannelManager({ channels, niches, settings, act, busy, setError, setNo
           <b>Professional (Creator or Business)</b> Instagram account and approved Meta permissions (
           <code>instagram_business_basic</code>, <code>instagram_business_content_publishing</code>).
         </span>
+      </div>
+
+      {settings.legacy_redirect_uri_ignored && (
+        <div className="error-banner" style={{ marginBottom: 14 }}>
+          <AlertTriangle size={16} />
+          <span>
+            Ignored a legacy port <code>:8000</code> redirect URI in your environment configuration and switched to your active origin below. Remove any old <code>:8000</code> value from <code>GOOGLE_REDIRECT_URI</code> / <code>META_REDIRECT_URI</code> in Secrets or <code>.env</code>.
+          </span>
+        </div>
+      )}
+
+      <div className="panel" style={{ marginBottom: 16 }}>
+        <div className="panel-header">
+          <div>
+            <h2>Authorized OAuth Redirect URIs (Register Exact Match)</h2>
+            <p>Add these exact callback URLs in Google Cloud Console and Meta Developer Console to prevent Error 400 redirect_uri_mismatch.</p>
+          </div>
+        </div>
+        <div className="checklist" style={{ marginTop: 10 }}>
+          <div className="checklist-item" style={{ gap: 10, flexWrap: 'wrap' }}>
+            <span>
+              <b>YouTube Callback:</b> <code>{youtubeRedirectUri}</code>
+            </span>
+            <button type="button" className="button secondary" onClick={() => copyUri(youtubeRedirectUri, 'YouTube redirect URI')}>
+              <Copy size={13} /> Copy URI
+            </button>
+          </div>
+          <div className="checklist-item" style={{ gap: 10, flexWrap: 'wrap' }}>
+            <span>
+              <b>Instagram Callback:</b> <code>{metaRedirectUri}</code>
+            </span>
+            <button type="button" className="button secondary" onClick={() => copyUri(metaRedirectUri, 'Instagram redirect URI')}>
+              <Copy size={13} /> Copy URI
+            </button>
+          </div>
+        </div>
       </div>
 
       <form className="panel form-panel" onSubmit={submit}>
@@ -988,6 +1059,32 @@ function ChannelManager({ channels, niches, settings, act, busy, setError, setNo
                 <option key={x}>{x}</option>
               ))}
             </select>
+          </label>
+          <label>
+            Content kind (format)
+            <select value={contentKind} onChange={(e) => setContentKind(e.target.value)}>
+              {[
+                'Educational Explainer',
+                'News Breakdown',
+                'Top Tips / Listicle',
+                'Myth vs Fact',
+                'Storytelling',
+                'Tutorial / How-To',
+                'Product & Tool Spotlight',
+              ].map((k) => (
+                <option key={k} value={k}>
+                  {k}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Content focus / brief
+            <input
+              value={contentBrief}
+              onChange={(e) => setContentBrief(e.target.value)}
+              placeholder="e.g. Daily AI tools for solo creators"
+            />
           </label>
           <label>
             Timezone
@@ -1033,6 +1130,7 @@ function ChannelManager({ channels, niches, settings, act, busy, setError, setNo
               </div>
 
               <div className="meta-chips">
+                {c.content_kind && <span className="meta-chip">{c.content_kind}</span>}
                 {c.account_type && <span className="meta-chip">{c.account_type}</span>}
                 {c.last_refreshed_at && (
                   <span className="meta-chip">Refreshed {new Date(c.last_refreshed_at).toLocaleDateString()}</span>
@@ -1103,11 +1201,19 @@ function ChannelManager({ channels, niches, settings, act, busy, setError, setNo
   );
 }
 
-function TrendManager({ trends, niches, channels, act, busy, onDraftFromTrend }) {
+function TrendManager({ trends, niches, channels, act, busy, setNotice, onDraftFromTrend }) {
   const [niche, setNiche] = useState('');
+  const [topicQuery, setTopicQuery] = useState('');
   const [feedUrl, setFeedUrl] = useState('');
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
+
+  useEffect(() => {
+    if (!niche && niches.length) {
+      const preferred = channels[0]?.niche_id || niches.find((n) => n.name === 'Technology')?.id || niches[0].id;
+      setNiche(String(preferred));
+    }
+  }, [niches, channels, niche]);
 
   const filtered = useMemo(() => {
     return trends.filter((t) => {
@@ -1126,10 +1232,10 @@ function TrendManager({ trends, niches, channels, act, busy, onDraftFromTrend })
 
   return (
     <>
-      <section className="panel trend-tools" style={{ flexWrap: 'wrap' }}>
+      <section className="panel trend-tools" style={{ flexWrap: 'wrap', gap: 12 }}>
         <div>
           <h2>Source-linked discovery & review</h2>
-          <p>Saves publisher, URL, publication date, and fetch timestamp. Unverified feeds are flagged explicitly.</p>
+          <p>Fetches live RSS &amp; Google News sources for any niche or topic query with exact publisher, URL, and timestamps.</p>
         </div>
         <div className="trend-controls" style={{ flexWrap: 'wrap' }}>
           <select value={niche} onChange={(e) => setNiche(e.target.value)}>
@@ -1141,10 +1247,16 @@ function TrendManager({ trends, niches, channels, act, busy, onDraftFromTrend })
             ))}
           </select>
           <input
+            value={topicQuery}
+            onChange={(e) => setTopicQuery(e.target.value)}
+            placeholder="Optional topic angle (e.g. AI agents)"
+            style={{ height: 34, border: '1px solid #2b2e39', background: '#0d0f15', borderRadius: 6, padding: '0 10px', color: '#e6e8f0', minWidth: 190 }}
+          />
+          <input
             value={feedUrl}
             onChange={(e) => setFeedUrl(e.target.value)}
             placeholder="Optional custom RSS/Atom HTTPS URL"
-            style={{ height: 34, border: '1px solid #2b2e39', background: '#0d0f15', borderRadius: 6, padding: '0 10px', color: '#e6e8f0', minWidth: 220 }}
+            style={{ height: 34, border: '1px solid #2b2e39', background: '#0d0f15', borderRadius: 6, padding: '0 10px', color: '#e6e8f0', minWidth: 210 }}
           />
           <button
             className="button primary"
@@ -1153,13 +1265,37 @@ function TrendManager({ trends, niches, channels, act, busy, onDraftFromTrend })
               act(async () => {
                 const res = await api(`/trends/discover/${niche}`, {
                   method: 'POST',
-                  body: JSON.stringify({ feed_url: feedUrl.trim() || undefined }),
+                  body: JSON.stringify({
+                    feed_url: feedUrl.trim() || undefined,
+                    topic_query: topicQuery.trim() || undefined,
+                  }),
                 });
-                if (res.errors?.length) throw new Error(res.errors.join(' | '));
+                if (res.discovered === 0 && res.errors?.length) {
+                  throw new Error(res.errors.join(' | '));
+                }
+                if (res.errors?.length) {
+                  setNotice(`Discovered ${res.discovered} source(s). Feed note: ${res.errors[0]}`);
+                }
               }, 'Sources refreshed')
             }
           >
             <RefreshCw size={15} /> Refresh Sources
+          </button>
+          <button
+            className="button secondary"
+            disabled={busy || trends.filter((t) => t.review_status === 'pending' && t.verified).length === 0}
+            onClick={() =>
+              act(
+                () =>
+                  api('/trends/approve-batch', {
+                    method: 'POST',
+                    body: JSON.stringify({ niche_id: niche ? Number(niche) : null }),
+                  }),
+                'Verified sources approved',
+              )
+            }
+          >
+            <CheckCircle2 size={14} /> Approve Verified
           </button>
         </div>
       </section>
@@ -1232,7 +1368,13 @@ function TrendManager({ trends, niches, channels, act, busy, onDraftFromTrend })
                   {channels.length > 0 && t.review_status !== 'rejected' && (
                     <button
                       className="text-button"
-                      onClick={onDraftFromTrend}
+                      onClick={() =>
+                        onDraftFromTrend({
+                          id: String(t.id),
+                          topic: t.source_title || t.topic,
+                          channelId: t.channel_id ? String(t.channel_id) : '',
+                        })
+                      }
                     >
                       Use in Content Studio <ArrowUpRight size={12} />
                     </button>
@@ -1248,7 +1390,7 @@ function TrendManager({ trends, niches, channels, act, busy, onDraftFromTrend })
           <Empty
             icon={FlaskConical}
             title="No matching sources"
-            body="Select a niche or enter a verified HTTPS RSS/Atom feed URL above."
+            body="Choose a niche above and click Refresh Sources to fetch verified RSS & news topics."
           />
         )}
       </section>
@@ -1256,7 +1398,30 @@ function TrendManager({ trends, niches, channels, act, busy, onDraftFromTrend })
   );
 }
 
-function ContentAndMediaManager({ channels, trends, drafts, assets, settings, firebaseUser, act, busy, setError }) {
+const CONTENT_KINDS = [
+  'Educational Explainer',
+  'News Breakdown',
+  'Top Tips / Listicle',
+  'Myth vs Fact',
+  'Storytelling',
+  'Tutorial / How-To',
+  'Product & Tool Spotlight',
+];
+
+function ContentAndMediaManager({
+  channels,
+  trends,
+  drafts,
+  assets,
+  settings,
+  firebaseUser,
+  preselectedTrend,
+  onClearPreselectedTrend,
+  act,
+  busy,
+  setError,
+  setNotice,
+}) {
   const [channelId, setChannelId] = useState('');
   const [trendId, setTrendId] = useState('');
   const [topic, setTopic] = useState('');
@@ -1267,13 +1432,39 @@ function ContentAndMediaManager({ channels, trends, drafts, assets, settings, fi
   const [models, setModels] = useState([]);
   const [selectedModel, setSelectedModel] = useState('');
   const [modelError, setModelError] = useState('');
+  const [ollamaUrlInput, setOllamaUrlInput] = useState(settings.ollama_url || '');
   const [rights, setRights] = useState('user_owned');
   const [includeNarration, setIncludeNarration] = useState(false);
   const [previewUrls, setPreviewUrls] = useState({});
 
   useEffect(() => {
-    if (channels.length && !channelId) setChannelId(String(channels[0].id));
+    setOllamaUrlInput(settings.ollama_url || '');
+  }, [settings.ollama_url]);
+
+  // 30-Day Month Planner state
+  const [planDays, setPlanDays] = useState(30);
+  const [planPostsPerDay, setPlanPostsPerDay] = useState(1);
+  const [planContentKind, setPlanContentKind] = useState('Educational Explainer');
+  const [planBrief, setPlanBrief] = useState('');
+  const [planAutoResearch, setPlanAutoResearch] = useState(true);
+  const [planAutoRender, setPlanAutoRender] = useState(true);
+
+  useEffect(() => {
+    if (channels.length && !channelId) {
+      setChannelId(String(channels[0].id));
+      if (channels[0].content_kind) setPlanContentKind(channels[0].content_kind);
+      if (channels[0].content_brief) setPlanBrief(channels[0].content_brief);
+    }
   }, [channels, channelId]);
+
+  useEffect(() => {
+    if (preselectedTrend) {
+      if (preselectedTrend.channelId) setChannelId(preselectedTrend.channelId);
+      if (preselectedTrend.id) setTrendId(preselectedTrend.id);
+      if (preselectedTrend.topic) setTopic(preselectedTrend.topic);
+      onClearPreselectedTrend?.();
+    }
+  }, [preselectedTrend]);
 
   async function fetchModels(targetProvider) {
     setModelError('');
@@ -1295,28 +1486,69 @@ function ContentAndMediaManager({ channels, trends, drafts, assets, settings, fi
 
   useEffect(() => {
     fetchModels(provider);
-  }, [provider, settings.free_tier_only]);
+  }, [provider, settings.free_tier_only, settings.ollama_url]);
 
-  async function submitDraft(e) {
-    e.preventDefault();
-    await act(
-      () =>
-        api('/content/generate', {
-          method: 'POST',
-          body: JSON.stringify({
-            channel_id: Number(channelId),
-            trend_id: trendId ? Number(trendId) : null,
-            topic,
-            language,
-            tone,
-            duration_seconds: Number(durationSeconds),
-            provider,
-            model: selectedModel || undefined,
-          }),
+  async function saveInlineOllamaUrl() {
+    await act(async () => {
+      await api('/settings', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          llm_provider: 'ollama',
+          ollama_url: ollamaUrlInput.trim(),
+          ollama_model: selectedModel.trim() || undefined,
         }),
-      'Structured draft generated — review required before rendering/publishing',
-    );
+      });
+      await fetchModels('ollama');
+    }, 'Ollama URL saved & connection tested');
+  }
+
+  async function submitDraft(e, autoRenderAfter = false) {
+    if (e) e.preventDefault();
+    await act(async () => {
+      const created = await api('/content/generate', {
+        method: 'POST',
+        body: JSON.stringify({
+          channel_id: Number(channelId),
+          trend_id: trendId ? Number(trendId) : null,
+          topic,
+          language,
+          tone,
+          duration_seconds: Number(durationSeconds),
+          provider,
+          model: selectedModel || undefined,
+        }),
+      });
+      if (autoRenderAfter && created?.id) {
+        await api(`/content/${created.id}/render`, {
+          method: 'POST',
+          body: JSON.stringify({ include_narration: includeNarration }),
+        });
+      }
+    }, autoRenderAfter ? 'AI draft generated & vertical MP4 rendered' : 'Structured draft generated — review required before publishing');
     setTopic('');
+  }
+
+  async function submitMonthPlan(e) {
+    e.preventDefault();
+    await act(async () => {
+      const res = await api(`/channels/${channelId}/plan-month`, {
+        method: 'POST',
+        body: JSON.stringify({
+          days: Number(planDays),
+          posts_per_day: Number(planPostsPerDay),
+          content_kind: planContentKind,
+          content_brief: planBrief,
+          auto_research: planAutoResearch,
+          auto_render: planAutoRender,
+          include_narration: includeNarration,
+          provider,
+          model: selectedModel || undefined,
+        }),
+      });
+      setNotice(
+        `Queued ${res.total_planned} ${res.content_kind} video(s) across ${res.days} days (fetched ${res.researched_sources} source(s)). Worker is generating & rendering in the background.`,
+      );
+    });
   }
 
   async function loadVideoPreview(draft) {
@@ -1362,11 +1594,85 @@ function ContentAndMediaManager({ channels, trends, drafts, assets, settings, fi
       <section className="panel generator-form">
         <div className="panel-header">
           <div>
-            <h2>Generate structured draft</h2>
-            <p>Uses real configured Gemini or Ollama models with strict JSON validation.</p>
+            <h2>AI Month Planner &amp; Content Creator</h2>
+            <p>Choose your content style — AI researches real topics, writes scripts, and synthesizes 1080×1920 MP4 videos automatically (even without uploaded footage).</p>
           </div>
         </div>
-        <form onSubmit={submitDraft}>
+
+        <form onSubmit={submitMonthPlan} className="checklist" style={{ marginBottom: 16 }}>
+          <b>30-Day Channel Autopilot ("Month of Work")</b>
+          <label>
+            Channel
+            <select
+              required
+              value={channelId}
+              onChange={(e) => {
+                setChannelId(e.target.value);
+                const ch = channels.find((c) => String(c.id) === e.target.value);
+                if (ch?.content_kind) setPlanContentKind(ch.content_kind);
+                if (ch?.content_brief !== undefined) setPlanBrief(ch.content_brief || '');
+              }}
+            >
+              <option value="">Select a channel</option>
+              {channels.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name} · {c.platform}
+                </option>
+              ))}
+            </select>
+          </label>
+          <div className="two-col">
+            <label>
+              Content kind
+              <select value={planContentKind} onChange={(e) => setPlanContentKind(e.target.value)}>
+                {CONTENT_KINDS.map((k) => (
+                  <option key={k} value={k}>
+                    {k}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Plan horizon
+              <select value={planDays} onChange={(e) => setPlanDays(Number(e.target.value))}>
+                <option value={7}>7 days (1 Week)</option>
+                <option value={14}>14 days (2 Weeks)</option>
+                <option value={30}>30 days (1 Month · max 30 videos)</option>
+              </select>
+            </label>
+          </div>
+          <label>
+            What kind of content / topic focus should AI create?
+            <input
+              value={planBrief}
+              onChange={(e) => setPlanBrief(e.target.value)}
+              placeholder="e.g. Daily AI coding tips, tech product updates, cricket analysis"
+            />
+          </label>
+          <div className="two-col">
+            <label>
+              Videos per day
+              <select value={planPostsPerDay} onChange={(e) => setPlanPostsPerDay(Number(e.target.value))}>
+                <option value={1}>1 video / day</option>
+                <option value={2}>2 videos / day</option>
+              </select>
+            </label>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 18 }}>
+              <input type="checkbox" checked={planAutoResearch} onChange={(e) => setPlanAutoResearch(e.target.checked)} />
+              <span>Auto-research live RSS</span>
+            </label>
+          </div>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11 }}>
+            <input type="checkbox" checked={planAutoRender} onChange={(e) => setPlanAutoRender(e.target.checked)} />
+            <span>Auto-render 1080×1920 FFmpeg MP4 after each script</span>
+          </label>
+          <button className="button primary wide" disabled={!channelId || busy}>
+            <Sparkles size={15} /> Run AI Month Planner ({Math.min(30, planDays * planPostsPerDay)} videos)
+          </button>
+        </form>
+
+        <form onSubmit={(e) => submitDraft(e, false)}>
+          <b>Single Video Draft &amp; Instant Render</b>
           <label>
             Destination channel
             <select required value={channelId} onChange={(e) => setChannelId(e.target.value)}>
@@ -1379,7 +1685,7 @@ function ContentAndMediaManager({ channels, trends, drafts, assets, settings, fi
             </select>
           </label>
           <label>
-            Optional source link (Research & Review)
+            Optional source link (Research &amp; Review)
             <select
               value={trendId}
               onChange={(e) => {
@@ -1427,6 +1733,30 @@ function ContentAndMediaManager({ channels, trends, drafts, assets, settings, fi
               )}
             </label>
           </div>
+          {provider === 'ollama' && (
+            <div className="checklist" style={{ marginTop: 8, marginBottom: 8 }}>
+              <b>Ollama Endpoint / Tunnel URL</b>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                <input
+                  style={{ flex: 1, minWidth: 220 }}
+                  value={ollamaUrlInput}
+                  onChange={(e) => setOllamaUrlInput(e.target.value)}
+                  placeholder="https://your-tunnel.trycloudflare.com or http://127.0.0.1:11434"
+                />
+                <button
+                  type="button"
+                  className="button secondary"
+                  disabled={busy || !ollamaUrlInput.trim()}
+                  onClick={saveInlineOllamaUrl}
+                >
+                  <RefreshCw size={13} /> Save &amp; Load Models
+                </button>
+              </div>
+              <small className="muted">
+                Using Cloudflare Tunnel on Windows? Run: <code>cloudflared tunnel --url http://localhost:11434 --http-host-header="localhost:11434"</code>
+              </small>
+            </div>
+          )}
           {modelError && (
             <div className="error-banner">
               <AlertTriangle size={14} />
@@ -1451,13 +1781,27 @@ function ContentAndMediaManager({ channels, trends, drafts, assets, settings, fi
             Tone
             <input value={tone} onChange={(e) => setTone(e.target.value)} />
           </label>
-          <button className="button primary wide" disabled={!channelId || !topic || busy}>
-            <Sparkles size={16} /> Generate Structured Draft
-          </button>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button type="submit" className="button secondary" style={{ flex: 1 }} disabled={!channelId || !topic || busy}>
+              <Sparkles size={15} /> Draft Only
+            </button>
+            <button
+              type="button"
+              className="button primary"
+              style={{ flex: 1 }}
+              disabled={!channelId || !topic || busy}
+              onClick={() => submitDraft(null, true)}
+            >
+              <Video size={15} /> Create &amp; Render Video
+            </button>
+          </div>
         </form>
 
         <div className="asset-upload">
-          <b>Channel Media Assets ({assets.length})</b>
+          <b>Channel Background Footage (Optional · {assets.length} uploaded)</b>
+          <p className="muted" style={{ fontSize: 11, margin: '4px 0' }}>
+            Optional: upload your own clips below, or leave empty to let FFmpeg synthesize animated 1080×1920 vertical scene cards automatically.
+          </p>
           <div className="meta-chips">
             <span className={`meta-chip ${settings.toolchain?.ffmpegAvailable ? 'ok' : 'err'}`}>
               {settings.toolchain?.ffmpegAvailable
@@ -1863,8 +2207,12 @@ function PublishingAndQueue({ channels, drafts, jobs, published, dashboard, sett
         <section className="panel">
           <div className="panel-header">
             <div>
-              <h2>Persistent Queue & Scheduler</h2>
-              <p>State: {dashboard?.scheduler_paused ? 'Paused' : 'Active'}</p>
+              <h2>Persistent Queue &amp; Batch Scheduling</h2>
+              <p>
+                Worker: {dashboard?.scheduler_paused ? 'Paused' : 'Active'} · Automation:{' '}
+                <b>{settings.automation_enabled ? 'ON' : 'OFF'}</b> · Simulation:{' '}
+                <b>{settings.simulation_mode ? 'ON' : 'OFF'}</b>
+              </p>
             </div>
             <div style={{ display: 'flex', gap: 8 }}>
               <button
@@ -1878,6 +2226,47 @@ function PublishingAndQueue({ channels, drafts, jobs, published, dashboard, sett
                 onClick={() => act(() => api('/scheduler/resume', { method: 'POST' }), 'Scheduler resumed')}
               >
                 <Play size={14} /> Resume
+              </button>
+            </div>
+          </div>
+          <div className="checklist" style={{ marginTop: 10, marginBottom: 10 }}>
+            <b>Batch Review &amp; Automated Publishing ({drafts.filter((d) => d.rendered_url && d.approval_status === 'pending_review').length} rendered awaiting review)</b>
+            <p className="muted" style={{ fontSize: 11, margin: 0 }}>
+              Automated publishing only runs for explicitly approved &amp; rendered drafts when Simulation Mode is OFF and Automation is ON in Settings.
+            </p>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 6 }}>
+              <button
+                className="button secondary"
+                disabled={busy || drafts.filter((d) => d.status !== 'queued' && d.script).length === 0}
+                onClick={() =>
+                  act(
+                    () =>
+                      api('/content/approve-and-schedule', {
+                        method: 'POST',
+                        body: JSON.stringify({ schedule_live: false }),
+                      }),
+                    'Ready drafts approved',
+                  )
+                }
+              >
+                <CheckCircle2 size={14} /> Approve Ready Drafts
+              </button>
+              <button
+                className="button primary"
+                disabled={busy || !confirmLive || drafts.filter((d) => d.rendered_url).length === 0}
+                title={!confirmLive ? 'Check the confirmation box on the left first' : ''}
+                onClick={() =>
+                  act(
+                    () =>
+                      api('/content/approve-and-schedule', {
+                        method: 'POST',
+                        body: JSON.stringify({ schedule_live: true, confirm_schedule: confirmLive }),
+                      }),
+                    'Approved & queued for scheduled publishing window',
+                  )
+                }
+              >
+                <Send size={14} /> Approve &amp; Schedule Batch
               </button>
             </div>
           </div>
@@ -2133,6 +2522,56 @@ function ProfilePage({ firebaseUser, verifiedMe, onRefreshAuth, onLogout, act })
 
 function SettingsPage({ settings, act, busy }) {
   const [confirmAuto, setConfirmAuto] = useState(false);
+  const [llmProvider, setLlmProvider] = useState(settings.llm_provider || 'gemini');
+  const [ollamaUrl, setOllamaUrl] = useState(settings.ollama_url || '');
+  const [ollamaModel, setOllamaModel] = useState(settings.ollama_model || '');
+  const [ollamaModels, setOllamaModels] = useState([]);
+  const [ollamaStatusMsg, setOllamaStatusMsg] = useState('');
+  const [ollamaStatusErr, setOllamaStatusErr] = useState('');
+
+  useEffect(() => {
+    setLlmProvider(settings.llm_provider || 'gemini');
+    setOllamaUrl(settings.ollama_url || '');
+    setOllamaModel(settings.ollama_model || '');
+  }, [settings.llm_provider, settings.ollama_url, settings.ollama_model]);
+
+  async function saveAndTestOllama(e) {
+    e.preventDefault();
+    setOllamaStatusMsg('');
+    setOllamaStatusErr('');
+    await act(async () => {
+      await api('/settings', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          llm_provider: llmProvider,
+          ollama_url: ollamaUrl.trim(),
+          ollama_model: ollamaModel.trim(),
+        }),
+      });
+      if (ollamaUrl.trim()) {
+        try {
+          const res = await api('/ai/models?provider=ollama');
+          const list = res.models || [];
+          setOllamaModels(list);
+          if (list.length > 0 && !ollamaModel.trim()) {
+            setOllamaModel(list[0].id);
+            await api('/settings', {
+              method: 'PATCH',
+              body: JSON.stringify({ ollama_model: list[0].id }),
+            });
+          }
+          setOllamaStatusMsg(
+            list.length
+              ? `Connected to Ollama! Found ${list.length} model(s): ${list.map((m) => m.id).join(', ')}`
+              : 'Connected to Ollama, but no models are pulled yet. Run: ollama pull llama3.2',
+          );
+        } catch (err) {
+          setOllamaModels([]);
+          setOllamaStatusErr(err.message);
+        }
+      }
+    }, 'AI & Ollama settings saved');
+  }
 
   return (
     <div className="two-col">
@@ -2222,6 +2661,61 @@ function SettingsPage({ settings, act, busy }) {
           </div>
         </div>
 
+        <form className="checklist" style={{ marginTop: 14 }} onSubmit={saveAndTestOllama}>
+          <b>AI Provider &amp; Ollama Connection (Saved per Account)</b>
+          <div className="two-col">
+            <label>
+              Default AI Provider
+              <select value={llmProvider} onChange={(e) => setLlmProvider(e.target.value)}>
+                <option value="gemini">Google Gemini SDK</option>
+                <option value="ollama">Local Ollama / Tunnel</option>
+              </select>
+            </label>
+            <label>
+              Default Ollama Model
+              {ollamaModels.length > 0 ? (
+                <select value={ollamaModel} onChange={(e) => setOllamaModel(e.target.value)}>
+                  {ollamaModels.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.id}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  value={ollamaModel}
+                  onChange={(e) => setOllamaModel(e.target.value)}
+                  placeholder="e.g. llama3.2 or qwen2.5:7b"
+                />
+              )}
+            </label>
+          </div>
+          <label>
+            Ollama Endpoint / Cloudflare Tunnel URL
+            <input
+              value={ollamaUrl}
+              onChange={(e) => setOllamaUrl(e.target.value)}
+              placeholder="https://your-tunnel.trycloudflare.com or http://127.0.0.1:11434"
+            />
+          </label>
+          <small className="muted">
+            For Cloudflare Quick Tunnel on Windows, launch with:{' '}
+            <code>cloudflared tunnel --url http://localhost:11434 --http-host-header="localhost:11434"</code>
+          </small>
+          {ollamaStatusMsg && <div className="meta-chip ok">{ollamaStatusMsg}</div>}
+          {ollamaStatusErr && (
+            <div className="error-banner">
+              <AlertTriangle size={14} />
+              <span>{ollamaStatusErr}</span>
+            </div>
+          )}
+          <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
+            <button type="submit" className="button primary" disabled={busy}>
+              <RefreshCw size={14} /> Save &amp; Test Ollama
+            </button>
+          </div>
+        </form>
+
         <div className="checklist">
           <b>Server Configuration Status</b>
           <div className="checklist-item">
@@ -2239,7 +2733,9 @@ function SettingsPage({ settings, act, busy }) {
           <div className="checklist-item">
             <span>Ollama (100% Free Local LLM)</span>
             <span className={`meta-chip ${settings.ollama_configured ? 'ok' : 'warn'}`}>
-              {settings.ollama_configured ? settings.ollama_model || 'URL set' : 'Not set'}
+              {settings.ollama_configured
+                ? `${settings.ollama_model || 'Model pending'} · ${settings.ollama_url}`
+                : 'Not set'}
             </span>
           </div>
           <div className="checklist-item">
@@ -2249,10 +2745,18 @@ function SettingsPage({ settings, act, busy }) {
             </span>
           </div>
           <div className="checklist-item">
+            <span>Active YouTube Redirect URI</span>
+            <code>{settings.youtube_redirect_uri || `${window.location.origin}/api/oauth/youtube/callback`}</code>
+          </div>
+          <div className="checklist-item">
             <span>Meta OAuth (META_APP_ID/SECRET)</span>
             <span className={`meta-chip ${settings.meta_oauth_configured ? 'ok' : 'warn'}`}>
               {settings.meta_oauth_configured ? 'Configured' : 'Missing'}
             </span>
+          </div>
+          <div className="checklist-item">
+            <span>Active Instagram Redirect URI</span>
+            <code>{settings.meta_redirect_uri || `${window.location.origin}/api/oauth/instagram/callback`}</code>
           </div>
           <div className="checklist-item">
             <span>Default Media Bucket ({settings.storage?.provider || 'firebase_default'})</span>

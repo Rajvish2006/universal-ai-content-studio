@@ -142,6 +142,22 @@ export function getAllowedCorsOrigins(): string[] {
   return Array.from(new Set([...defaults, ...config.corsOrigins]));
 }
 
+export function isAllowedAppOrigin(origin: string): boolean {
+  if (!origin) return false;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const normalized = `${parsed.protocol}//${parsed.host}`;
+    if (getAllowedCorsOrigins().includes(normalized)) return true;
+    if (parsed.protocol === 'https:' && (parsed.hostname.endsWith('.run.app') || parsed.hostname.endsWith('.ai.studio'))) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export function redactSecrets(input: unknown): string {
   let text = typeof input === 'string' ? input : input instanceof Error ? input.message : String(input ?? '');
   const sensitiveValues = [
@@ -163,3 +179,35 @@ export function redactSecrets(input: unknown): string {
     .replace(/(AIza[0-9A-Za-z\-_]{20,}|ya29\.[0-9A-Za-z\-_]+)/g, '[REDACTED_TOKEN]');
   return text;
 }
+
+export function validateOllamaUrl(rawUrl: string): string {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return '';
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('Ollama URL must be a valid http:// or https:// URL.');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Ollama URL must start with http:// or https://.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Ollama URL must not embed credentials.');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === 'metadata.google.internal' ||
+    host === 'metadata.goog' ||
+    host === '0.0.0.0' ||
+    host.startsWith('169.254.') ||
+    host === '::' ||
+    host.startsWith('fe80:')
+  ) {
+    throw new Error('Ollama URL points to a blocked internal/metadata host.');
+  }
+  let cleanPath = parsed.pathname.replace(/\/+$/, '');
+  if (cleanPath === '/api') cleanPath = '';
+  return `${parsed.protocol}//${parsed.host}${cleanPath}`;
+}
+

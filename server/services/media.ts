@@ -181,6 +181,81 @@ export async function generateOptionalNarration(
   throw new Error(`Narration provider "${provider}" is not configured with a valid voice model.`);
 }
 
+function formatAssTime(totalSeconds: number): string {
+  const s = Math.max(0, totalSeconds);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = Math.floor(s % 60);
+  const cs = Math.floor((s - Math.floor(s)) * 100);
+  return `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
+}
+
+function escapeAssText(raw: string, maxChars = 140): string {
+  return raw
+    .replace(/\r?\n+/g, ' ')
+    .replace(/[{}]/g, '')
+    .replace(/\\/g, '/')
+    .trim()
+    .slice(0, maxChars);
+}
+
+function buildStoryboardAss(params: {
+  duration: number;
+  title?: string;
+  hook?: string;
+  scriptText?: string;
+  suggestedScenes?: Array<{ timestamp_range?: string; visual_cue?: string; narration_line?: string }>;
+}): string {
+  const header = `[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 1
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Title,Noto Sans,56,&H00FFFFFF,&H000000FF,&H000F172A,&HB0090B11,-1,0,0,0,100,100,0,0,3,16,0,8,70,70,150,1
+Style: Scene,Noto Sans,50,&H00F8FAFC,&H000000FF,&H000F172A,&HC0090B11,-1,0,0,0,100,100,0,0,3,18,0,5,75,75,140,1
+Style: Cue,Noto Sans,34,&H0093C5FD,&H000000FF,&H000F172A,&HA0090B11,0,0,0,0,100,100,0,0,3,12,0,2,75,75,170,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+`;
+
+  const lines: string[] = [];
+  const headline = escapeAssText(params.hook || params.title || 'AI Creator Studio', 110);
+  if (headline) {
+    lines.push(`Dialogue: 0,0:00:00.00,${formatAssTime(params.duration)},Title,,0,0,0,,${headline}`);
+  }
+
+  const scenes = (params.suggestedScenes || []).filter((s) => (s.narration_line || s.visual_cue || '').trim());
+  const chunks: Array<{ main: string; cue: string }> =
+    scenes.length > 0
+      ? scenes.map((s) => ({
+          main: escapeAssText(s.narration_line || s.visual_cue || '', 150),
+          cue: escapeAssText(s.visual_cue ? `Visual: ${s.visual_cue}` : '', 90),
+        }))
+      : (params.scriptText || params.title || 'Automated short-form video.')
+          .split(/(?<=[.!?])\s+|\n+/)
+          .map((x) => x.trim())
+          .filter(Boolean)
+          .slice(0, 8)
+          .map((line) => ({ main: escapeAssText(line, 150), cue: '' }));
+
+  const safeChunks = chunks.length > 0 ? chunks : [{ main: escapeAssText(params.title || 'Short-form draft'), cue: '' }];
+  const slice = params.duration / safeChunks.length;
+  safeChunks.forEach((chunk, idx) => {
+    const start = idx * slice;
+    const end = idx === safeChunks.length - 1 ? params.duration : (idx + 1) * slice;
+    lines.push(`Dialogue: 0,${formatAssTime(start)},${formatAssTime(end)},Scene,,0,0,0,,${chunk.main}`);
+    if (chunk.cue) {
+      lines.push(`Dialogue: 0,${formatAssTime(start)},${formatAssTime(end)},Cue,,0,0,0,,${chunk.cue}`);
+    }
+  });
+
+  return header + lines.join('\n') + '\n';
+}
+
 export async function runPersistentRenderJob(
   db: Database.Database,
   params: {
@@ -188,13 +263,16 @@ export async function runPersistentRenderJob(
     ownerUid: string;
     channelId: number;
     contentId: number;
-    assetPath: string;
+    assetPath?: string | null;
     durationSeconds: number;
     includeNarration?: boolean;
     ttsProvider?: string;
+    title?: string;
+    hook?: string;
     scriptText?: string;
+    suggestedScenes?: Array<{ timestamp_range?: string; visual_cue?: string; narration_line?: string }>;
   },
-): Promise<{ outputPath: string; encoder: string }> {
+): Promise<{ outputPath: string; encoder: string; mode: 'user_footage' | 'ai_synthesized' }> {
   const toolchain = await detectMediaToolchain();
   if (!toolchain.ffmpegAvailable) {
     throw new Error(
@@ -203,11 +281,17 @@ export async function runPersistentRenderJob(
     );
   }
 
-  const resolvedInput = resolveSafePath(ASSETS_DIR, params.assetPath);
-  if (!fs.existsSync(resolvedInput)) {
-    throw new Error('Source media file no longer exists on disk.');
+  let resolvedInput: string | null = null;
+  if (params.assetPath) {
+    const safe = resolveSafePath(ASSETS_DIR, params.assetPath);
+    if (!fs.existsSync(safe)) {
+      throw new Error('Selected channel video asset no longer exists on disk.');
+    }
+    resolvedInput = safe;
   }
+
   const outputPath = getOwnerExportPath(params.ownerUid, params.channelId, params.contentId);
+  const assPath = outputPath.replace(/\.mp4$/, '.ass');
   const duration = Math.min(180, Math.max(5, Number(params.durationSeconds) || 35));
 
   const appendJobLog = (line: string, progress?: number) => {
@@ -223,25 +307,59 @@ export async function runPersistentRenderJob(
 
   let narrationPath: string | null = null;
   const activeTtsProvider = (params.ttsProvider || config.ttsProvider || 'none').toLowerCase();
-  if (params.includeNarration && params.scriptText) {
+  if (params.includeNarration && params.scriptText && activeTtsProvider !== 'none') {
     appendJobLog(`Generating narration via ${activeTtsProvider}...`, 15);
     narrationPath = outputPath.replace(/\.mp4$/, activeTtsProvider === 'gemini' ? '.wav' : '.mp3');
     await generateOptionalNarration(params.scriptText, narrationPath, activeTtsProvider);
   }
 
+  fs.writeFileSync(
+    assPath,
+    buildStoryboardAss({
+      duration,
+      title: params.title,
+      hook: params.hook,
+      scriptText: params.scriptText,
+      suggestedScenes: params.suggestedScenes,
+    }),
+    'utf8',
+  );
+
+  const safeAssFilterPath = assPath.replace(/\\/g, '/').replace(/:/g, '\\:');
+  const renderMode: 'user_footage' | 'ai_synthesized' = resolvedInput ? 'user_footage' : 'ai_synthesized';
+
   const runFfmpeg = (encoder: 'h264_nvenc' | 'libx264'): Promise<void> =>
     new Promise((resolve, reject) => {
+      const videoInputs = resolvedInput
+        ? ['-stream_loop', '-1', '-i', resolvedInput]
+        : [
+            '-f',
+            'lavfi',
+            '-i',
+            `gradients=s=1080x1920:r=30:speed=0.04:c0=0x0f172a:c1=0x1e1b4b:c2=0x312e81:c3=0x0f766e:d=${duration}`,
+          ];
+
+      const audioInputs = narrationPath
+        ? ['-i', narrationPath]
+        : ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo'];
+
+      const vf = resolvedInput
+        ? `scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,eq=brightness=-0.10:contrast=1.06,ass=${safeAssFilterPath},drawbox=x=0:y=1906:w=iw*(t/${duration}):h=14:color=0x38bdf8@0.9:t=fill`
+        : `ass=${safeAssFilterPath},drawbox=x=0:y=1906:w=iw*(t/${duration}):h=14:color=0x38bdf8@0.9:t=fill`;
+
       const args = [
         '-y',
-        '-stream_loop',
-        '-1',
-        '-i',
-        resolvedInput,
-        ...(narrationPath ? ['-i', narrationPath, '-map', '0:v:0', '-map', '1:a:0'] : []),
+        ...videoInputs,
+        ...audioInputs,
+        '-map',
+        '0:v:0',
+        '-map',
+        '1:a:0',
         '-t',
         String(duration),
         '-vf',
-        'scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30',
+        vf,
+        ...(narrationPath ? ['-af', 'apad'] : []),
         '-c:v',
         encoder,
         ...(encoder === 'libx264' ? ['-preset', 'veryfast'] : ['-preset', 'p4']),
@@ -293,7 +411,10 @@ export async function runPersistentRenderJob(
     });
 
   let usedEncoder: 'h264_nvenc' | 'libx264' = toolchain.nvencAvailable ? 'h264_nvenc' : 'libx264';
-  appendJobLog(`Starting vertical 1080x1920 render (${usedEncoder})...`, 35);
+  appendJobLog(
+    `Starting vertical 1080x1920 render (${renderMode}, ${usedEncoder})...`,
+    35,
+  );
 
   try {
     await runFfmpeg(usedEncoder);
@@ -314,9 +435,21 @@ export async function runPersistentRenderJob(
     if (narrationPath && fs.existsSync(narrationPath)) {
       fs.rmSync(narrationPath, { force: true });
     }
+    if (fs.existsSync(assPath)) {
+      fs.rmSync(assPath, { force: true });
+    }
   }
 
-  appendJobLog(`Render complete (${usedEncoder}). Captions remain unaligned unless transcript timing is provided.`, 100);
-  addOwnerLog(db, params.ownerUid, 'renderer', `Rendered content #${params.contentId} using ${usedEncoder}.`, params.channelId);
-  return { outputPath, encoder: usedEncoder };
+  appendJobLog(
+    `Render complete (${renderMode}, ${usedEncoder}). Captions are estimated from script timing.`,
+    100,
+  );
+  addOwnerLog(
+    db,
+    params.ownerUid,
+    'renderer',
+    `Rendered content #${params.contentId} (${renderMode}, ${usedEncoder}).`,
+    params.channelId,
+  );
+  return { outputPath, encoder: usedEncoder, mode: renderMode };
 }

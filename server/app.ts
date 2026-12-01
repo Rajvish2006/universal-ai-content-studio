@@ -11,6 +11,7 @@ import {
   firebaseConfig,
   getAllowedCorsOrigins,
   redactSecrets,
+  validateOllamaUrl,
 } from './config.ts';
 import { addOwnerLog, getOrInitUserSettings, nowIso } from './db.ts';
 import { createAuthMiddleware, type AuthedRequest, type TokenVerifier } from './auth.ts';
@@ -28,6 +29,7 @@ import {
   disconnectChannelAccount,
   getRedirectUri,
   handleOAuthCallback,
+  isLegacyDeadPort8000Redirect,
   startChannelOAuth,
 } from './services/oauth.ts';
 import { getMediaStorageStatus, isValidDefaultBucketUrl, stageVideoToGeminiDefaultFiles } from './services/storage.ts';
@@ -42,6 +44,7 @@ import {
   processNextPendingJob,
   setSchedulerPaused,
 } from './services/scheduler.ts';
+import { planChannelMonth } from './services/autopilot.ts';
 
 function renderOAuthPopupResultHtml(ok: boolean, platform: string, message: string): string {
   const safePayload = JSON.stringify({
@@ -75,6 +78,7 @@ export function createStudioApp(
   options?: { tokenVerifier?: TokenVerifier; fetchFn?: typeof fetch },
 ) {
   const app = express();
+  app.set('trust proxy', 1);
   const requireAuth = createAuthMiddleware(db, options?.tokenVerifier);
   const fetchFn = options?.fetchFn || fetch;
 
@@ -230,12 +234,17 @@ export function createStudioApp(
     }
     try {
       const freeTierOnly = Boolean(userSettings.free_tier_only);
-      const provider = createLlmProvider(providerName);
+      const provider = createLlmProvider(providerName, {
+        geminiModel: userSettings.gemini_model,
+        ollamaUrl: userSettings.ollama_url,
+        ollamaModel: userSettings.ollama_model,
+      });
       const models = await provider.listModels({ freeTierOnly });
       res.json({
         provider: providerName,
         free_tier_only: freeTierOnly,
         configured_model: providerName === 'gemini' ? userSettings.gemini_model || config.geminiModel : userSettings.ollama_model || config.ollamaModel,
+        ollama_url: userSettings.ollama_url || config.ollamaUrl,
         models,
       });
     } catch (err) {
@@ -383,14 +392,18 @@ export function createStudioApp(
 
     const now = nowIso();
     const preferredTimes = Array.isArray(req.body?.preferred_times) ? req.body.preferred_times.slice(0, 10) : ['12:30'];
+    const contentKind = String(req.body?.content_kind || req.body?.style || 'Educational Explainer').slice(0, 80);
+    const contentBrief = String(req.body?.content_brief || '').slice(0, 300);
+    const preferredFeedUrl = String(req.body?.preferred_feed_url || '').slice(0, 300);
     const info = db
       .prepare(
         `INSERT INTO channels (
            owner_uid, name, platform, niche_id, language, audience, style, tone,
+           content_kind, content_brief, preferred_feed_url,
            duration_seconds, subtitle_style, posts_per_day, preferred_times_json,
            publish_window_start, publish_window_end, timezone, automation_mode,
            approval_required, active, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', 1, 1, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', 1, 1, ?, ?)`,
       )
       .run(
         uid,
@@ -399,8 +412,11 @@ export function createStudioApp(
         nicheId,
         String(req.body?.language || 'English').slice(0, 40),
         String(req.body?.audience || '').slice(0, 200),
-        String(req.body?.style || 'Educational').slice(0, 80),
+        contentKind,
         String(req.body?.tone || 'Clear and informative').slice(0, 80),
+        contentKind,
+        contentBrief,
+        preferredFeedUrl,
         Math.min(180, Math.max(10, Number(req.body?.duration_seconds) || 35)),
         String(req.body?.subtitle_style || 'Bold').slice(0, 40),
         Math.min(20, Math.max(1, Number(req.body?.posts_per_day) || 1)),
@@ -436,6 +452,9 @@ export function createStudioApp(
       ['language', 40],
       ['audience', 200],
       ['style', 80],
+      ['content_kind', 80],
+      ['content_brief', 300],
+      ['preferred_feed_url', 300],
       ['tone', 80],
       ['timezone', 80],
       ['publish_window_start', 5],
@@ -518,13 +537,28 @@ export function createStudioApp(
     const nicheId = Number(req.params.niche_id);
     const channelId = req.body?.channel_id ? Number(req.body.channel_id) : null;
     const customFeedUrl = typeof req.body?.feed_url === 'string' ? req.body.feed_url : undefined;
+    const topicQuery = typeof req.body?.topic_query === 'string' ? req.body.topic_query : undefined;
     try {
-      const result = await discoverNicheTrends(db, uid, nicheId, channelId, customFeedUrl);
+      const result = await discoverNicheTrends(db, uid, nicheId, channelId, customFeedUrl, topicQuery);
       res.json(result);
     } catch (err) {
       const status = (err as { status?: number })?.status || 400;
       res.status(status).json({ detail: err instanceof Error ? err.message : 'Discovery failed' });
     }
+  });
+
+  app.post('/api/trends/approve-batch', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const nicheId = req.body?.niche_id ? Number(req.body.niche_id) : null;
+    const now = nowIso();
+    const info = nicheId
+      ? db
+          .prepare("UPDATE trends SET review_status = 'approved', reviewed_at = ? WHERE owner_uid = ? AND niche_id = ? AND review_status = 'pending' AND verified = 1")
+          .run(now, uid, nicheId)
+      : db
+          .prepare("UPDATE trends SET review_status = 'approved', reviewed_at = ? WHERE owner_uid = ? AND review_status = 'pending' AND verified = 1")
+          .run(now, uid);
+    res.json({ approved: info.changes });
   });
 
   app.get('/api/trends', requireAuth, (req: AuthedRequest, res) => {
@@ -628,6 +662,7 @@ export function createStudioApp(
     try {
       const provider = createLlmProvider(providerName, {
         geminiModel: userSettings.gemini_model,
+        ollamaUrl: userSettings.ollama_url,
         ollamaModel: userSettings.ollama_model,
       });
 
@@ -901,8 +936,11 @@ export function createStudioApp(
       | {
           id: number;
           channel_id: number;
+          title: string;
+          hook: string;
           duration_seconds: number;
           script: string;
+          scenes_json: string;
         }
       | undefined;
     if (!project) return res.status(404).json({ detail: 'Content project not found' });
@@ -916,10 +954,8 @@ export function createStudioApp(
           .prepare("SELECT * FROM media_assets WHERE channel_id = ? AND owner_uid = ? AND asset_type = 'video' ORDER BY created_at DESC LIMIT 1")
           .get(project.channel_id, uid) as { path: string } | undefined);
 
-    if (!asset) {
-      return res.status(409).json({
-        detail: 'Import at least one authorized video asset for this channel before rendering.',
-      });
+    if (assetId && !asset) {
+      return res.status(404).json({ detail: 'Requested channel video asset was not found.' });
     }
 
     const now = nowIso();
@@ -934,17 +970,26 @@ export function createStudioApp(
     db.prepare("UPDATE content_projects SET status = 'rendering', updated_at = ? WHERE id = ?").run(now, project.id);
 
     const userSettings = getOrInitUserSettings(db, uid);
+    const suggestedScenes = JSON.parse(project.scenes_json || '[]') as Array<{
+      timestamp_range?: string;
+      visual_cue?: string;
+      narration_line?: string;
+    }>;
+
     try {
-      const { outputPath, encoder } = await runPersistentRenderJob(db, {
+      const { outputPath, encoder, mode } = await runPersistentRenderJob(db, {
         jobId,
         ownerUid: uid,
         channelId: project.channel_id,
         contentId: project.id,
-        assetPath: asset.path,
+        assetPath: asset?.path || null,
         durationSeconds: project.duration_seconds || 35,
         includeNarration: Boolean(req.body?.include_narration),
         ttsProvider: userSettings.tts_provider,
+        title: project.title,
+        hook: project.hook,
         scriptText: project.script,
+        suggestedScenes,
       });
       const doneAt = nowIso();
       db.prepare("UPDATE content_projects SET rendered_path = ?, render_encoder = ?, status = 'ready', updated_at = ? WHERE id = ?").run(
@@ -961,6 +1006,7 @@ export function createStudioApp(
         job_id: jobId,
         content_id: project.id,
         encoder,
+        render_mode: mode,
         caption_alignment: 'estimated_from_script',
         url: `/api/exports/${project.channel_id}/${project.id}`,
       });
@@ -975,6 +1021,102 @@ export function createStudioApp(
       db.prepare("UPDATE content_projects SET status = 'failed', updated_at = ? WHERE id = ?").run(failAt, project.id);
       res.status(500).json({ detail: msg, job_id: jobId });
     }
+  });
+
+  app.post('/api/channels/:channel_id/plan-month', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const channelId = Number(req.params.channel_id);
+    try {
+      const result = await planChannelMonth(db, uid, {
+        channelId,
+        days: Number(req.body?.days || 30),
+        postsPerDay: Number(req.body?.posts_per_day || 1),
+        contentKind: String(req.body?.content_kind || 'Educational Explainer'),
+        contentBrief: String(req.body?.content_brief || ''),
+        autoResearch: req.body?.auto_research !== false,
+        autoRender: req.body?.auto_render !== false,
+        includeNarration: Boolean(req.body?.include_narration),
+        provider: req.body?.provider === 'ollama' ? 'ollama' : req.body?.provider === 'gemini' ? 'gemini' : undefined,
+        model: typeof req.body?.model === 'string' ? req.body.model : undefined,
+      });
+      void processNextPendingJob(db);
+      res.status(201).json(result);
+    } catch (err) {
+      if (err instanceof ProviderError) {
+        return res.status(err.status).json({ detail: err.message, code: err.code });
+      }
+      const status = (err as { status?: number })?.status || 400;
+      res.status(status).json({ detail: redactSecrets(err) });
+    }
+  });
+
+  app.post('/api/content/approve-and-schedule', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const channelId = req.body?.channel_id ? Number(req.body.channel_id) : null;
+    const scheduleLive = Boolean(req.body?.schedule_live && req.body?.confirm_schedule);
+    const now = nowIso();
+
+    let sql = "SELECT cp.*, c.platform FROM content_projects cp JOIN channels c ON c.id = cp.channel_id WHERE cp.owner_uid = ? AND cp.status != 'queued' AND cp.script != ''";
+    const params: unknown[] = [uid];
+    if (channelId) {
+      sql += ' AND cp.channel_id = ?';
+      params.push(channelId);
+    }
+    const projects = db.prepare(sql).all(...params) as Array<{
+      id: number;
+      channel_id: number;
+      platform: 'youtube' | 'instagram';
+      rendered_path: string | null;
+      staged_video_url: string | null;
+      scheduled_publish_at: string | null;
+    }>;
+
+    let approvedCount = 0;
+    let scheduledCount = 0;
+    const tx = db.transaction(() => {
+      for (const p of projects) {
+        db.prepare(
+          "UPDATE content_projects SET approval_status = 'approved', approved_at = COALESCE(approved_at, ?), auto_publish = ?, updated_at = ? WHERE id = ? AND owner_uid = ?",
+        ).run(now, scheduleLive ? 1 : 0, now, p.id, uid);
+        approvedCount++;
+
+        if (scheduleLive && p.rendered_path) {
+          if (p.platform === 'youtube') {
+            db.prepare(
+              `INSERT OR IGNORE INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, scheduled_at, idempotency_key, created_at, updated_at)
+               VALUES (?, ?, ?, 'publish_youtube', 'scheduled', 'awaiting_publish_window', 0, ?, ?, ?, ?)`,
+            ).run(
+              uid,
+              p.channel_id,
+              p.id,
+              p.scheduled_publish_at || now,
+              createDeterministicIdempotencyKey(`auto-pub-yt-${p.id}`),
+              now,
+              now,
+            );
+            scheduledCount++;
+          } else if (p.platform === 'instagram' && (p.staged_video_url || config.mediaStorageProvider === 's3')) {
+            db.prepare(
+              `INSERT OR IGNORE INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, scheduled_at, idempotency_key, created_at, updated_at)
+               VALUES (?, ?, ?, 'publish_instagram', 'scheduled', 'awaiting_publish_window', 0, ?, ?, ?, ?)`,
+            ).run(
+              uid,
+              p.channel_id,
+              p.id,
+              p.scheduled_publish_at || now,
+              createDeterministicIdempotencyKey(`auto-pub-ig-${p.id}`),
+              now,
+              now,
+            );
+            scheduledCount++;
+          }
+        }
+      }
+    });
+    tx();
+
+    addOwnerLog(db, uid, 'autopilot', `Approved ${approvedCount} draft(s); scheduled ${scheduledCount} publication job(s).`, channelId);
+    res.json({ approved: approvedCount, scheduled: scheduledCount });
   });
 
   app.post('/api/content/:content_id/stage', requireAuth, (req: AuthedRequest, res) => {
@@ -1231,19 +1373,31 @@ export function createStudioApp(
     const uid = req.authUser!.uid;
     const userSettings = getOrInitUserSettings(db, uid);
     const toolchain = await detectMediaToolchain();
+    const requestOrigin =
+      typeof req.query.origin === 'string' && req.query.origin.trim()
+        ? req.query.origin.trim()
+        : typeof req.headers.origin === 'string' && req.headers.origin.trim()
+          ? req.headers.origin.trim()
+          : `${req.protocol}://${req.get('host')}`;
     res.json({
       simulation_mode: Boolean(userSettings.simulation_mode),
       automation_enabled: Boolean(userSettings.automation_enabled),
       free_tier_only: Boolean(userSettings.free_tier_only),
       llm_provider: userSettings.llm_provider,
       gemini_model: userSettings.gemini_model || config.geminiModel,
+      ollama_url: userSettings.ollama_url || config.ollamaUrl,
       ollama_model: userSettings.ollama_model || config.ollamaModel,
       tts_provider: userSettings.tts_provider,
       timezone: config.timezone,
       gemini_configured: Boolean(config.geminiApiKey),
-      ollama_configured: Boolean(config.ollamaUrl),
+      ollama_configured: Boolean(userSettings.ollama_url || config.ollamaUrl),
       google_oauth_configured: Boolean(config.googleClientId && config.googleClientSecret),
       meta_oauth_configured: Boolean(config.metaAppId && config.metaAppSecret),
+      youtube_redirect_uri: getRedirectUri('youtube', requestOrigin),
+      meta_redirect_uri: getRedirectUri('instagram', requestOrigin),
+      legacy_redirect_uri_ignored:
+        isLegacyDeadPort8000Redirect(config.googleRedirectUri) ||
+        isLegacyDeadPort8000Redirect(config.metaRedirectUri),
       firebase_configured: Boolean(firebaseConfig.projectId && firebaseConfig.apiKey),
       default_bucket: config.defaultBucket,
       app_secret_source: config.appSecretSource,
@@ -1280,6 +1434,15 @@ export function createStudioApp(
     if (typeof req.body?.gemini_model === 'string') {
       updates.push('gemini_model = ?');
       params.push(req.body.gemini_model.trim().slice(0, 120));
+    }
+    if (typeof req.body?.ollama_url === 'string') {
+      try {
+        const normalizedUrl = validateOllamaUrl(req.body.ollama_url);
+        updates.push('ollama_url = ?');
+        params.push(normalizedUrl.slice(0, 300));
+      } catch (err) {
+        return res.status(400).json({ detail: err instanceof Error ? err.message : 'Invalid Ollama URL.' });
+      }
     }
     if (typeof req.body?.ollama_model === 'string') {
       updates.push('ollama_model = ?');
