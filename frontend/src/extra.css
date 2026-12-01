@@ -1,0 +1,2 @@
+.asset-upload{display:flex;flex-direction:column;gap:7px;margin-top:14px;border-top:1px solid #272a34;padding-top:12px;font-size:9px;color:#a6a8b5}.asset-upload input{font-size:9px;color:#848895}.asset-upload input::file-selector-button{border:1px solid #383340;background:#221e30;color:#c9baff;padding:6px 9px;border-radius:5px;margin-right:8px;cursor:pointer}.muted{font-size:10px;color:#878a97}
+.live-dot.offline{background:#e4767b;box-shadow:0 0 8px #e4767b99}
