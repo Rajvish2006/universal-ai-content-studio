@@ -16,7 +16,7 @@ import { isWithinChannelPublishWindow, recoverInterruptedJobs, setSchedulerPause
 import { publishToYouTube } from '../server/services/publishing.ts';
 import { getRedirectUri, isLegacyDeadPort8000Redirect } from '../server/services/oauth.ts';
 import { EXPORTS_DIR, config, validateOllamaUrl } from '../server/config.ts';
-import { detectMediaToolchain, resolveFfmpegBinary } from '../server/services/media.ts';
+import { detectMediaToolchain, probeMediaDuration, resolveFfmpegBinary } from '../server/services/media.ts';
 
 function makeTempDb() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-test-'));
@@ -554,6 +554,8 @@ test('Autonomous FFmpeg Video Synthesis, Universal RSS <source> Extraction, and 
     assert.equal(rowAfterRender.status, 'ready');
     assert.ok(fs.existsSync(rowAfterRender.rendered_path));
     assert.ok(fs.statSync(rowAfterRender.rendered_path).size > 5000);
+    const probedDuration = await probeMediaDuration(rowAfterRender.rendered_path);
+    assert.ok(probedDuration !== null && probedDuration >= 4.5 && probedDuration <= 5.5, `Expected ~5s probed duration, got ${probedDuration}`);
     renderedOutputToClean = rowAfterRender.rendered_path;
 
     // 4. 30-day schedule slot builder & planChannelMonth
