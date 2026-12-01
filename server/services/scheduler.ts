@@ -169,9 +169,15 @@ export async function processNextPendingJob(db: Database.Database): Promise<bool
               model_id: string;
               auto_render: number;
               approval_status: string;
+              status: string;
+              production_brief_json?: string;
             }
           | undefined;
         if (!project) throw new Error('Draft record missing');
+        if (project.status === 'canceled') {
+          db.prepare("UPDATE publishing_jobs SET status = 'canceled', stage = 'canceled', updated_at = ? WHERE id = ?").run(nowIso(), job.id);
+          return true;
+        }
 
         const niche = db.prepare('SELECT name FROM niches WHERE id = ?').get(channel.niche_id) as { name: string } | undefined;
         const trend = project.trend_id
@@ -189,6 +195,13 @@ export async function processNextPendingJob(db: Database.Database): Promise<bool
               | undefined)
           : undefined;
 
+        let brief: { audience?: string; cta?: string; angle?: string; content_kind?: string } = {};
+        try {
+          brief = JSON.parse(project.production_brief_json || '{}');
+        } catch {
+          brief = {};
+        }
+
         const userSettings = getOrInitUserSettings(db, job.owner_uid);
         const providerName = (project.provider_name || userSettings.llm_provider || 'gemini') as 'gemini' | 'ollama';
         const provider = createLlmProvider(providerName, {
@@ -203,10 +216,12 @@ export async function processNextPendingJob(db: Database.Database): Promise<bool
             niche: niche?.name || 'General',
             topic: project.topic,
             language: project.language,
-            audience: channel.audience,
+            audience: brief.audience || channel.audience,
             durationSeconds: project.duration_seconds || channel.duration_seconds,
             tone: project.tone || channel.tone,
-            style: channel.content_kind || channel.style,
+            style: brief.content_kind || channel.content_kind || channel.style,
+            cta: brief.cta,
+            angle: brief.angle,
             sourceMaterial: trend
               ? {
                   title: trend.source_title,

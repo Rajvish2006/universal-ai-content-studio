@@ -12,10 +12,11 @@ import { getMediaStorageStatus, isValidDefaultBucketUrl } from '../server/servic
 import { buildGoogleNewsRssUrl, parseFeedXml } from '../server/services/research.ts';
 import { buildMonthScheduleSlots, planChannelMonth } from '../server/services/autopilot.ts';
 import { assertSafeExternalHttpUrl, decryptJson, encryptJson, signOAuthState, verifyOAuthState } from '../server/security.ts';
-import { isWithinChannelPublishWindow, recoverInterruptedJobs } from '../server/services/scheduler.ts';
+import { isWithinChannelPublishWindow, recoverInterruptedJobs, setSchedulerPaused } from '../server/services/scheduler.ts';
 import { publishToYouTube } from '../server/services/publishing.ts';
 import { getRedirectUri, isLegacyDeadPort8000Redirect } from '../server/services/oauth.ts';
 import { EXPORTS_DIR, config, validateOllamaUrl } from '../server/config.ts';
+import { detectMediaToolchain, resolveFfmpegBinary } from '../server/services/media.ts';
 
 function makeTempDb() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-test-'));
@@ -647,6 +648,152 @@ test('Ollama Per-User Tunnel URL Persistence & SSRF Validation', async () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Bundled FFmpeg, Rolling 3-Day Waves, Research Batch Actions & Flexible Cancellation', async () => {
+  setSchedulerPaused(true);
+  const { db, tmpDir } = makeTempDb();
+  const srv = await startTestServer(db);
+  const prevGeminiKey = config.geminiApiKey;
+  const prevGeminiModel = config.geminiModel;
+
+  try {
+    // 1. Bundled FFmpeg works independently of system PATH
+    const binInfo = resolveFfmpegBinary();
+    assert.equal(binInfo.source, 'bundled');
+    assert.ok(fs.existsSync(binInfo.bin));
+    const toolchain = await detectMediaToolchain();
+    assert.equal(toolchain.ffmpegAvailable, true);
+    assert.equal(toolchain.ffmpegSource, 'bundled');
+
+    // 2. Setup channel + 5 research sources for user A
+    config.geminiApiKey = 'fake-key-rolling-test';
+    config.geminiModel = 'gemini-2.5-flash';
+    const chRes = await fetch(srv.baseUrl + '/api/channels', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        name: 'Rolling Shorts',
+        platform: 'youtube',
+        niche_id: 1,
+        posts_per_day: 1,
+      }),
+    });
+    assert.equal(chRes.status, 201);
+    const channel = await chRes.json();
+
+    const now = new Date().toISOString();
+    const trendIds: number[] = [];
+    for (let i = 1; i <= 5; i++) {
+      const tr = db
+        .prepare(
+          `INSERT INTO trends (owner_uid, niche_id, channel_id, topic, source_title, source_url, publisher, fetched_at, verified, review_status)
+           VALUES ('user_a_uid', 1, ?, ?, ?, ?, 'TechFeed', ?, 1, 'pending')`,
+        )
+        .run(channel.id, `Topic ${i}`, `Verified Source Headline ${i}`, `https://example.com/news/${i}`, now);
+      trendIds.push(Number(tr.lastInsertRowid));
+    }
+
+    // 3. Batch review selected sources in Research & Review
+    const revBatch = await fetch(srv.baseUrl + '/api/trends/review-batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ trend_ids: trendIds, review_status: 'approved' }),
+    });
+    assert.equal(revBatch.status, 200);
+    assert.equal((await revBatch.json()).updated, 5);
+
+    // 4. Create rolling 3-day batch from approved sources with answered production questions
+    const srcBatchRes = await fetch(srv.baseUrl + '/api/trends/create-batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        channel_id: channel.id,
+        trend_ids: trendIds,
+        content_kind: 'Myth vs Fact',
+        audience: 'Beginner coders',
+        cta: 'Comment which myth surprised you!',
+        angle: 'Debunk common AI coding myths',
+        rolling_window_days: 3,
+        wave_lead_days: 1,
+        auto_render: true,
+      }),
+    });
+    assert.equal(srcBatchRes.status, 201);
+    const srcBatch = await srcBatchRes.json();
+    assert.equal(srcBatch.total_planned, 5);
+    assert.equal(srcBatch.immediate_wave_count, 3); // First 3 upcoming days immediate
+    assert.equal(srcBatch.waves.length, 2); // Wave 1 (Days 1-3) + Wave 2 (Days 4-5)
+
+    // Verify Wave 1 jobs are 'pending' now while Wave 2 jobs are 'scheduled' ~2 days ahead
+    const jobs = db
+      .prepare('SELECT status, stage, scheduled_at FROM publishing_jobs WHERE owner_uid = ? ORDER BY id ASC')
+      .all('user_a_uid') as Array<{ status: string; stage: string; scheduled_at: string }>;
+    assert.equal(jobs.length, 5);
+    assert.equal(jobs[0].status, 'pending');
+    assert.equal(jobs[2].status, 'pending');
+    assert.equal(jobs[3].status, 'scheduled');
+    assert.equal(jobs[4].status, 'scheduled');
+    const wave2DelayHours = (Date.parse(jobs[3].scheduled_at) - Date.now()) / 3600000;
+    assert.ok(wave2DelayHours >= 46 && wave2DelayHours <= 50, `Expected Wave 2 ~48h ahead, got ${wave2DelayHours}h`);
+
+    // Verify guided production questions were persisted on project
+    const firstProj = db
+      .prepare('SELECT production_brief_json FROM content_projects WHERE id = ?')
+      .get(srcBatch.content_ids[0]) as { production_brief_json: string };
+    const parsedBrief = JSON.parse(firstProj.production_brief_json);
+    assert.equal(parsedBrief.audience, 'Beginner coders');
+    assert.equal(parsedBrief.cta, 'Comment which myth surprised you!');
+
+    // 5. Flexible cancellation: single item cancel, then batch cancel
+    const cancelOne = await fetch(`${srv.baseUrl}/api/content/${srcBatch.content_ids[0]}/cancel`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(cancelOne.status, 200);
+    assert.equal((await cancelOne.json()).status, 'canceled');
+
+    const cancelBatch = await fetch(`${srv.baseUrl}/api/batches/${srcBatch.batch_id}/cancel`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(cancelBatch.status, 200);
+    const cancelBatchJson = await cancelBatch.json();
+    assert.equal(cancelBatchJson.canceled_jobs, 4);
+
+    // 6. Plan 30-day rolling schedule -> generates 3 days at a time across 10 waves, then bulk-cancel
+    const monthPlan = await planChannelMonth(db, 'user_a_uid', {
+      channelId: channel.id,
+      days: 30,
+      postsPerDay: 1,
+      rollingWindowDays: 3,
+      waveLeadDays: 1,
+      contentKind: 'Educational Explainer',
+      contentBrief: 'Daily software tips',
+      autoResearch: false,
+      autoRender: true,
+      includeNarration: false,
+    });
+    assert.equal(monthPlan.total_planned, 30);
+    assert.equal(monthPlan.immediate_wave_count, 3);
+    assert.equal(monthPlan.waves.length, 10);
+
+    const bulkCancel = await fetch(`${srv.baseUrl}/api/jobs/cancel-bulk`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(bulkCancel.status, 200);
+    assert.equal((await bulkCancel.json()).canceled, 30);
+  } finally {
+    setSchedulerPaused(false);
+    config.geminiApiKey = prevGeminiKey;
+    config.geminiModel = prevGeminiModel;
+    await srv.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
 
 

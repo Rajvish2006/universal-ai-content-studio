@@ -1207,6 +1207,17 @@ function TrendManager({ trends, niches, channels, act, busy, setNotice, onDraftF
   const [feedUrl, setFeedUrl] = useState('');
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
+  const [selectedIds, setSelectedIds] = useState([]);
+  const [showBatchForm, setShowBatchForm] = useState(false);
+
+  // Relevant production questions when turning approved sources into batch videos
+  const [batchChannelId, setBatchChannelId] = useState('');
+  const [batchKind, setBatchKind] = useState('News Breakdown');
+  const [batchAudience, setBatchAudience] = useState('Everyday curious viewers & beginners');
+  const [batchCta, setBatchCta] = useState('Follow for daily verified breakdowns');
+  const [batchAngle, setBatchAngle] = useState('');
+  const [batchRollingDays, setBatchRollingDays] = useState(3);
+  const [batchAutoRender, setBatchAutoRender] = useState(true);
 
   useEffect(() => {
     if (!niche && niches.length) {
@@ -1214,6 +1225,14 @@ function TrendManager({ trends, niches, channels, act, busy, setNotice, onDraftF
       setNiche(String(preferred));
     }
   }, [niches, channels, niche]);
+
+  useEffect(() => {
+    if (!batchChannelId && channels.length) {
+      setBatchChannelId(String(channels[0].id));
+      if (channels[0].content_kind) setBatchKind(channels[0].content_kind);
+      if (channels[0].audience) setBatchAudience(channels[0].audience);
+    }
+  }, [channels, batchChannelId]);
 
   const filtered = useMemo(() => {
     return trends.filter((t) => {
@@ -1230,12 +1249,55 @@ function TrendManager({ trends, niches, channels, act, busy, setNotice, onDraftF
     });
   }, [trends, search, statusFilter]);
 
+  function toggleSelect(id) {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  }
+
+  async function runBatchReview(reviewStatus) {
+    if (!selectedIds.length) return;
+    await act(async () => {
+      const res = await api('/trends/review-batch', {
+        method: 'POST',
+        body: JSON.stringify({ trend_ids: selectedIds, review_status: reviewStatus }),
+      });
+      setNotice(`Marked ${res.updated} selected source(s) as ${reviewStatus}.`);
+      if (reviewStatus === 'approved') {
+        setShowBatchForm(true);
+      }
+    });
+  }
+
+  async function submitBatchFromSources(e) {
+    e.preventDefault();
+    if (!selectedIds.length || !batchChannelId) return;
+    await act(async () => {
+      const res = await api('/trends/create-batch', {
+        method: 'POST',
+        body: JSON.stringify({
+          channel_id: Number(batchChannelId),
+          trend_ids: selectedIds,
+          content_kind: batchKind,
+          audience: batchAudience,
+          cta: batchCta,
+          angle: batchAngle,
+          rolling_window_days: Number(batchRollingDays),
+          auto_render: batchAutoRender,
+        }),
+      });
+      setShowBatchForm(false);
+      setSelectedIds([]);
+      setNotice(
+        `Queued ${res.total_planned} batch video(s) across ${res.waves.length} rolling ${res.rolling_window_days}-day wave(s). Wave 1 (${res.immediate_wave_count}) is generating now.`,
+      );
+    });
+  }
+
   return (
     <>
       <section className="panel trend-tools" style={{ flexWrap: 'wrap', gap: 12 }}>
         <div>
-          <h2>Source-linked discovery & review</h2>
-          <p>Fetches live RSS &amp; Google News sources for any niche or topic query with exact publisher, URL, and timestamps.</p>
+          <h2>Source-linked discovery &amp; batch review</h2>
+          <p>Fetches live RSS &amp; Google News sources. Select one or many sources to approve and build a rolling 3-day video batch.</p>
         </div>
         <div className="trend-controls" style={{ flexWrap: 'wrap' }}>
           <select value={niche} onChange={(e) => setNiche(e.target.value)}>
@@ -1305,7 +1367,7 @@ function TrendManager({ trends, niches, channels, act, busy, setNotice, onDraftF
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           placeholder="Search title, publisher, summary…"
-          style={{ height: 34, border: '1px solid #2b2e39', background: '#0d0f15', borderRadius: 6, padding: '0 10px', color: '#e6e8f0', minWidth: 240 }}
+          style={{ height: 34, border: '1px solid #2b2e39', background: '#0d0f15', borderRadius: 6, padding: '0 10px', color: '#e6e8f0', minWidth: 220 }}
         />
         <select
           value={statusFilter}
@@ -1317,75 +1379,187 @@ function TrendManager({ trends, niches, channels, act, busy, setNotice, onDraftF
           <option value="approved">Approved</option>
           <option value="rejected">Rejected</option>
         </select>
+        <button
+          type="button"
+          className="button secondary"
+          disabled={filtered.length === 0}
+          onClick={() => setSelectedIds(filtered.slice(0, 30).map((t) => t.id))}
+        >
+          Select Visible ({Math.min(30, filtered.length)})
+        </button>
+        {selectedIds.length > 0 && (
+          <>
+            <button type="button" className="button secondary" onClick={() => setSelectedIds([])}>
+              Clear ({selectedIds.length})
+            </button>
+            <button type="button" className="button secondary" disabled={busy} onClick={() => runBatchReview('approved')}>
+              <CheckCircle2 size={14} /> Approve Selected ({selectedIds.length})
+            </button>
+            <button type="button" className="button secondary" disabled={busy} onClick={() => runBatchReview('rejected')}>
+              <XCircle size={14} /> Reject Selected
+            </button>
+            {channels.length > 0 && (
+              <button type="button" className="button primary" disabled={busy} onClick={() => setShowBatchForm((v) => !v)}>
+                <Sparkles size={14} /> Create Batch Videos ({selectedIds.length})
+              </button>
+            )}
+          </>
+        )}
       </div>
+
+      {showBatchForm && selectedIds.length > 0 && channels.length > 0 && (
+        <form className="panel" style={{ marginBottom: 14 }} onSubmit={submitBatchFromSources}>
+          <div className="panel-header">
+            <div>
+              <h2>Batch Content Questions ({selectedIds.length} selected source{selectedIds.length === 1 ? '' : 's'})</h2>
+              <p>Answer these quick questions so AI tailors every script in the batch and generates in rolling 3-day waves.</p>
+            </div>
+            <button type="button" className="delete-link" onClick={() => setShowBatchForm(false)}>
+              Close
+            </button>
+          </div>
+          <div className="form-grid" style={{ marginTop: 10 }}>
+            <label>
+              1. Which channel should receive this batch?
+              <select value={batchChannelId} onChange={(e) => setBatchChannelId(e.target.value)} required>
+                {channels.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name} · {c.platform}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              2. What video style / format should AI use?
+              <select value={batchKind} onChange={(e) => setBatchKind(e.target.value)}>
+                {CONTENT_KINDS.map((k) => (
+                  <option key={k} value={k}>
+                    {k}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              3. Who is your target audience?
+              <input
+                value={batchAudience}
+                onChange={(e) => setBatchAudience(e.target.value)}
+                placeholder="e.g. Tech beginners, developers, small business owners"
+              />
+            </label>
+            <label>
+              4. What goal / Call-To-Action (CTA) at the end?
+              <input
+                value={batchCta}
+                onChange={(e) => setBatchCta(e.target.value)}
+                placeholder="e.g. Subscribe for daily breakdowns / Comment your view"
+              />
+            </label>
+            <label>
+              5. Specific angle or question to highlight?
+              <input
+                value={batchAngle}
+                onChange={(e) => setBatchAngle(e.target.value)}
+                placeholder="e.g. Focus on practical impact for solo creators"
+              />
+            </label>
+            <label>
+              6. Rolling batch window (days per wave)
+              <select value={batchRollingDays} onChange={(e) => setBatchRollingDays(Number(e.target.value))}>
+                <option value={3}>Upcoming 3 days per wave (refills after 2 days)</option>
+                <option value={2}>Upcoming 2 days per wave</option>
+                <option value={5}>Upcoming 5 days per wave</option>
+              </select>
+            </label>
+          </div>
+          <div className="form-bottom">
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11 }}>
+              <input type="checkbox" checked={batchAutoRender} onChange={(e) => setBatchAutoRender(e.target.checked)} />
+              <span>Auto-render 1080×1920 MP4 videos for each generated draft</span>
+            </label>
+            <button type="submit" className="button primary" disabled={busy}>
+              <Sparkles size={14} /> Queue {selectedIds.length} Rolling Batch Video(s)
+            </button>
+          </div>
+        </form>
+      )}
 
       <section className="panel trend-table">
         {filtered.length ? (
-          filtered.map((t) => (
-            <div className="trend-row" key={t.id} style={{ alignItems: 'flex-start' }}>
-              <span className="trend-rank">•</span>
-              <div>
-                <b>{t.source_title || t.topic}</b>
-                <small>{t.summary || t.verification_note}</small>
-                <div className="meta-chips">
-                  <span className="meta-chip">{t.publisher || 'Unknown publisher'}</span>
-                  <span className={`meta-chip ${t.verified ? 'ok' : 'warn'}`}>
-                    {t.verified ? 'Verified RSS source' : 'Unverified metadata'}
-                  </span>
-                  <span className="meta-chip">
-                    Published: {t.published_at ? new Date(t.published_at).toLocaleString() : 'Unknown'}
-                  </span>
-                  <span className="meta-chip">Fetched: {new Date(t.fetched_at).toLocaleString()}</span>
-                  <span className={`meta-chip ${t.review_status === 'approved' ? 'ok' : t.review_status === 'rejected' ? 'err' : ''}`}>
-                    Review: {t.review_status}
-                  </span>
-                </div>
-                <div className="draft-actions">
-                  <button
-                    className="button secondary"
-                    disabled={busy}
-                    onClick={() =>
-                      act(
-                        () => api(`/trends/${t.id}/review`, { method: 'PATCH', body: JSON.stringify({ review_status: 'approved' }) }),
-                        'Source approved',
-                      )
-                    }
-                  >
-                    Approve Source
-                  </button>
-                  <button
-                    className="button secondary"
-                    disabled={busy}
-                    onClick={() =>
-                      act(
-                        () => api(`/trends/${t.id}/review`, { method: 'PATCH', body: JSON.stringify({ review_status: 'rejected' }) }),
-                        'Source rejected',
-                      )
-                    }
-                  >
-                    Reject
-                  </button>
-                  {channels.length > 0 && t.review_status !== 'rejected' && (
+          filtered.map((t) => {
+            const isSelected = selectedIds.includes(t.id);
+            return (
+              <div className="trend-row" key={t.id} style={{ alignItems: 'flex-start' }}>
+                <input
+                  type="checkbox"
+                  checked={isSelected}
+                  onChange={() => toggleSelect(t.id)}
+                  aria-label={`Select ${t.source_title || t.topic}`}
+                  style={{ marginTop: 4 }}
+                />
+                <div>
+                  <b>{t.source_title || t.topic}</b>
+                  <small>{t.summary || t.verification_note}</small>
+                  <div className="meta-chips">
+                    <span className="meta-chip">{t.publisher || 'Unknown publisher'}</span>
+                    <span className={`meta-chip ${t.verified ? 'ok' : 'warn'}`}>
+                      {t.verified ? 'Verified RSS source' : 'Unverified metadata'}
+                    </span>
+                    <span className="meta-chip">
+                      Published: {t.published_at ? new Date(t.published_at).toLocaleString() : 'Unknown'}
+                    </span>
+                    <span className="meta-chip">Fetched: {new Date(t.fetched_at).toLocaleString()}</span>
+                    <span className={`meta-chip ${t.review_status === 'approved' ? 'ok' : t.review_status === 'rejected' ? 'err' : ''}`}>
+                      Review: {t.review_status}
+                    </span>
+                  </div>
+                  <div className="draft-actions">
                     <button
-                      className="text-button"
+                      className="button secondary"
+                      disabled={busy}
                       onClick={() =>
-                        onDraftFromTrend({
-                          id: String(t.id),
-                          topic: t.source_title || t.topic,
-                          channelId: t.channel_id ? String(t.channel_id) : '',
-                        })
+                        act(
+                          () => api(`/trends/${t.id}/review`, { method: 'PATCH', body: JSON.stringify({ review_status: 'approved' }) }),
+                          'Source approved',
+                        )
                       }
                     >
-                      Use in Content Studio <ArrowUpRight size={12} />
+                      Approve Source
                     </button>
-                  )}
+                    <button
+                      className="button secondary"
+                      disabled={busy}
+                      onClick={() =>
+                        act(
+                          () => api(`/trends/${t.id}/review`, { method: 'PATCH', body: JSON.stringify({ review_status: 'rejected' }) }),
+                          'Source rejected',
+                        )
+                      }
+                    >
+                      Reject
+                    </button>
+                    {channels.length > 0 && t.review_status !== 'rejected' && (
+                      <button
+                        className="text-button"
+                        onClick={() =>
+                          onDraftFromTrend({
+                            id: String(t.id),
+                            topic: t.source_title || t.topic,
+                            channelId: t.channel_id ? String(t.channel_id) : '',
+                          })
+                        }
+                      >
+                        Answer Questions &amp; Create <ArrowUpRight size={12} />
+                      </button>
+                    )}
+                  </div>
                 </div>
+                <a className="source-link" href={t.source_url} target="_blank" rel="noreferrer">
+                  Source <ArrowUpRight size={12} />
+                </a>
               </div>
-              <a className="source-link" href={t.source_url} target="_blank" rel="noreferrer">
-                Source <ArrowUpRight size={12} />
-              </a>
-            </div>
-          ))
+            );
+          })
         ) : (
           <Empty
             icon={FlaskConical}
@@ -1437,23 +1611,34 @@ function ContentAndMediaManager({
   const [includeNarration, setIncludeNarration] = useState(false);
   const [previewUrls, setPreviewUrls] = useState({});
 
-  useEffect(() => {
-    setOllamaUrlInput(settings.ollama_url || '');
-  }, [settings.ollama_url]);
+  // Guided production questions (when picking content or planning)
+  const [contentKind, setContentKind] = useState('Educational Explainer');
+  const [audience, setAudience] = useState('General viewers & beginners');
+  const [cta, setCta] = useState('Subscribe & comment your thoughts');
+  const [angle, setAngle] = useState('');
 
-  // 30-Day Month Planner state
+  // Rolling 3-Day Window Autopilot state
   const [planDays, setPlanDays] = useState(30);
   const [planPostsPerDay, setPlanPostsPerDay] = useState(1);
+  const [planRollingWindowDays, setPlanRollingWindowDays] = useState(3);
   const [planContentKind, setPlanContentKind] = useState('Educational Explainer');
   const [planBrief, setPlanBrief] = useState('');
   const [planAutoResearch, setPlanAutoResearch] = useState(true);
   const [planAutoRender, setPlanAutoRender] = useState(true);
 
   useEffect(() => {
+    setOllamaUrlInput(settings.ollama_url || '');
+  }, [settings.ollama_url]);
+
+  useEffect(() => {
     if (channels.length && !channelId) {
       setChannelId(String(channels[0].id));
-      if (channels[0].content_kind) setPlanContentKind(channels[0].content_kind);
+      if (channels[0].content_kind) {
+        setPlanContentKind(channels[0].content_kind);
+        setContentKind(channels[0].content_kind);
+      }
       if (channels[0].content_brief) setPlanBrief(channels[0].content_brief);
+      if (channels[0].audience) setAudience(channels[0].audience);
     }
   }, [channels, channelId]);
 
@@ -1511,6 +1696,10 @@ function ContentAndMediaManager({
           channel_id: Number(channelId),
           trend_id: trendId ? Number(trendId) : null,
           topic,
+          content_kind: contentKind,
+          audience,
+          cta,
+          angle,
           language,
           tone,
           duration_seconds: Number(durationSeconds),
@@ -1536,8 +1725,16 @@ function ContentAndMediaManager({
         body: JSON.stringify({
           days: Number(planDays),
           posts_per_day: Number(planPostsPerDay),
+          rolling_window_days: Number(planRollingWindowDays),
+          wave_lead_days: 1,
           content_kind: planContentKind,
           content_brief: planBrief,
+          audience,
+          cta,
+          angle,
+          language,
+          tone,
+          duration_seconds: Number(durationSeconds),
           auto_research: planAutoResearch,
           auto_render: planAutoRender,
           include_narration: includeNarration,
@@ -1546,7 +1743,7 @@ function ContentAndMediaManager({
         }),
       });
       setNotice(
-        `Queued ${res.total_planned} ${res.content_kind} video(s) across ${res.days} days (fetched ${res.researched_sources} source(s)). Worker is generating & rendering in the background.`,
+        `Planned ${res.total_planned} ${res.content_kind} video(s) across ${res.days} days in ${res.waves.length} rolling ${res.rolling_window_days}-day wave(s). Wave 1 (${res.immediate_wave_count} video(s)) is generating now; next wave triggers after 2 days.`,
       );
     });
   }
@@ -1588,19 +1785,30 @@ function ContentAndMediaManager({
   }
 
   const approvedTrends = trends.filter((t) => t.review_status !== 'rejected');
+  const activeBatches = useMemo(() => {
+    const map = new Map();
+    for (const d of drafts) {
+      if (!d.batch_id) continue;
+      if (d.status === 'canceled' || d.status === 'published') continue;
+      const prev = map.get(d.batch_id) || { batchId: d.batch_id, activeCount: 0, channelId: d.channel_id };
+      prev.activeCount++;
+      map.set(d.batch_id, prev);
+    }
+    return Array.from(map.values());
+  }, [drafts]);
 
   return (
     <div className="studio-grid">
       <section className="panel generator-form">
         <div className="panel-header">
           <div>
-            <h2>AI Month Planner &amp; Content Creator</h2>
-            <p>Choose your content style — AI researches real topics, writes scripts, and synthesizes 1080×1920 MP4 videos automatically (even without uploaded footage).</p>
+            <h2>Rolling Batch Autopilot &amp; Content Creator</h2>
+            <p>Generates upcoming 3 days of videos first, schedules them, and automatically generates the next 3-day wave after 2 days.</p>
           </div>
         </div>
 
         <form onSubmit={submitMonthPlan} className="checklist" style={{ marginBottom: 16 }}>
-          <b>30-Day Channel Autopilot ("Month of Work")</b>
+          <b>Rolling Batch Planner (3-Day Waves)</b>
           <label>
             Channel
             <select
@@ -1633,11 +1841,29 @@ function ContentAndMediaManager({
               </select>
             </label>
             <label>
-              Plan horizon
+              Total schedule horizon
               <select value={planDays} onChange={(e) => setPlanDays(Number(e.target.value))}>
                 <option value={7}>7 days (1 Week)</option>
                 <option value={14}>14 days (2 Weeks)</option>
-                <option value={30}>30 days (1 Month · max 30 videos)</option>
+                <option value={30}>30 days (1 Month · rolling waves)</option>
+              </select>
+            </label>
+          </div>
+          <div className="two-col">
+            <label>
+              Generation wave size
+              <select value={planRollingWindowDays} onChange={(e) => setPlanRollingWindowDays(Number(e.target.value))}>
+                <option value={3}>Upcoming 3 days / wave (next wave after 2 days)</option>
+                <option value={2}>Upcoming 2 days / wave</option>
+                <option value={5}>Upcoming 5 days / wave</option>
+                <option value={7}>Upcoming 7 days / wave</option>
+              </select>
+            </label>
+            <label>
+              Videos per day
+              <select value={planPostsPerDay} onChange={(e) => setPlanPostsPerDay(Number(e.target.value))}>
+                <option value={1}>1 video / day</option>
+                <option value={2}>2 videos / day</option>
               </select>
             </label>
           </div>
@@ -1649,30 +1875,44 @@ function ContentAndMediaManager({
               placeholder="e.g. Daily AI coding tips, tech product updates, cricket analysis"
             />
           </label>
-          <div className="two-col">
-            <label>
-              Videos per day
-              <select value={planPostsPerDay} onChange={(e) => setPlanPostsPerDay(Number(e.target.value))}>
-                <option value={1}>1 video / day</option>
-                <option value={2}>2 videos / day</option>
-              </select>
-            </label>
-            <label style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 18 }}>
+          <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11 }}>
               <input type="checkbox" checked={planAutoResearch} onChange={(e) => setPlanAutoResearch(e.target.checked)} />
               <span>Auto-research live RSS</span>
             </label>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11 }}>
+              <input type="checkbox" checked={planAutoRender} onChange={(e) => setPlanAutoRender(e.target.checked)} />
+              <span>Auto-render 1080×1920 MP4</span>
+            </label>
           </div>
-          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11 }}>
-            <input type="checkbox" checked={planAutoRender} onChange={(e) => setPlanAutoRender(e.target.checked)} />
-            <span>Auto-render 1080×1920 FFmpeg MP4 after each script</span>
-          </label>
           <button className="button primary wide" disabled={!channelId || busy}>
-            <Sparkles size={15} /> Run AI Month Planner ({Math.min(30, planDays * planPostsPerDay)} videos)
+            <Sparkles size={15} /> Plan {planDays} Days (Generate First {Math.min(planDays, planRollingWindowDays)} Days Now)
           </button>
         </form>
 
+        {activeBatches.length > 0 && (
+          <div className="checklist" style={{ marginBottom: 16 }}>
+            <b>Active Planned Batches (Flexible Cancel)</b>
+            {activeBatches.map((b) => (
+              <div className="checklist-item" key={b.batchId}>
+                <span>
+                  <code>{b.batchId}</code> · {b.activeCount} active item(s)
+                </span>
+                <button
+                  type="button"
+                  className="delete-link"
+                  disabled={busy}
+                  onClick={() => act(() => api(`/batches/${b.batchId}/cancel`, { method: 'POST' }), `Batch ${b.batchId} canceled`)}
+                >
+                  <XCircle size={13} /> Cancel Batch
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
         <form onSubmit={(e) => submitDraft(e, false)}>
-          <b>Single Video Draft &amp; Instant Render</b>
+          <b>Single Video Draft &amp; Guided Questions</b>
           <label>
             Destination channel
             <select required value={channelId} onChange={(e) => setChannelId(e.target.value)}>
@@ -1777,10 +2017,43 @@ function ContentAndMediaManager({
               <input type="number" min={10} max={180} value={durationSeconds} onChange={(e) => setDurationSeconds(e.target.value)} />
             </label>
           </div>
-          <label>
-            Tone
-            <input value={tone} onChange={(e) => setTone(e.target.value)} />
-          </label>
+          <div className="checklist" style={{ marginTop: 8, marginBottom: 8 }}>
+            <b>Relevant Content Questions (shapes the script &amp; hook)</b>
+            <div className="two-col">
+              <label>
+                Format / Style
+                <select value={contentKind} onChange={(e) => setContentKind(e.target.value)}>
+                  {CONTENT_KINDS.map((k) => (
+                    <option key={k} value={k}>
+                      {k}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Target Audience
+                <input value={audience} onChange={(e) => setAudience(e.target.value)} placeholder="Who is watching?" />
+              </label>
+            </div>
+            <label>
+              What angle or viewer question should this video answer?
+              <input
+                value={angle}
+                onChange={(e) => setAngle(e.target.value)}
+                placeholder="e.g. Why this matters for beginners in 2026"
+              />
+            </label>
+            <div className="two-col">
+              <label>
+                Call-to-Action (CTA)
+                <input value={cta} onChange={(e) => setCta(e.target.value)} placeholder="e.g. Subscribe / Comment" />
+              </label>
+              <label>
+                Tone
+                <input value={tone} onChange={(e) => setTone(e.target.value)} />
+              </label>
+            </div>
+          </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <button type="submit" className="button secondary" style={{ flex: 1 }} disabled={!channelId || !topic || busy}>
               <Sparkles size={15} /> Draft Only
@@ -1978,7 +2251,7 @@ function ContentAndMediaManager({
                 </button>
                 <button
                   className="button secondary"
-                  disabled={busy}
+                  disabled={busy || d.status === 'canceled' || d.status === 'published'}
                   onClick={() =>
                     act(
                       () =>
@@ -1992,6 +2265,15 @@ function ContentAndMediaManager({
                 >
                   <Video size={14} /> Render MP4
                 </button>
+                {d.status !== 'canceled' && d.status !== 'published' && (
+                  <button
+                    className="delete-link"
+                    disabled={busy}
+                    onClick={() => act(() => api(`/content/${d.id}/cancel`, { method: 'POST' }), `Canceled draft #${d.id}`)}
+                  >
+                    <XCircle size={13} /> Cancel Item
+                  </button>
+                )}
                 {d.rendered_url && (
                   <>
                     <button className="button secondary" onClick={() => loadVideoPreview(d)}>
@@ -2214,7 +2496,7 @@ function PublishingAndQueue({ channels, drafts, jobs, published, dashboard, sett
                 <b>{settings.simulation_mode ? 'ON' : 'OFF'}</b>
               </p>
             </div>
-            <div style={{ display: 'flex', gap: 8 }}>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <button
                 className="button secondary"
                 onClick={() => act(() => api('/scheduler/pause', { method: 'POST' }), 'Scheduler paused')}
@@ -2226,6 +2508,18 @@ function PublishingAndQueue({ channels, drafts, jobs, published, dashboard, sett
                 onClick={() => act(() => api('/scheduler/resume', { method: 'POST' }), 'Scheduler resumed')}
               >
                 <Play size={14} /> Resume
+              </button>
+              <button
+                className="delete-link"
+                disabled={busy || jobs.filter((j) => ['pending', 'running', 'scheduled'].includes(j.status)).length === 0}
+                onClick={() =>
+                  act(
+                    () => api('/jobs/cancel-bulk', { method: 'POST', body: JSON.stringify({}) }),
+                    'Canceled all queued & scheduled jobs',
+                  )
+                }
+              >
+                <XCircle size={14} /> Cancel Upcoming Queue
               </button>
             </div>
           </div>

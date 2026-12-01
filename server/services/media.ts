@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
+import ffmpegStatic from 'ffmpeg-static';
+import ffprobeStatic from 'ffprobe-static';
 import { GoogleGenAI } from '@google/genai';
 import type Database from 'better-sqlite3';
 import { ASSETS_DIR, EXPORTS_DIR, config, redactSecrets } from '../config.ts';
@@ -10,10 +12,47 @@ import { resolveSafePath } from '../security.ts';
 
 const execFileAsync = promisify(execFile);
 
+export function resolveFfmpegBinary(): { bin: string; source: 'env' | 'bundled' | 'path' } {
+  const envPath = (process.env.FFMPEG_PATH || '').trim();
+  if (envPath && fs.existsSync(envPath)) {
+    return { bin: envPath, source: 'env' };
+  }
+  const bundled = typeof ffmpegStatic === 'string' ? ffmpegStatic : '';
+  if (bundled && fs.existsSync(bundled)) {
+    try {
+      if (process.platform !== 'win32') fs.chmodSync(bundled, 0o755);
+    } catch {
+      // ignore chmod errors if read-only
+    }
+    return { bin: bundled, source: 'bundled' };
+  }
+  return { bin: 'ffmpeg', source: 'path' };
+}
+
+export function resolveFfprobeBinary(): { bin: string; source: 'env' | 'bundled' | 'path' } {
+  const envPath = (process.env.FFPROBE_PATH || '').trim();
+  if (envPath && fs.existsSync(envPath)) {
+    return { bin: envPath, source: 'env' };
+  }
+  const raw = (ffprobeStatic as unknown as { path?: string; default?: { path?: string } })?.path ||
+    (ffprobeStatic as unknown as { default?: { path?: string } })?.default?.path ||
+    '';
+  if (raw && fs.existsSync(raw)) {
+    try {
+      if (process.platform !== 'win32') fs.chmodSync(raw, 0o755);
+    } catch {
+      // ignore chmod errors if read-only
+    }
+    return { bin: raw, source: 'bundled' };
+  }
+  return { bin: 'ffprobe', source: 'path' };
+}
+
 export interface MediaToolchainStatus {
   ffmpegAvailable: boolean;
   ffprobeAvailable: boolean;
   ffmpegVersion: string | null;
+  ffmpegSource: 'env' | 'bundled' | 'path';
   nvencAvailable: boolean;
   recommendedEncoder: 'h264_nvenc' | 'libx264' | null;
   ttsConfigured: boolean;
@@ -28,25 +67,27 @@ export async function detectMediaToolchain(): Promise<MediaToolchainStatus> {
   let ffmpegVersion: string | null = null;
   let nvencAvailable = false;
   let error: string | null = null;
+  const { bin: ffmpegBin, source: ffmpegSource } = resolveFfmpegBinary();
+  const { bin: ffprobeBin } = resolveFfprobeBinary();
 
   try {
-    const { stdout } = await execFileAsync('ffmpeg', ['-version'], { timeout: 5000 });
+    const { stdout } = await execFileAsync(ffmpegBin, ['-version'], { timeout: 5000 });
     ffmpegAvailable = true;
     ffmpegVersion = stdout.split('\n')[0]?.trim() || 'ffmpeg detected';
   } catch (err) {
-    error = `FFmpeg not found on PATH: ${err instanceof Error ? err.message : String(err)}`;
+    error = `FFmpeg unavailable (${ffmpegSource}): ${err instanceof Error ? err.message : String(err)}`;
   }
 
   if (ffmpegAvailable) {
     try {
-      await execFileAsync('ffprobe', ['-version'], { timeout: 5000 });
+      await execFileAsync(ffprobeBin, ['-version'], { timeout: 5000 });
       ffprobeAvailable = true;
     } catch {
       ffprobeAvailable = false;
     }
 
     try {
-      const { stdout } = await execFileAsync('ffmpeg', ['-hide_banner', '-encoders'], { timeout: 5000 });
+      const { stdout } = await execFileAsync(ffmpegBin, ['-hide_banner', '-encoders'], { timeout: 5000 });
       nvencAvailable = /\bh264_nvenc\b/.test(stdout);
     } catch {
       nvencAvailable = false;
@@ -61,6 +102,7 @@ export async function detectMediaToolchain(): Promise<MediaToolchainStatus> {
     ffmpegAvailable,
     ffprobeAvailable,
     ffmpegVersion,
+    ffmpegSource,
     nvencAvailable,
     recommendedEncoder: ffmpegAvailable ? (nvencAvailable ? 'h264_nvenc' : 'libx264') : null,
     ttsConfigured,
@@ -72,8 +114,9 @@ export async function detectMediaToolchain(): Promise<MediaToolchainStatus> {
 
 export async function probeMediaDuration(filePath: string): Promise<number | null> {
   try {
+    const { bin: ffprobeBin } = resolveFfprobeBinary();
     const { stdout } = await execFileAsync(
-      'ffprobe',
+      ffprobeBin,
       ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', filePath],
       { timeout: 8000 },
     );
@@ -378,7 +421,8 @@ export async function runPersistentRenderJob(
         outputPath,
       ];
 
-      const child = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      const { bin: ffmpegBin } = resolveFfmpegBinary();
+      const child = spawn(ffmpegBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
       activeRenderProcesses.set(params.jobId, { kill: () => child.kill('SIGTERM') });
 
       let stderrTail = '';

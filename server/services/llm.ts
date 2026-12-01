@@ -10,6 +10,8 @@ export interface DraftGenerationInput {
   durationSeconds: number;
   tone: string;
   style: string;
+  cta?: string;
+  angle?: string;
   sourceMaterial?: {
     title?: string;
     url?: string;
@@ -118,6 +120,8 @@ function buildDraftPrompt(input: DraftGenerationInput): string {
     `Target duration: ${input.durationSeconds} seconds`,
     `Tone: ${input.tone || 'Clear and informative'}`,
     `Style: ${input.style || 'Educational'}`,
+    input.angle ? `Key angle / viewer question to answer: ${input.angle}` : '',
+    input.cta ? `Requested Call-To-Action (CTA): ${input.cta}` : '',
     sourceBlock,
     '',
     'Strict output rules:',

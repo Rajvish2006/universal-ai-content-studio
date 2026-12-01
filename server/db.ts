@@ -288,6 +288,15 @@ const MIGRATIONS: Migration[] = [
       ALTER TABLE user_settings ADD COLUMN ollama_url TEXT NOT NULL DEFAULT '';
     `,
   },
+  {
+    version: 5,
+    name: 'rolling_brief_and_production_questions',
+    sql: `
+      ALTER TABLE content_projects ADD COLUMN wave_index INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE content_projects ADD COLUMN generate_at TEXT;
+      ALTER TABLE content_projects ADD COLUMN production_brief_json TEXT NOT NULL DEFAULT '{}';
+    `,
+  },
 ];
 
 export function runMigrations(db: Database.Database): void {

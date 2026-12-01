@@ -44,7 +44,12 @@ import {
   processNextPendingJob,
   setSchedulerPaused,
 } from './services/scheduler.ts';
-import { planChannelMonth } from './services/autopilot.ts';
+import {
+  cancelBatchAndJobs,
+  cancelContentAndJobs,
+  createRollingBatchFromTrends,
+  planChannelMonth,
+} from './services/autopilot.ts';
 
 function renderOAuthPopupResultHtml(ok: boolean, platform: string, message: string): string {
   const safePayload = JSON.stringify({
@@ -561,6 +566,60 @@ export function createStudioApp(
     res.json({ approved: info.changes });
   });
 
+  app.post('/api/trends/review-batch', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const rawIds: unknown[] = Array.isArray(req.body?.trend_ids) ? req.body.trend_ids : [];
+    const trendIds = Array.from(new Set(rawIds.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0))).slice(0, 100);
+    const status = String(req.body?.review_status || '');
+    if (trendIds.length === 0) {
+      return res.status(422).json({ detail: 'Select at least one source item.' });
+    }
+    if (!['pending', 'approved', 'rejected'].includes(status)) {
+      return res.status(422).json({ detail: 'review_status must be pending, approved, or rejected' });
+    }
+    const placeholders = trendIds.map(() => '?').join(',');
+    const info = db
+      .prepare(`UPDATE trends SET review_status = ?, reviewed_at = ? WHERE owner_uid = ? AND id IN (${placeholders})`)
+      .run(status, nowIso(), uid, ...trendIds);
+    res.json({ updated: info.changes, review_status: status });
+  });
+
+  app.post('/api/trends/create-batch', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const channelId = Number(req.body?.channel_id);
+    const trendIds: number[] = Array.isArray(req.body?.trend_ids)
+      ? req.body.trend_ids.map((x: unknown) => Number(x)).filter((x: number) => Number.isInteger(x) && x > 0)
+      : [];
+    try {
+      const result = await createRollingBatchFromTrends(db, uid, {
+        channelId,
+        trendIds,
+        postsPerDay: Number(req.body?.posts_per_day || 1),
+        rollingWindowDays: Number(req.body?.rolling_window_days || 3),
+        waveLeadDays: Number(req.body?.wave_lead_days || 1),
+        contentKind: String(req.body?.content_kind || 'News Breakdown'),
+        audience: typeof req.body?.audience === 'string' ? req.body.audience : undefined,
+        cta: typeof req.body?.cta === 'string' ? req.body.cta : undefined,
+        angle: typeof req.body?.angle === 'string' ? req.body.angle : undefined,
+        language: typeof req.body?.language === 'string' ? req.body.language : undefined,
+        tone: typeof req.body?.tone === 'string' ? req.body.tone : undefined,
+        durationSeconds: req.body?.duration_seconds ? Number(req.body.duration_seconds) : undefined,
+        autoRender: req.body?.auto_render !== false,
+        includeNarration: Boolean(req.body?.include_narration),
+        provider: req.body?.provider === 'ollama' ? 'ollama' : req.body?.provider === 'gemini' ? 'gemini' : undefined,
+        model: typeof req.body?.model === 'string' ? req.body.model : undefined,
+      });
+      void processNextPendingJob(db);
+      res.status(201).json(result);
+    } catch (err) {
+      if (err instanceof ProviderError) {
+        return res.status(err.status).json({ detail: err.message, code: err.code });
+      }
+      const status = (err as { status?: number })?.status || 400;
+      res.status(status).json({ detail: redactSecrets(err) });
+    }
+  });
+
   app.get('/api/trends', requireAuth, (req: AuthedRequest, res) => {
     const uid = req.authUser!.uid;
     const nicheId = req.query.niche_id ? Number(req.query.niche_id) : null;
@@ -658,6 +717,12 @@ export function createStudioApp(
     const language = String(req.body?.language || channel.language).slice(0, 40);
     const tone = String(req.body?.tone || channel.tone).slice(0, 80);
     const durationSeconds = Math.min(180, Math.max(10, Number(req.body?.duration_seconds) || channel.duration_seconds));
+    const audience = String(req.body?.audience || channel.audience || '').trim().slice(0, 200);
+    const cta = typeof req.body?.cta === 'string' ? req.body.cta.trim().slice(0, 200) : '';
+    const angle = typeof req.body?.angle === 'string' ? req.body.angle.trim().slice(0, 300) : '';
+    const contentKind = typeof req.body?.content_kind === 'string' && req.body.content_kind.trim()
+      ? req.body.content_kind.trim().slice(0, 80)
+      : channel.style;
 
     try {
       const provider = createLlmProvider(providerName, {
@@ -672,10 +737,12 @@ export function createStudioApp(
           niche: niche?.name || 'General',
           topic,
           language,
-          audience: String(req.body?.audience || channel.audience),
+          audience,
           durationSeconds,
           tone,
-          style: channel.style,
+          style: contentKind,
+          cta: cta || undefined,
+          angle: angle || undefined,
           sourceMaterial: trend
             ? {
                 title: trend.source_title,
@@ -692,14 +759,15 @@ export function createStudioApp(
       );
 
       const now = nowIso();
+      const briefJson = JSON.stringify({ content_kind: contentKind, audience, cta, angle });
       const info = db
         .prepare(
           `INSERT INTO content_projects (
              owner_uid, channel_id, trend_id, title, hook, topic, language, duration_seconds, tone,
              script, description, hashtags_json, scenes_json, claims_to_check_json, source_urls_json,
              sourced_facts_json, creative_suggestions_json, provider_name, model_id,
-             approval_status, status, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', 'draft', ?, ?)`,
+             production_brief_json, approval_status, status, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', 'draft', ?, ?)`,
         )
         .run(
           uid,
@@ -721,6 +789,7 @@ export function createStudioApp(
           JSON.stringify(generated.creative_suggestions),
           generated.provider,
           generated.model,
+          briefJson,
           now,
           now,
         );
@@ -762,6 +831,7 @@ export function createStudioApp(
         cited_source_urls: JSON.parse(String(r.source_urls_json || '[]')),
         sourced_facts: JSON.parse(String(r.sourced_facts_json || '[]')),
         creative_suggestions: JSON.parse(String(r.creative_suggestions_json || '[]')),
+        production_brief: JSON.parse(String(r.production_brief_json || '{}')),
         rendered_url: r.rendered_path ? `/api/exports/${r.channel_id}/${r.id}` : null,
       })),
     );
@@ -1031,8 +1101,16 @@ export function createStudioApp(
         channelId,
         days: Number(req.body?.days || 30),
         postsPerDay: Number(req.body?.posts_per_day || 1),
+        rollingWindowDays: Number(req.body?.rolling_window_days || 3),
+        waveLeadDays: Number(req.body?.wave_lead_days || 1),
         contentKind: String(req.body?.content_kind || 'Educational Explainer'),
         contentBrief: String(req.body?.content_brief || ''),
+        audience: typeof req.body?.audience === 'string' ? req.body.audience : undefined,
+        cta: typeof req.body?.cta === 'string' ? req.body.cta : undefined,
+        angle: typeof req.body?.angle === 'string' ? req.body.angle : undefined,
+        language: typeof req.body?.language === 'string' ? req.body.language : undefined,
+        tone: typeof req.body?.tone === 'string' ? req.body.tone : undefined,
+        durationSeconds: req.body?.duration_seconds ? Number(req.body.duration_seconds) : undefined,
         autoResearch: req.body?.auto_research !== false,
         autoRender: req.body?.auto_render !== false,
         includeNarration: Boolean(req.body?.include_narration),
@@ -1050,13 +1128,35 @@ export function createStudioApp(
     }
   });
 
+  app.post('/api/content/:content_id/cancel', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const contentId = Number(req.params.content_id);
+    try {
+      res.json(cancelContentAndJobs(db, uid, contentId, cancelRenderJobProcess));
+    } catch (err) {
+      const status = (err as { status?: number })?.status || 400;
+      res.status(status).json({ detail: redactSecrets(err) });
+    }
+  });
+
+  app.post('/api/batches/:batch_id/cancel', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const batchId = String(req.params.batch_id || '').trim();
+    try {
+      res.json(cancelBatchAndJobs(db, uid, batchId, cancelRenderJobProcess));
+    } catch (err) {
+      const status = (err as { status?: number })?.status || 400;
+      res.status(status).json({ detail: redactSecrets(err) });
+    }
+  });
+
   app.post('/api/content/approve-and-schedule', requireAuth, (req: AuthedRequest, res) => {
     const uid = req.authUser!.uid;
     const channelId = req.body?.channel_id ? Number(req.body.channel_id) : null;
     const scheduleLive = Boolean(req.body?.schedule_live && req.body?.confirm_schedule);
     const now = nowIso();
 
-    let sql = "SELECT cp.*, c.platform FROM content_projects cp JOIN channels c ON c.id = cp.channel_id WHERE cp.owner_uid = ? AND cp.status != 'queued' AND cp.script != ''";
+    let sql = "SELECT cp.*, c.platform FROM content_projects cp JOIN channels c ON c.id = cp.channel_id WHERE cp.owner_uid = ? AND cp.status NOT IN ('queued', 'canceled') AND cp.script != ''";
     const params: unknown[] = [uid];
     if (channelId) {
       sql += ' AND cp.channel_id = ?';
@@ -1270,9 +1370,42 @@ export function createStudioApp(
     if (['published', 'canceled'].includes(job.status)) {
       return res.status(409).json({ detail: `Job is already ${job.status}` });
     }
-    db.prepare("UPDATE publishing_jobs SET status = 'canceled', updated_at = ? WHERE id = ?").run(nowIso(), jobId);
+    db.prepare("UPDATE publishing_jobs SET status = 'canceled', stage = 'canceled', updated_at = ? WHERE id = ?").run(nowIso(), jobId);
     cancelRenderJobProcess(jobId);
     res.json({ id: jobId, status: 'canceled' });
+  });
+
+  app.post('/api/jobs/cancel-bulk', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const rawIds: unknown[] = Array.isArray(req.body?.job_ids) ? req.body.job_ids : [];
+    const jobIds = rawIds.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0);
+    const rows =
+      jobIds.length > 0
+        ? (db
+            .prepare(
+              `SELECT id FROM publishing_jobs WHERE owner_uid = ? AND id IN (${jobIds.map(() => '?').join(',')}) AND status IN ('pending', 'running', 'scheduled')`,
+            )
+            .all(uid, ...jobIds) as Array<{ id: number }>)
+        : (db
+            .prepare("SELECT id FROM publishing_jobs WHERE owner_uid = ? AND status IN ('pending', 'running', 'scheduled')")
+            .all(uid) as Array<{ id: number }>);
+
+    for (const r of rows) {
+      cancelRenderJobProcess(r.id);
+    }
+    const now = nowIso();
+    let canceled = 0;
+    if (rows.length > 0) {
+      const ids = rows.map((r) => r.id);
+      const info = db
+        .prepare(
+          `UPDATE publishing_jobs SET status = 'canceled', stage = 'canceled', updated_at = ? WHERE owner_uid = ? AND id IN (${ids.map(() => '?').join(',')})`,
+        )
+        .run(now, uid, ...ids);
+      canceled = info.changes;
+    }
+    addOwnerLog(db, uid, 'cancel', `Bulk-canceled ${canceled} queued/scheduled job(s).`);
+    res.json({ canceled });
   });
 
   app.get('/api/scheduler/status', requireAuth, (_req, res) => {

@@ -10,13 +10,47 @@ export interface PlanMonthInput {
   channelId: number;
   days: number;
   postsPerDay: number;
+  rollingWindowDays?: number;
+  waveLeadDays?: number;
   contentKind: string;
   contentBrief: string;
+  audience?: string;
+  cta?: string;
+  angle?: string;
+  language?: string;
+  tone?: string;
+  durationSeconds?: number;
   autoResearch: boolean;
   autoRender: boolean;
   includeNarration: boolean;
   provider?: 'gemini' | 'ollama';
   model?: string;
+}
+
+export interface CreateBatchFromTrendsInput {
+  channelId: number;
+  trendIds: number[];
+  postsPerDay?: number;
+  rollingWindowDays?: number;
+  waveLeadDays?: number;
+  contentKind: string;
+  audience?: string;
+  cta?: string;
+  angle?: string;
+  language?: string;
+  tone?: string;
+  durationSeconds?: number;
+  autoRender: boolean;
+  includeNarration: boolean;
+  provider?: 'gemini' | 'ollama';
+  model?: string;
+}
+
+export interface PlannedWaveSlot {
+  slotIso: string;
+  dayOffset: number;
+  waveIndex: number;
+  generateAt: string;
 }
 
 export function buildMonthScheduleSlots(params: {
@@ -26,8 +60,26 @@ export function buildMonthScheduleSlots(params: {
   publishWindowEnd: string;
   startAt?: Date;
 }): string[] {
+  return buildRollingWaveSlots({
+    ...params,
+    rollingWindowDays: 3,
+    waveLeadDays: 1,
+  }).map((s) => s.slotIso);
+}
+
+export function buildRollingWaveSlots(params: {
+  days: number;
+  postsPerDay: number;
+  rollingWindowDays?: number;
+  waveLeadDays?: number;
+  publishWindowStart: string;
+  publishWindowEnd: string;
+  startAt?: Date;
+}): PlannedWaveSlot[] {
   const days = Math.min(30, Math.max(1, Math.round(params.days || 30)));
   const postsPerDay = Math.min(3, Math.max(1, Math.round(params.postsPerDay || 1)));
+  const rollingWindowDays = Math.min(7, Math.max(1, Math.round(params.rollingWindowDays || 3)));
+  const waveLeadDays = Math.min(3, Math.max(1, Math.round(params.waveLeadDays || 1)));
   const maxItems = Math.min(30, days * postsPerDay);
 
   const [startH, startM] = (params.publishWindowStart || '09:00').split(':').map((n) => Number(n) || 0);
@@ -37,21 +89,117 @@ export function buildMonthScheduleSlots(params: {
   const span = Math.max(60, endMinutes - startMinutes);
 
   const base = params.startAt ? new Date(params.startAt) : new Date();
-  const slots: string[] = [];
+  const baseMs = base.getTime();
+  const slots: PlannedWaveSlot[] = [];
 
   for (let d = 0; d < days && slots.length < maxItems; d++) {
+    const waveIndex = Math.floor(d / rollingWindowDays);
+    const waveStartDay = waveIndex * rollingWindowDays;
+    // Wave 0 runs immediately; Wave 1 (Days 4..6) triggers after 2 days (waveStartDay - waveLeadDays), etc.
+    const triggerDelayDays = waveIndex === 0 ? 0 : Math.max(1, waveStartDay - waveLeadDays);
+
     for (let p = 0; p < postsPerDay && slots.length < maxItems; p++) {
       const slotDate = new Date(base);
       slotDate.setUTCDate(base.getUTCDate() + d);
       const offsetMinutes = startMinutes + Math.round(((p + 0.5) / postsPerDay) * span);
       slotDate.setUTCHours(Math.floor(offsetMinutes / 60) % 24, offsetMinutes % 60, 0, 0);
-      if (slotDate.getTime() <= Date.now() + 120_000) {
-        slotDate.setTime(Date.now() + (slots.length + 1) * 3_600_000);
+      if (slotDate.getTime() <= baseMs + 120_000) {
+        slotDate.setTime(baseMs + (slots.length + 1) * 3_600_000);
       }
-      slots.push(slotDate.toISOString());
+
+      const itemInWave = slots.length % (rollingWindowDays * postsPerDay);
+      const generateAtMs =
+        waveIndex === 0
+          ? baseMs + itemInWave * 1500
+          : baseMs + triggerDelayDays * 86_400_000 + itemInWave * 5000;
+
+      slots.push({
+        slotIso: slotDate.toISOString(),
+        dayOffset: d,
+        waveIndex,
+        generateAt: new Date(generateAtMs).toISOString(),
+      });
     }
   }
   return slots;
+}
+
+function validateProviderConfigForBatch(
+  userSettings: ReturnType<typeof getOrInitUserSettings>,
+  providerOverride?: 'gemini' | 'ollama',
+  modelOverride?: string,
+) {
+  const providerName = (providerOverride || userSettings.llm_provider || 'gemini') as 'gemini' | 'ollama';
+  const modelId = (
+    modelOverride ||
+    (providerName === 'gemini' ? userSettings.gemini_model || config.geminiModel : userSettings.ollama_model || config.ollamaModel)
+  ).trim();
+
+  if (providerName === 'gemini') {
+    if (!config.geminiApiKey) {
+      throw new ProviderError(
+        'GEMINI_API_KEY is not configured in server secrets. Add it or switch to Local Ollama in Settings.',
+        503,
+        'MISSING_GEMINI_KEY',
+        false,
+      );
+    }
+    if (!modelId) {
+      throw new ProviderError(
+        'Select a free-tier Gemini model (or set GEMINI_MODEL) before running the batch planner.',
+        422,
+        'MISSING_GEMINI_MODEL',
+        false,
+      );
+    }
+    if (Boolean(userSettings.free_tier_only) && isPaidOnlyGeminiModel(modelId)) {
+      throw new ProviderError(
+        `Model "${modelId}" is paid-only while All-Free Mode is active. Select a free-tier model.`,
+        403,
+        'PAID_MODEL_BLOCKED',
+        false,
+      );
+    }
+  } else {
+    const effectiveOllamaUrl = (userSettings.ollama_url || config.ollamaUrl || '').trim();
+    if (!effectiveOllamaUrl || !modelId) {
+      throw new ProviderError(
+        'Configure your Ollama URL (e.g. https://...trycloudflare.com or http://127.0.0.1:11434) and model before running the Ollama planner.',
+        422,
+        'MISSING_OLLAMA_MODEL',
+        false,
+      );
+    }
+  }
+
+  return { providerName, modelId };
+}
+
+function summarizeWaves(
+  items: Array<{ waveIndex: number; generateAt: string; slotIso: string; contentId: number }>,
+) {
+  const byWave = new Map<
+    number,
+    { wave_index: number; generate_at: string; first_publish_at: string; last_publish_at: string; count: number; content_ids: number[] }
+  >();
+  for (const it of items) {
+    const existing = byWave.get(it.waveIndex);
+    if (!existing) {
+      byWave.set(it.waveIndex, {
+        wave_index: it.waveIndex,
+        generate_at: it.generateAt,
+        first_publish_at: it.slotIso,
+        last_publish_at: it.slotIso,
+        count: 1,
+        content_ids: [it.contentId],
+      });
+    } else {
+      existing.last_publish_at = it.slotIso;
+      existing.count++;
+      existing.content_ids.push(it.contentId);
+    }
+  }
+  return Array.from(byWave.values()).sort((a, b) => a.wave_index - b.wave_index);
 }
 
 export async function planChannelMonth(
@@ -84,51 +232,12 @@ export async function planChannelMonth(
   }
 
   const userSettings = getOrInitUserSettings(db, ownerUid);
-  const providerName = (input.provider || userSettings.llm_provider || 'gemini') as 'gemini' | 'ollama';
-  const modelId = (
-    input.model ||
-    (providerName === 'gemini' ? userSettings.gemini_model || config.geminiModel : userSettings.ollama_model || config.ollamaModel)
-  ).trim();
-
-  if (providerName === 'gemini') {
-    if (!config.geminiApiKey) {
-      throw new ProviderError(
-        'GEMINI_API_KEY is not configured in server secrets. Add it or switch to Local Ollama in Settings.',
-        503,
-        'MISSING_GEMINI_KEY',
-        false,
-      );
-    }
-    if (!modelId) {
-      throw new ProviderError(
-        'Select a free-tier Gemini model (or set GEMINI_MODEL) before running the 30-day planner.',
-        422,
-        'MISSING_GEMINI_MODEL',
-        false,
-      );
-    }
-    if (Boolean(userSettings.free_tier_only) && isPaidOnlyGeminiModel(modelId)) {
-      throw new ProviderError(
-        `Model "${modelId}" is paid-only while All-Free Mode is active. Select a free-tier model.`,
-        403,
-        'PAID_MODEL_BLOCKED',
-        false,
-      );
-    }
-  } else {
-    const effectiveOllamaUrl = (userSettings.ollama_url || config.ollamaUrl || '').trim();
-    if (!effectiveOllamaUrl || !modelId) {
-      throw new ProviderError(
-        'Configure your Ollama URL (e.g. https://...trycloudflare.com or http://127.0.0.1:11434) and model before running the Ollama planner.',
-        422,
-        'MISSING_OLLAMA_MODEL',
-        false,
-      );
-    }
-  }
+  const { providerName, modelId } = validateProviderConfigForBatch(userSettings, input.provider, input.model);
 
   const contentKind = input.contentKind.trim().slice(0, 80) || 'Educational Explainer';
   const contentBrief = input.contentBrief.trim().slice(0, 300);
+  const rollingWindowDays = Math.min(7, Math.max(1, Math.round(input.rollingWindowDays || 3)));
+  const waveLeadDays = Math.min(3, Math.max(1, Math.round(input.waveLeadDays || 1)));
 
   db.prepare(
     'UPDATE channels SET content_kind = ?, content_brief = ?, style = ?, posts_per_day = ?, updated_at = ? WHERE id = ? AND owner_uid = ?',
@@ -165,9 +274,11 @@ export async function planChannelMonth(
     )
     .all(ownerUid, channel.niche_id) as Array<{ id: number; topic: string; source_title: string }>;
 
-  const slots = buildMonthScheduleSlots({
+  const slots = buildRollingWaveSlots({
     days: input.days,
     postsPerDay: input.postsPerDay,
+    rollingWindowDays,
+    waveLeadDays,
     publishWindowStart: channel.publish_window_start,
     publishWindowEnd: channel.publish_window_end,
   });
@@ -176,62 +287,73 @@ export async function planChannelMonth(
   const nicheName = niche?.name || 'General';
   const batchId = `batch_${crypto.randomBytes(5).toString('hex')}`;
   const now = nowIso();
+  const briefJson = JSON.stringify({
+    content_kind: contentKind,
+    audience: (input.audience || channel.audience || '').trim().slice(0, 200),
+    cta: (input.cta || '').trim().slice(0, 200),
+    angle: (input.angle || contentBrief || '').trim().slice(0, 300),
+  });
 
   const insertProject = db.prepare(`
     INSERT INTO content_projects (
       owner_uid, channel_id, trend_id, title, hook, topic, language, duration_seconds, tone,
       script, description, hashtags_json, provider_name, model_id,
       approval_status, status, batch_id, scheduled_publish_at, auto_render, include_narration,
-      created_at, updated_at
-    ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, '', '', '[]', ?, ?, 'pending_review', 'queued', ?, ?, ?, ?, ?, ?)
+      wave_index, generate_at, production_brief_json, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, '', '', '[]', ?, ?, 'pending_review', 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   const insertJob = db.prepare(`
     INSERT INTO publishing_jobs (
       owner_uid, channel_id, content_id, job_type, status, stage, progress,
       scheduled_at, idempotency_key, history_json, created_at, updated_at
-    ) VALUES (?, ?, ?, 'generate', 'pending', 'queued', 0, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, 'generate', ?, ?, 0, ?, ?, ?, ?, ?)
   `);
 
-  const createdIds: number[] = [];
+  const plannedItems: Array<{ waveIndex: number; generateAt: string; slotIso: string; contentId: number }> = [];
   const tx = db.transaction(() => {
-    slots.forEach((slotIso, idx) => {
+    slots.forEach((slot, idx) => {
       const trend = candidateTrends.length > 0 ? candidateTrends[idx % candidateTrends.length] : null;
       const baseAngle = contentBrief || `${nicheName} insights`;
       const topic = trend
         ? `${trend.source_title || trend.topic} (${contentKind})`.slice(0, 280)
-        : `Day ${idx + 1}: ${baseAngle} — ${contentKind} #${idx + 1}`.slice(0, 280);
+        : `Day ${slot.dayOffset + 1}: ${baseAngle} — ${contentKind} #${idx + 1}`.slice(0, 280);
 
       const projRes = insertProject.run(
         ownerUid,
         channel.id,
         trend ? trend.id : null,
-        `Queued Day ${idx + 1}: ${topic.slice(0, 90)}`,
+        `Wave ${slot.waveIndex + 1} · Day ${slot.dayOffset + 1}: ${topic.slice(0, 80)}`,
         topic,
-        channel.language,
-        channel.duration_seconds || 35,
-        channel.tone || 'Clear and informative',
+        (input.language || channel.language).slice(0, 40),
+        Math.min(180, Math.max(10, Number(input.durationSeconds || channel.duration_seconds || 35))),
+        (input.tone || channel.tone || 'Clear and informative').slice(0, 80),
         providerName,
         modelId,
         batchId,
-        slotIso,
+        slot.slotIso,
         input.autoRender ? 1 : 0,
         input.includeNarration ? 1 : 0,
+        slot.waveIndex,
+        slot.generateAt,
+        briefJson,
         now,
         now,
       );
       const contentId = Number(projRes.lastInsertRowid);
-      createdIds.push(contentId);
+      plannedItems.push({ waveIndex: slot.waveIndex, generateAt: slot.generateAt, slotIso: slot.slotIso, contentId });
 
-      // Stagger generation jobs slightly so background queue paces free-tier RPM cleanly
-      const genAt = new Date(Date.now() + idx * 1000).toISOString();
+      const jobStatus = slot.waveIndex === 0 ? 'pending' : 'scheduled';
+      const jobStage = slot.waveIndex === 0 ? 'queued_wave_1' : `scheduled_wave_${slot.waveIndex + 1}`;
       insertJob.run(
         ownerUid,
         channel.id,
         contentId,
-        genAt,
+        jobStatus,
+        jobStage,
+        slot.generateAt,
         createDeterministicIdempotencyKey(`gen-${batchId}-${contentId}`),
-        JSON.stringify([{ at: now, event: `Planned for ${slotIso} (${contentKind})` }]),
+        JSON.stringify([{ at: now, event: `Wave ${slot.waveIndex + 1}: generates at ${slot.generateAt}, publishes ${slot.slotIso}` }]),
         now,
         now,
       );
@@ -239,11 +361,12 @@ export async function planChannelMonth(
   });
   tx();
 
+  const waves = summarizeWaves(plannedItems);
   addOwnerLog(
     db,
     ownerUid,
     'autopilot',
-    `Planned ${createdIds.length} ${contentKind} video(s) across ${input.days} days for "${channel.name}" (batch ${batchId}).`,
+    `Planned ${plannedItems.length} ${contentKind} video(s) across ${input.days} days in ${waves.length} rolling ${rollingWindowDays}-day wave(s) for "${channel.name}" (batch ${batchId}).`,
     channel.id,
   );
 
@@ -251,11 +374,259 @@ export async function planChannelMonth(
     batch_id: batchId,
     channel_id: channel.id,
     content_kind: contentKind,
-    total_planned: createdIds.length,
+    rolling_window_days: rollingWindowDays,
+    total_planned: plannedItems.length,
+    immediate_wave_count: waves[0]?.count || 0,
+    waves,
     days: input.days,
     researched_sources: researchedSources,
     research_errors: researchErrors,
-    content_ids: createdIds,
-    slots,
+    content_ids: plannedItems.map((i) => i.contentId),
+    slots: plannedItems.map((i) => i.slotIso),
   };
+}
+
+export async function createRollingBatchFromTrends(
+  db: Database.Database,
+  ownerUid: string,
+  input: CreateBatchFromTrendsInput,
+) {
+  const uniqueIds = Array.from(new Set(input.trendIds.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0))).slice(0, 30);
+  if (uniqueIds.length === 0) {
+    throw Object.assign(new Error('Select at least one research source to create a batch.'), { status: 422 });
+  }
+
+  const channel = db
+    .prepare('SELECT * FROM channels WHERE id = ? AND owner_uid = ?')
+    .get(input.channelId, ownerUid) as
+    | {
+        id: number;
+        name: string;
+        platform: 'youtube' | 'instagram';
+        niche_id: number;
+        language: string;
+        audience: string;
+        style: string;
+        tone: string;
+        duration_seconds: number;
+        publish_window_start: string;
+        publish_window_end: string;
+        posts_per_day: number;
+      }
+    | undefined;
+  if (!channel) {
+    throw Object.assign(new Error('Channel profile not found for current user.'), { status: 404 });
+  }
+
+  const placeholders = uniqueIds.map(() => '?').join(',');
+  const trends = db
+    .prepare(`SELECT * FROM trends WHERE owner_uid = ? AND id IN (${placeholders})`)
+    .all(ownerUid, ...uniqueIds) as Array<{ id: number; topic: string; source_title: string; review_status: string }>;
+
+  const validTrends = trends.filter((t) => t.review_status !== 'rejected');
+  if (validTrends.length === 0) {
+    throw Object.assign(new Error('No non-rejected selected sources were found for your account.'), { status: 422 });
+  }
+
+  const userSettings = getOrInitUserSettings(db, ownerUid);
+  const { providerName, modelId } = validateProviderConfigForBatch(userSettings, input.provider, input.model);
+
+  const postsPerDay = Math.min(3, Math.max(1, Math.round(input.postsPerDay || channel.posts_per_day || 1)));
+  const rollingWindowDays = Math.min(7, Math.max(1, Math.round(input.rollingWindowDays || 3)));
+  const waveLeadDays = Math.min(3, Math.max(1, Math.round(input.waveLeadDays || 1)));
+  const daysNeeded = Math.max(1, Math.ceil(validTrends.length / postsPerDay));
+
+  const slots = buildRollingWaveSlots({
+    days: daysNeeded,
+    postsPerDay,
+    rollingWindowDays,
+    waveLeadDays,
+    publishWindowStart: channel.publish_window_start,
+    publishWindowEnd: channel.publish_window_end,
+  }).slice(0, validTrends.length);
+
+  const contentKind = input.contentKind.trim().slice(0, 80) || 'News Breakdown';
+  const batchId = `batch_${crypto.randomBytes(5).toString('hex')}`;
+  const now = nowIso();
+  const briefJson = JSON.stringify({
+    content_kind: contentKind,
+    audience: (input.audience || channel.audience || '').trim().slice(0, 200),
+    cta: (input.cta || '').trim().slice(0, 200),
+    angle: (input.angle || '').trim().slice(0, 300),
+  });
+
+  const insertProject = db.prepare(`
+    INSERT INTO content_projects (
+      owner_uid, channel_id, trend_id, title, hook, topic, language, duration_seconds, tone,
+      script, description, hashtags_json, provider_name, model_id,
+      approval_status, status, batch_id, scheduled_publish_at, auto_render, include_narration,
+      wave_index, generate_at, production_brief_json, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, '', '', '[]', ?, ?, 'pending_review', 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  const insertJob = db.prepare(`
+    INSERT INTO publishing_jobs (
+      owner_uid, channel_id, content_id, job_type, status, stage, progress,
+      scheduled_at, idempotency_key, history_json, created_at, updated_at
+    ) VALUES (?, ?, ?, 'generate', ?, ?, 0, ?, ?, ?, ?, ?)
+  `);
+
+  const plannedItems: Array<{ waveIndex: number; generateAt: string; slotIso: string; contentId: number }> = [];
+  const tx = db.transaction(() => {
+    // Auto-approve any pending selected sources when explicitly queued by the user
+    const approveStmt = db.prepare(
+      "UPDATE trends SET review_status = 'approved', reviewed_at = COALESCE(reviewed_at, ?) WHERE id = ? AND owner_uid = ? AND review_status = 'pending'",
+    );
+
+    validTrends.forEach((trend, idx) => {
+      approveStmt.run(now, trend.id, ownerUid);
+      const slot = slots[idx];
+      const topic = `${trend.source_title || trend.topic} (${contentKind})`.slice(0, 280);
+      const projRes = insertProject.run(
+        ownerUid,
+        channel.id,
+        trend.id,
+        `Wave ${slot.waveIndex + 1} · ${topic.slice(0, 90)}`,
+        topic,
+        (input.language || channel.language).slice(0, 40),
+        Math.min(180, Math.max(10, Number(input.durationSeconds || channel.duration_seconds || 35))),
+        (input.tone || channel.tone || 'Clear and informative').slice(0, 80),
+        providerName,
+        modelId,
+        batchId,
+        slot.slotIso,
+        input.autoRender ? 1 : 0,
+        input.includeNarration ? 1 : 0,
+        slot.waveIndex,
+        slot.generateAt,
+        briefJson,
+        now,
+        now,
+      );
+      const contentId = Number(projRes.lastInsertRowid);
+      plannedItems.push({ waveIndex: slot.waveIndex, generateAt: slot.generateAt, slotIso: slot.slotIso, contentId });
+
+      const jobStatus = slot.waveIndex === 0 ? 'pending' : 'scheduled';
+      const jobStage = slot.waveIndex === 0 ? 'queued_wave_1' : `scheduled_wave_${slot.waveIndex + 1}`;
+      insertJob.run(
+        ownerUid,
+        channel.id,
+        contentId,
+        jobStatus,
+        jobStage,
+        slot.generateAt,
+        createDeterministicIdempotencyKey(`gen-src-${batchId}-${contentId}`),
+        JSON.stringify([{ at: now, event: `Source #${trend.id} · Wave ${slot.waveIndex + 1}: generates at ${slot.generateAt}` }]),
+        now,
+        now,
+      );
+    });
+  });
+  tx();
+
+  const waves = summarizeWaves(plannedItems);
+  addOwnerLog(
+    db,
+    ownerUid,
+    'research_batch',
+    `Created batch ${batchId} (${plannedItems.length} video(s) in ${waves.length} rolling ${rollingWindowDays}-day wave(s)) from approved research sources.`,
+    channel.id,
+  );
+
+  return {
+    batch_id: batchId,
+    channel_id: channel.id,
+    content_kind: contentKind,
+    rolling_window_days: rollingWindowDays,
+    total_planned: plannedItems.length,
+    immediate_wave_count: waves[0]?.count || 0,
+    waves,
+    content_ids: plannedItems.map((i) => i.contentId),
+    slots: plannedItems.map((i) => i.slotIso),
+  };
+}
+
+export function cancelContentAndJobs(
+  db: Database.Database,
+  ownerUid: string,
+  contentId: number,
+  cancelRenderProcess: (jobId: number) => boolean,
+) {
+  const project = db
+    .prepare('SELECT id, channel_id, status FROM content_projects WHERE id = ? AND owner_uid = ?')
+    .get(contentId, ownerUid) as { id: number; channel_id: number; status: string } | undefined;
+  if (!project) {
+    throw Object.assign(new Error('Content project not found'), { status: 404 });
+  }
+  if (project.status === 'published') {
+    throw Object.assign(new Error('Already published content cannot be canceled.'), { status: 409 });
+  }
+
+  const activeJobs = db
+    .prepare("SELECT id FROM publishing_jobs WHERE content_id = ? AND owner_uid = ? AND status IN ('pending', 'running', 'scheduled')")
+    .all(contentId, ownerUid) as Array<{ id: number }>;
+
+  for (const job of activeJobs) {
+    cancelRenderProcess(job.id);
+  }
+
+  const now = nowIso();
+  const tx = db.transaction(() => {
+    db.prepare(
+      "UPDATE publishing_jobs SET status = 'canceled', stage = 'canceled', updated_at = ? WHERE content_id = ? AND owner_uid = ? AND status IN ('pending', 'running', 'scheduled')",
+    ).run(now, contentId, ownerUid);
+    db.prepare("UPDATE content_projects SET status = 'canceled', auto_publish = 0, updated_at = ? WHERE id = ? AND owner_uid = ?").run(
+      now,
+      contentId,
+      ownerUid,
+    );
+  });
+  tx();
+
+  addOwnerLog(db, ownerUid, 'cancel', `Canceled content #${contentId} and ${activeJobs.length} active/queued job(s).`, project.channel_id);
+  return { content_id: contentId, canceled_jobs: activeJobs.length, status: 'canceled' };
+}
+
+export function cancelBatchAndJobs(
+  db: Database.Database,
+  ownerUid: string,
+  batchId: string,
+  cancelRenderProcess: (jobId: number) => boolean,
+) {
+  const rows = db
+    .prepare("SELECT id, channel_id, status FROM content_projects WHERE batch_id = ? AND owner_uid = ? AND status != 'published'")
+    .all(batchId, ownerUid) as Array<{ id: number; channel_id: number; status: string }>;
+  if (rows.length === 0) {
+    throw Object.assign(new Error('No cancelable items found for this batch.'), { status: 404 });
+  }
+
+  const contentIds = rows.map((r) => r.id);
+  const placeholders = contentIds.map(() => '?').join(',');
+  const activeJobs = db
+    .prepare(`SELECT id FROM publishing_jobs WHERE owner_uid = ? AND content_id IN (${placeholders}) AND status IN ('pending', 'running', 'scheduled')`)
+    .all(ownerUid, ...contentIds) as Array<{ id: number }>;
+
+  for (const job of activeJobs) {
+    cancelRenderProcess(job.id);
+  }
+
+  const now = nowIso();
+  const tx = db.transaction(() => {
+    db.prepare(
+      `UPDATE publishing_jobs SET status = 'canceled', stage = 'canceled', updated_at = ? WHERE owner_uid = ? AND content_id IN (${placeholders}) AND status IN ('pending', 'running', 'scheduled')`,
+    ).run(now, ownerUid, ...contentIds);
+    db.prepare(
+      `UPDATE content_projects SET status = 'canceled', auto_publish = 0, updated_at = ? WHERE owner_uid = ? AND id IN (${placeholders}) AND status != 'published'`,
+    ).run(now, ownerUid, ...contentIds);
+  });
+  tx();
+
+  addOwnerLog(
+    db,
+    ownerUid,
+    'cancel',
+    `Canceled batch ${batchId}: ${rows.length} draft(s) and ${activeJobs.length} job(s) stopped.`,
+    rows[0].channel_id,
+  );
+  return { batch_id: batchId, canceled_drafts: rows.length, canceled_jobs: activeJobs.length };
 }
