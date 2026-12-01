@@ -1,0 +1,1309 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import multer from 'multer';
+import type Database from 'better-sqlite3';
+import {
+  ASSETS_DIR,
+  EXPORTS_DIR,
+  config,
+  firebaseConfig,
+  getAllowedCorsOrigins,
+  redactSecrets,
+} from './config.ts';
+import { addOwnerLog, getOrInitUserSettings, nowIso } from './db.ts';
+import { createAuthMiddleware, type AuthedRequest, type TokenVerifier } from './auth.ts';
+import { resolveSafePath } from './security.ts';
+import { createLlmProvider, ProviderError } from './services/llm.ts';
+import { discoverNicheTrends } from './services/research.ts';
+import {
+  cancelRenderJobProcess,
+  detectMediaToolchain,
+  getOwnerAssetDir,
+  probeMediaDuration,
+  runPersistentRenderJob,
+} from './services/media.ts';
+import {
+  disconnectChannelAccount,
+  getRedirectUri,
+  handleOAuthCallback,
+  startChannelOAuth,
+} from './services/oauth.ts';
+import { getMediaStorageStatus, isValidDefaultBucketUrl, stageVideoToGeminiDefaultFiles } from './services/storage.ts';
+import {
+  createDeterministicIdempotencyKey,
+  publishToInstagramReel,
+  publishToYouTube,
+} from './services/publishing.ts';
+import { fetchChannelAnalytics } from './services/analytics.ts';
+import {
+  isSchedulerPaused,
+  processNextPendingJob,
+  setSchedulerPaused,
+} from './services/scheduler.ts';
+
+function renderOAuthPopupResultHtml(ok: boolean, platform: string, message: string): string {
+  const safePayload = JSON.stringify({
+    type: ok ? 'OAUTH_AUTH_SUCCESS' : 'OAUTH_AUTH_ERROR',
+    platform,
+    message,
+  });
+  return `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>${platform} OAuth</title></head>
+<body style="font-family:system-ui,sans-serif;background:#090b11;color:#e6e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px;">
+  <div style="max-width:440px;background:#12151f;border:1px solid #272b38;border-radius:12px;padding:24px;text-align:center;">
+    <h2 style="margin:0 0 10px;">${ok ? 'Account Connected' : 'Authorization Failed'}</h2>
+    <p style="color:#a4a8b8;font-size:14px;line-height:1.5;">${message.replace(/[<>&"]/g, '')}</p>
+    <p style="color:#777c8d;font-size:12px;">You may close this window if it does not close automatically.</p>
+  </div>
+  <script>
+    try {
+      if (window.opener) {
+        window.opener.postMessage(${safePayload}, '*');
+        setTimeout(function() { window.close(); }, 600);
+      }
+    } catch (e) {}
+  </script>
+</body>
+</html>`;
+}
+
+export function createStudioApp(
+  db: Database.Database,
+  options?: { tokenVerifier?: TokenVerifier; fetchFn?: typeof fetch },
+) {
+  const app = express();
+  const requireAuth = createAuthMiddleware(db, options?.tokenVerifier);
+  const fetchFn = options?.fetchFn || fetch;
+
+  // Restrictive CORS (never wildcard '*' on authenticated endpoints)
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const origin = req.headers.origin;
+    const allowed = getAllowedCorsOrigins();
+    if (origin && (allowed.includes(origin) || origin.endsWith('.run.app') || origin.endsWith('.ai.studio'))) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+    }
+    if (req.method === 'OPTIONS') {
+      return res.status(204).end();
+    }
+    next();
+  });
+
+  app.use(express.json({ limit: '2mb' }));
+
+  const upload = multer({
+    storage: multer.diskStorage({
+      destination: (req: AuthedRequest, _file, cb) => {
+        try {
+          const uid = req.authUser?.uid;
+          const channelId = Number(req.body?.channel_id || 0);
+          if (!uid || !Number.isInteger(channelId) || channelId <= 0) {
+            return cb(new Error('Valid channel_id is required'), '');
+          }
+          const dir = getOwnerAssetDir(uid, channelId);
+          cb(null, dir);
+        } catch (err) {
+          cb(err instanceof Error ? err : new Error('Invalid upload target'), '');
+        }
+      },
+      filename: (_req, file, cb) => {
+        const suffix = path.extname(file.originalname || '').toLowerCase().replace(/[^a-z0-9.]/g, '');
+        cb(null, `${crypto.randomBytes(12).toString('hex')}${suffix}`);
+      },
+    }),
+    limits: { fileSize: 512 * 1024 * 1024 },
+  });
+
+  // --- Public Health Route ---
+  app.get('/api/health', async (_req, res) => {
+    const toolchain = await detectMediaToolchain();
+    res.json({
+      status: 'ok',
+      firebase_configured: Boolean(firebaseConfig.projectId && firebaseConfig.apiKey),
+      simulation_mode_default: config.simulationMode,
+      automation_enabled_default: config.automationEnabled,
+      ffmpeg_available: toolchain.ffmpegAvailable,
+      nvenc_available: toolchain.nvencAvailable,
+      gemini_key_configured: Boolean(config.geminiApiKey),
+      gemini_model: config.geminiModel || null,
+      ollama_configured: Boolean(config.ollamaUrl && config.ollamaModel),
+    });
+  });
+
+  // --- Public OAuth Callbacks (state cryptographically bound to owner_uid & channel_id + single-use nonce) ---
+  app.get(['/api/oauth/youtube/callback', '/api/oauth/youtube/callback/'], async (req, res) => {
+    try {
+      const result = await handleOAuthCallback(db, 'youtube', req.query as Record<string, string>);
+      res
+        .status(200)
+        .type('html')
+        .send(renderOAuthPopupResultHtml(true, 'youtube', `YouTube channel "${result.accountLabel}" connected.`));
+    } catch (err) {
+      const msg = redactSecrets(err);
+      res.status(400).type('html').send(renderOAuthPopupResultHtml(false, 'youtube', msg));
+    }
+  });
+
+  app.get(['/api/oauth/instagram/callback', '/api/oauth/instagram/callback/'], async (req, res) => {
+    try {
+      const result = await handleOAuthCallback(db, 'instagram', req.query as Record<string, string>);
+      res
+        .status(200)
+        .type('html')
+        .send(
+          renderOAuthPopupResultHtml(
+            true,
+            'instagram',
+            `Instagram professional account "${result.accountLabel}" connected.`,
+          ),
+        );
+    } catch (err) {
+      const msg = redactSecrets(err);
+      res.status(400).type('html').send(renderOAuthPopupResultHtml(false, 'instagram', msg));
+    }
+  });
+
+  // --- Protected Firebase Identity & Account Lifecycle ---
+  app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
+    const u = req.authUser!;
+    res.json({
+      uid: u.uid,
+      email: u.email,
+      email_verified: u.emailVerified,
+    });
+  });
+
+  app.delete('/api/account', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    if (req.body?.confirm !== 'DELETE MY ACCOUNT') {
+      return res.status(400).json({ detail: 'Type "DELETE MY ACCOUNT" to confirm account data removal.' });
+    }
+
+    const connectedChannels = db
+      .prepare('SELECT channel_id FROM platform_accounts WHERE owner_uid = ? AND connected = 1')
+      .all(uid) as Array<{ channel_id: number }>;
+
+    for (const row of connectedChannels) {
+      await disconnectChannelAccount(db, uid, row.channel_id).catch(() => {});
+    }
+
+    const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const userAssetDir = resolveSafePath(ASSETS_DIR, path.join(ASSETS_DIR, safeUid));
+    const userExportDir = resolveSafePath(EXPORTS_DIR, path.join(EXPORTS_DIR, safeUid));
+    fs.rmSync(userAssetDir, { recursive: true, force: true });
+    fs.rmSync(userExportDir, { recursive: true, force: true });
+
+    const tx = db.transaction(() => {
+      db.prepare('DELETE FROM analytics_snapshots WHERE owner_uid = ?').run(uid);
+      db.prepare('DELETE FROM published_posts WHERE owner_uid = ?').run(uid);
+      db.prepare('DELETE FROM publishing_jobs WHERE owner_uid = ?').run(uid);
+      db.prepare('DELETE FROM media_assets WHERE owner_uid = ?').run(uid);
+      db.prepare('DELETE FROM content_projects WHERE owner_uid = ?').run(uid);
+      db.prepare('DELETE FROM trends WHERE owner_uid = ?').run(uid);
+      db.prepare('DELETE FROM platform_accounts WHERE owner_uid = ?').run(uid);
+      db.prepare('DELETE FROM oauth_nonces WHERE owner_uid = ?').run(uid);
+      db.prepare('DELETE FROM channels WHERE owner_uid = ?').run(uid);
+      db.prepare('DELETE FROM niches WHERE owner_uid = ?').run(uid);
+      db.prepare('DELETE FROM system_logs WHERE owner_uid = ?').run(uid);
+      db.prepare('DELETE FROM user_settings WHERE owner_uid = ?').run(uid);
+      db.prepare('DELETE FROM users WHERE uid = ?').run(uid);
+    });
+    tx();
+
+    res.json({ deleted: true });
+  });
+
+  // --- AI Models & Capabilities ---
+  app.get('/api/ai/models', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const userSettings = getOrInitUserSettings(db, uid);
+    const providerName = String(req.query.provider || userSettings.llm_provider || 'gemini').toLowerCase() as
+      | 'gemini'
+      | 'ollama';
+    if (providerName !== 'gemini' && providerName !== 'ollama') {
+      return res.status(422).json({ detail: 'provider must be gemini or ollama' });
+    }
+    try {
+      const freeTierOnly = Boolean(userSettings.free_tier_only);
+      const provider = createLlmProvider(providerName);
+      const models = await provider.listModels({ freeTierOnly });
+      res.json({
+        provider: providerName,
+        free_tier_only: freeTierOnly,
+        configured_model: providerName === 'gemini' ? userSettings.gemini_model || config.geminiModel : userSettings.ollama_model || config.ollamaModel,
+        models,
+      });
+    } catch (err) {
+      if (err instanceof ProviderError) {
+        return res.status(err.status).json({ detail: err.message, code: err.code, models: [] });
+      }
+      return res.status(502).json({ detail: redactSecrets(err), models: [] });
+    }
+  });
+
+  // --- Dashboard (Real Owner-Scoped Counts Only) ---
+  app.get('/api/dashboard', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const userSettings = getOrInitUserSettings(db, uid);
+    const todayPrefix = nowIso().slice(0, 10);
+
+    const totalChannels = (db.prepare('SELECT COUNT(*) as c FROM channels WHERE owner_uid = ?').get(uid) as { c: number }).c;
+    const connectedChannels = (
+      db.prepare('SELECT COUNT(*) as c FROM platform_accounts WHERE owner_uid = ? AND connected = 1').get(uid) as { c: number }
+    ).c;
+    const approvedDrafts = (
+      db.prepare("SELECT COUNT(*) as c FROM content_projects WHERE owner_uid = ? AND approval_status = 'approved'").get(uid) as {
+        c: number;
+      }
+    ).c;
+    const pendingReviewDrafts = (
+      db.prepare("SELECT COUNT(*) as c FROM content_projects WHERE owner_uid = ? AND approval_status = 'pending_review'").get(uid) as {
+        c: number;
+      }
+    ).c;
+    const pendingJobs = (
+      db
+        .prepare("SELECT COUNT(*) as c FROM publishing_jobs WHERE owner_uid = ? AND status IN ('pending','running','scheduled')")
+        .get(uid) as { c: number }
+    ).c;
+    const failedJobs = (
+      db.prepare("SELECT COUNT(*) as c FROM publishing_jobs WHERE owner_uid = ? AND status = 'failed'").get(uid) as { c: number }
+    ).c;
+    const publishedToday = (
+      db
+        .prepare('SELECT COUNT(*) as c FROM published_posts WHERE owner_uid = ? AND published_at LIKE ?')
+        .get(uid, `${todayPrefix}%`) as { c: number }
+    ).c;
+
+    res.json({
+      total_channels: totalChannels,
+      connected_channels: connectedChannels,
+      approved_drafts: approvedDrafts,
+      pending_review_drafts: pendingReviewDrafts,
+      pending_jobs: pendingJobs,
+      failed_jobs: failedJobs,
+      published_today: publishedToday,
+      simulation_mode: Boolean(userSettings.simulation_mode),
+      automation_enabled: Boolean(userSettings.automation_enabled),
+      scheduler_paused: isSchedulerPaused(),
+    });
+  });
+
+  // --- Niches ---
+  app.get('/api/niches', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const rows = db
+      .prepare('SELECT * FROM niches WHERE owner_uid IS NULL OR owner_uid = ? ORDER BY name ASC')
+      .all(uid);
+    res.json(rows);
+  });
+
+  app.post('/api/niches', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const name = String(req.body?.name || '').trim();
+    if (name.length < 2 || name.length > 100) {
+      return res.status(422).json({ detail: 'Niche name must be between 2 and 100 characters' });
+    }
+    const existing = db
+      .prepare('SELECT id FROM niches WHERE LOWER(name) = LOWER(?) AND (owner_uid IS NULL OR owner_uid = ?)')
+      .get(name, uid);
+    if (existing) {
+      return res.status(409).json({ detail: 'Niche already exists' });
+    }
+    const info = db
+      .prepare(
+        `INSERT INTO niches (owner_uid, name, description, sensitivity, research_rules_json, created_at)
+         VALUES (?, ?, ?, ?, '{}', ?)`,
+      )
+      .run(
+        uid,
+        name,
+        String(req.body?.description || '').slice(0, 300),
+        req.body?.sensitivity === 'high' ? 'high' : 'standard',
+        nowIso(),
+      );
+    const created = db.prepare('SELECT * FROM niches WHERE id = ?').get(info.lastInsertRowid);
+    res.status(201).json(created);
+  });
+
+  // --- Channels (Strictly Owner-Scoped) ---
+  app.get('/api/channels', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const rows = db
+      .prepare(
+        `SELECT c.*,
+                COALESCE(pa.connected, 0) as connected,
+                COALESCE(pa.account_id, '') as account_id,
+                COALESCE(pa.account_label, '') as account_label,
+                COALESCE(pa.account_type, '') as account_type,
+                COALESCE(pa.granted_scopes, '') as granted_scopes,
+                pa.expires_at,
+                pa.last_refreshed_at,
+                pa.last_error
+         FROM channels c
+         LEFT JOIN platform_accounts pa ON pa.channel_id = c.id AND pa.owner_uid = c.owner_uid
+         WHERE c.owner_uid = ?
+         ORDER BY c.created_at DESC`,
+      )
+      .all(uid) as Array<Record<string, unknown>>;
+
+    res.json(
+      rows.map((r) => ({
+        ...r,
+        connected: Boolean(r.connected),
+        active: Boolean(r.active),
+        approval_required: Boolean(r.approval_required),
+        preferred_times: JSON.parse(String(r.preferred_times_json || '["12:30"]')),
+      })),
+    );
+  });
+
+  app.post('/api/channels', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const name = String(req.body?.name || '').trim();
+    const platform = String(req.body?.platform || '').toLowerCase();
+    const nicheId = Number(req.body?.niche_id);
+    if (!name || name.length > 160) {
+      return res.status(422).json({ detail: 'Channel name is required (max 160 chars)' });
+    }
+    if (platform !== 'youtube' && platform !== 'instagram') {
+      return res.status(422).json({ detail: 'Platform must be youtube or instagram' });
+    }
+    const niche = db
+      .prepare('SELECT id FROM niches WHERE id = ? AND (owner_uid IS NULL OR owner_uid = ?)')
+      .get(nicheId, uid);
+    if (!niche) {
+      return res.status(404).json({ detail: 'Selected niche not found' });
+    }
+
+    const now = nowIso();
+    const preferredTimes = Array.isArray(req.body?.preferred_times) ? req.body.preferred_times.slice(0, 10) : ['12:30'];
+    const info = db
+      .prepare(
+        `INSERT INTO channels (
+           owner_uid, name, platform, niche_id, language, audience, style, tone,
+           duration_seconds, subtitle_style, posts_per_day, preferred_times_json,
+           publish_window_start, publish_window_end, timezone, automation_mode,
+           approval_required, active, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', 1, 1, ?, ?)`,
+      )
+      .run(
+        uid,
+        name,
+        platform,
+        nicheId,
+        String(req.body?.language || 'English').slice(0, 40),
+        String(req.body?.audience || '').slice(0, 200),
+        String(req.body?.style || 'Educational').slice(0, 80),
+        String(req.body?.tone || 'Clear and informative').slice(0, 80),
+        Math.min(180, Math.max(10, Number(req.body?.duration_seconds) || 35)),
+        String(req.body?.subtitle_style || 'Bold').slice(0, 40),
+        Math.min(20, Math.max(1, Number(req.body?.posts_per_day) || 1)),
+        JSON.stringify(preferredTimes),
+        String(req.body?.publish_window_start || '08:00').slice(0, 5),
+        String(req.body?.publish_window_end || '22:00').slice(0, 5),
+        String(req.body?.timezone || config.timezone).slice(0, 80),
+        now,
+        now,
+      );
+
+    const channelId = Number(info.lastInsertRowid);
+    db.prepare(
+      `INSERT INTO platform_accounts (owner_uid, channel_id, platform, connected, updated_at)
+       VALUES (?, ?, ?, 0, ?)`,
+    ).run(uid, channelId, platform, now);
+
+    addOwnerLog(db, uid, 'channels', `Created ${platform} channel profile "${name}".`, channelId);
+    const created = db.prepare('SELECT * FROM channels WHERE id = ? AND owner_uid = ?').get(channelId, uid);
+    res.status(201).json(created);
+  });
+
+  app.patch('/api/channels/:channel_id', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const channelId = Number(req.params.channel_id);
+    const channel = db.prepare('SELECT * FROM channels WHERE id = ? AND owner_uid = ?').get(channelId, uid);
+    if (!channel) return res.status(404).json({ detail: 'Channel not found' });
+
+    const updates: string[] = [];
+    const params: unknown[] = [];
+    const stringFields: Array<[string, number]> = [
+      ['name', 160],
+      ['language', 40],
+      ['audience', 200],
+      ['style', 80],
+      ['tone', 80],
+      ['timezone', 80],
+      ['publish_window_start', 5],
+      ['publish_window_end', 5],
+      ['automation_mode', 30],
+    ];
+    for (const [field, maxLen] of stringFields) {
+      if (typeof req.body?.[field] === 'string') {
+        updates.push(`${field} = ?`);
+        params.push(req.body[field].trim().slice(0, maxLen));
+      }
+    }
+    if (typeof req.body?.posts_per_day === 'number') {
+      updates.push('posts_per_day = ?');
+      params.push(Math.min(20, Math.max(1, Math.round(req.body.posts_per_day))));
+    }
+    if (typeof req.body?.duration_seconds === 'number') {
+      updates.push('duration_seconds = ?');
+      params.push(Math.min(180, Math.max(10, Math.round(req.body.duration_seconds))));
+    }
+    if (typeof req.body?.active === 'boolean') {
+      updates.push('active = ?');
+      params.push(req.body.active ? 1 : 0);
+    }
+    if (updates.length > 0) {
+      updates.push('updated_at = ?');
+      params.push(nowIso(), channelId, uid);
+      db.prepare(`UPDATE channels SET ${updates.join(', ')} WHERE id = ? AND owner_uid = ?`).run(...params);
+    }
+    res.json(db.prepare('SELECT * FROM channels WHERE id = ? AND owner_uid = ?').get(channelId, uid));
+  });
+
+  app.delete('/api/channels/:channel_id', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const channelId = Number(req.params.channel_id);
+    const channel = db.prepare('SELECT id FROM channels WHERE id = ? AND owner_uid = ?').get(channelId, uid);
+    if (!channel) return res.status(404).json({ detail: 'Channel not found' });
+
+    await disconnectChannelAccount(db, uid, channelId).catch(() => {});
+    db.prepare('DELETE FROM channels WHERE id = ? AND owner_uid = ?').run(channelId, uid);
+    res.json({ deleted: true });
+  });
+
+  // --- OAuth-only Account Linking ---
+  app.get('/api/oauth/:platform/start', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const platform = req.params.platform;
+    if (platform !== 'youtube' && platform !== 'instagram') {
+      return res.status(400).json({ detail: 'Platform must be youtube or instagram' });
+    }
+    const channelId = Number(req.query.channel_id);
+    const originHeader = typeof req.query.origin === 'string' ? req.query.origin : `${req.protocol}://${req.get('host')}`;
+    try {
+      const result = startChannelOAuth(db, uid, channelId, platform, originHeader);
+      res.json({ auth_url: result.authUrl, redirect_uri: result.redirectUri });
+    } catch (err) {
+      const status = (err as { status?: number })?.status || 400;
+      res.status(status).json({
+        detail: err instanceof Error ? err.message : 'OAuth start failed',
+        redirect_uri: getRedirectUri(platform, originHeader),
+      });
+    }
+  });
+
+  app.post('/api/oauth/:channel_id/disconnect', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const channelId = Number(req.params.channel_id);
+    try {
+      await disconnectChannelAccount(db, uid, channelId);
+      res.json({ disconnected: true });
+    } catch (err) {
+      const status = (err as { status?: number })?.status || 400;
+      res.status(status).json({ detail: err instanceof Error ? err.message : 'Disconnect failed' });
+    }
+  });
+
+  // --- Research & Review ---
+  app.post('/api/trends/discover/:niche_id', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const nicheId = Number(req.params.niche_id);
+    const channelId = req.body?.channel_id ? Number(req.body.channel_id) : null;
+    const customFeedUrl = typeof req.body?.feed_url === 'string' ? req.body.feed_url : undefined;
+    try {
+      const result = await discoverNicheTrends(db, uid, nicheId, channelId, customFeedUrl);
+      res.json(result);
+    } catch (err) {
+      const status = (err as { status?: number })?.status || 400;
+      res.status(status).json({ detail: err instanceof Error ? err.message : 'Discovery failed' });
+    }
+  });
+
+  app.get('/api/trends', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const nicheId = req.query.niche_id ? Number(req.query.niche_id) : null;
+    const reviewStatus = typeof req.query.review_status === 'string' ? req.query.review_status : '';
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+
+    let sql = 'SELECT * FROM trends WHERE owner_uid = ?';
+    const params: unknown[] = [uid];
+    if (nicheId) {
+      sql += ' AND niche_id = ?';
+      params.push(nicheId);
+    }
+    if (['pending', 'approved', 'rejected'].includes(reviewStatus)) {
+      sql += ' AND review_status = ?';
+      params.push(reviewStatus);
+    }
+    if (q) {
+      sql += ' AND (LOWER(topic) LIKE ? OR LOWER(publisher) LIKE ? OR LOWER(summary) LIKE ?)';
+      const pat = `%${q}%`;
+      params.push(pat, pat, pat);
+    }
+    sql += ' ORDER BY fetched_at DESC LIMIT 150';
+    const rows = db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+    res.json(rows.map((r) => ({ ...r, verified: Boolean(r.verified) })));
+  });
+
+  app.patch('/api/trends/:trend_id/review', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const trendId = Number(req.params.trend_id);
+    const status = String(req.body?.review_status || '');
+    if (!['pending', 'approved', 'rejected'].includes(status)) {
+      return res.status(422).json({ detail: 'review_status must be pending, approved, or rejected' });
+    }
+    const info = db
+      .prepare('UPDATE trends SET review_status = ?, reviewed_at = ? WHERE id = ? AND owner_uid = ?')
+      .run(status, nowIso(), trendId, uid);
+    if (info.changes === 0) return res.status(404).json({ detail: 'Trend item not found' });
+    res.json(db.prepare('SELECT * FROM trends WHERE id = ? AND owner_uid = ?').get(trendId, uid));
+  });
+
+  // --- Content Generation, Editing & Approval ---
+  app.post('/api/content/generate', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const channelId = Number(req.body?.channel_id);
+    const trendId = req.body?.trend_id ? Number(req.body.trend_id) : null;
+    const topic = String(req.body?.topic || '').trim();
+    if (topic.length < 3 || topic.length > 300) {
+      return res.status(422).json({ detail: 'Topic must be between 3 and 300 characters' });
+    }
+
+    const channel = db
+      .prepare('SELECT * FROM channels WHERE id = ? AND owner_uid = ?')
+      .get(channelId, uid) as
+      | {
+          id: number;
+          platform: 'youtube' | 'instagram';
+          niche_id: number;
+          language: string;
+          audience: string;
+          style: string;
+          tone: string;
+          duration_seconds: number;
+        }
+      | undefined;
+    if (!channel) return res.status(404).json({ detail: 'Channel not found' });
+
+    const niche = db.prepare('SELECT name FROM niches WHERE id = ?').get(channel.niche_id) as { name: string } | undefined;
+    let trend:
+      | {
+          id: number;
+          source_title: string;
+          source_url: string;
+          publisher: string;
+          published_at: string | null;
+          summary: string;
+          verified: number;
+          review_status: string;
+        }
+      | undefined;
+    if (trendId) {
+      trend = db
+        .prepare('SELECT * FROM trends WHERE id = ? AND owner_uid = ?')
+        .get(trendId, uid) as typeof trend;
+      if (!trend) return res.status(404).json({ detail: 'Referenced trend source not found' });
+      if (trend.review_status === 'rejected') {
+        return res.status(409).json({ detail: 'Rejected trend sources cannot be converted into a draft project.' });
+      }
+    }
+
+    const userSettings = getOrInitUserSettings(db, uid);
+    const providerName = String(req.body?.provider || userSettings.llm_provider || 'gemini').toLowerCase() as
+      | 'gemini'
+      | 'ollama';
+    const modelOverride = typeof req.body?.model === 'string' ? req.body.model.trim() : undefined;
+    const language = String(req.body?.language || channel.language).slice(0, 40);
+    const tone = String(req.body?.tone || channel.tone).slice(0, 80);
+    const durationSeconds = Math.min(180, Math.max(10, Number(req.body?.duration_seconds) || channel.duration_seconds));
+
+    try {
+      const provider = createLlmProvider(providerName, {
+        geminiModel: userSettings.gemini_model,
+        ollamaModel: userSettings.ollama_model,
+      });
+
+      const generated = await provider.generateDraft(
+        {
+          platform: channel.platform,
+          niche: niche?.name || 'General',
+          topic,
+          language,
+          audience: String(req.body?.audience || channel.audience),
+          durationSeconds,
+          tone,
+          style: channel.style,
+          sourceMaterial: trend
+            ? {
+                title: trend.source_title,
+                url: trend.source_url,
+                publisher: trend.publisher,
+                publishedAt: trend.published_at,
+                summary: trend.summary,
+                verified: Boolean(trend.verified),
+              }
+            : null,
+        },
+        modelOverride,
+        { freeTierOnly: Boolean(userSettings.free_tier_only) },
+      );
+
+      const now = nowIso();
+      const info = db
+        .prepare(
+          `INSERT INTO content_projects (
+             owner_uid, channel_id, trend_id, title, hook, topic, language, duration_seconds, tone,
+             script, description, hashtags_json, scenes_json, claims_to_check_json, source_urls_json,
+             sourced_facts_json, creative_suggestions_json, provider_name, model_id,
+             approval_status, status, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', 'draft', ?, ?)`,
+        )
+        .run(
+          uid,
+          channel.id,
+          trend ? trend.id : null,
+          generated.title,
+          generated.hook,
+          topic,
+          language,
+          durationSeconds,
+          tone,
+          generated.script,
+          generated.description,
+          JSON.stringify(generated.hashtags),
+          JSON.stringify(generated.suggested_scenes),
+          JSON.stringify(generated.claims_to_check),
+          JSON.stringify(generated.cited_source_urls),
+          JSON.stringify(generated.sourced_facts),
+          JSON.stringify(generated.creative_suggestions),
+          generated.provider,
+          generated.model,
+          now,
+          now,
+        );
+
+      const projectId = Number(info.lastInsertRowid);
+      addOwnerLog(db, uid, 'pipeline', `Generated draft #${projectId} via ${generated.provider}:${generated.model}.`, channel.id);
+      res.status(201).json({
+        id: projectId,
+        ...generated,
+        approval_status: 'pending_review',
+        status: 'draft',
+      });
+    } catch (err) {
+      if (err instanceof ProviderError) {
+        addOwnerLog(db, uid, 'pipeline', `Draft generation failed (${err.code}): ${err.message}`, channel.id, 'ERROR');
+        return res.status(err.status).json({ detail: err.message, code: err.code, retryable: err.retryable });
+      }
+      return res.status(502).json({ detail: redactSecrets(err) });
+    }
+  });
+
+  app.get('/api/content', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const channelId = req.query.channel_id ? Number(req.query.channel_id) : null;
+    let sql = 'SELECT * FROM content_projects WHERE owner_uid = ?';
+    const params: unknown[] = [uid];
+    if (channelId) {
+      sql += ' AND channel_id = ?';
+      params.push(channelId);
+    }
+    sql += ' ORDER BY created_at DESC LIMIT 100';
+    const rows = db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+    res.json(
+      rows.map((r) => ({
+        ...r,
+        hashtags: JSON.parse(String(r.hashtags_json || '[]')),
+        suggested_scenes: JSON.parse(String(r.scenes_json || '[]')),
+        claims_to_check: JSON.parse(String(r.claims_to_check_json || '[]')),
+        cited_source_urls: JSON.parse(String(r.source_urls_json || '[]')),
+        sourced_facts: JSON.parse(String(r.sourced_facts_json || '[]')),
+        creative_suggestions: JSON.parse(String(r.creative_suggestions_json || '[]')),
+        rendered_url: r.rendered_path ? `/api/exports/${r.channel_id}/${r.id}` : null,
+      })),
+    );
+  });
+
+  app.patch('/api/content/:content_id', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const contentId = Number(req.params.content_id);
+    const existing = db.prepare('SELECT id FROM content_projects WHERE id = ? AND owner_uid = ?').get(contentId, uid);
+    if (!existing) return res.status(404).json({ detail: 'Content project not found' });
+
+    const updates: string[] = [];
+    const params: unknown[] = [];
+    if (typeof req.body?.title === 'string') {
+      updates.push('title = ?');
+      params.push(req.body.title.trim().slice(0, 200));
+    }
+    if (typeof req.body?.hook === 'string') {
+      updates.push('hook = ?');
+      params.push(req.body.hook.trim().slice(0, 500));
+    }
+    if (typeof req.body?.script === 'string') {
+      updates.push('script = ?');
+      params.push(req.body.script.slice(0, 8000));
+    }
+    if (typeof req.body?.description === 'string') {
+      updates.push('description = ?');
+      params.push(req.body.description.slice(0, 4000));
+    }
+    if (Array.isArray(req.body?.hashtags)) {
+      updates.push('hashtags_json = ?');
+      params.push(JSON.stringify(req.body.hashtags.slice(0, 20)));
+    }
+    if (updates.length > 0) {
+      // Any content edit resets approval to pending_review
+      updates.push("approval_status = 'pending_review'", 'approved_at = NULL', 'updated_at = ?');
+      params.push(nowIso(), contentId, uid);
+      db.prepare(`UPDATE content_projects SET ${updates.join(', ')} WHERE id = ? AND owner_uid = ?`).run(...params);
+    }
+    res.json({ updated: true });
+  });
+
+  app.post('/api/content/:content_id/approve', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const contentId = Number(req.params.content_id);
+    const status = String(req.body?.approval_status || 'approved');
+    if (!['approved', 'rejected', 'pending_review'].includes(status)) {
+      return res.status(422).json({ detail: 'approval_status must be approved, rejected, or pending_review' });
+    }
+    const now = nowIso();
+    const info = db
+      .prepare('UPDATE content_projects SET approval_status = ?, approved_at = ?, updated_at = ? WHERE id = ? AND owner_uid = ?')
+      .run(status, status === 'approved' ? now : null, now, contentId, uid);
+    if (info.changes === 0) return res.status(404).json({ detail: 'Content project not found' });
+    addOwnerLog(db, uid, 'review', `Content #${contentId} marked ${status}.`);
+    res.json({ id: contentId, approval_status: status });
+  });
+
+  // --- Media Toolchain, Asset Import, Persistent Render & Authenticated Exports ---
+  app.get('/api/media/toolchain', requireAuth, async (_req, res) => {
+    const toolchain = await detectMediaToolchain();
+    res.json({
+      ...toolchain,
+      storage: getMediaStorageStatus(),
+    });
+  });
+
+  app.post('/api/assets/import', requireAuth, (req: AuthedRequest, res) => {
+    upload.single('file')(req, res, async (uploadErr) => {
+      if (uploadErr) {
+        const msg = uploadErr instanceof Error ? uploadErr.message : 'File upload failed';
+        const status = /File too large/i.test(msg) ? 413 : 400;
+        return res.status(status).json({ detail: msg });
+      }
+      const uid = req.authUser!.uid;
+      const file = req.file;
+      const channelId = Number(req.body?.channel_id);
+      const rights = String(req.body?.rights || 'user_owned');
+      const rightsNote = String(req.body?.rights_note || '').slice(0, 300);
+
+      const channel = db.prepare('SELECT id FROM channels WHERE id = ? AND owner_uid = ?').get(channelId, uid);
+      if (!channel) {
+        if (file) fs.rmSync(file.path, { force: true });
+        return res.status(404).json({ detail: 'Channel not found for current user' });
+      }
+      if (!['user_owned', 'licensed', 'original_ai'].includes(rights)) {
+        if (file) fs.rmSync(file.path, { force: true });
+        return res.status(422).json({ detail: 'Rights must be user_owned, licensed, or original_ai' });
+      }
+      if (!file) {
+        return res.status(400).json({ detail: 'Media file is required' });
+      }
+
+      const ext = path.extname(file.originalname || '').toLowerCase();
+      if (!['.mp4', '.mov', '.mkv', '.webm'].includes(ext)) {
+        fs.rmSync(file.path, { force: true });
+        return res.status(415).json({ detail: 'Unsupported media format. Import MP4, MOV, MKV, or WebM files.' });
+      }
+
+      const duration = await probeMediaDuration(file.path);
+      const info = db
+        .prepare(
+          `INSERT INTO media_assets (owner_uid, channel_id, path, asset_type, mime_type, rights, rights_note, duration_seconds, metadata_json, created_at)
+           VALUES (?, ?, ?, 'video', ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          uid,
+          channelId,
+          file.path,
+          file.mimetype || 'video/mp4',
+          rights,
+          rightsNote,
+          duration,
+          JSON.stringify({ filename: path.basename(file.originalname || file.filename), bytes: file.size }),
+          nowIso(),
+        );
+
+      addOwnerLog(db, uid, 'media', `Imported ${rights} video asset (${file.size} bytes).`, channelId);
+      res.status(201).json({
+        id: Number(info.lastInsertRowid),
+        channel_id: channelId,
+        filename: path.basename(file.originalname || file.filename),
+        bytes: file.size,
+        duration_seconds: duration,
+        rights,
+      });
+    });
+  });
+
+  app.get('/api/assets', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const channelId = req.query.channel_id ? Number(req.query.channel_id) : null;
+    let sql = 'SELECT id, channel_id, asset_type, mime_type, rights, rights_note, duration_seconds, metadata_json, created_at FROM media_assets WHERE owner_uid = ?';
+    const params: unknown[] = [uid];
+    if (channelId) {
+      sql += ' AND channel_id = ?';
+      params.push(channelId);
+    }
+    sql += ' ORDER BY created_at DESC LIMIT 200';
+    const rows = db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+    res.json(
+      rows.map((r) => ({
+        ...r,
+        metadata: JSON.parse(String(r.metadata_json || '{}')),
+      })),
+    );
+  });
+
+  app.delete('/api/assets/:asset_id', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const assetId = Number(req.params.asset_id);
+    const asset = db
+      .prepare('SELECT id, path FROM media_assets WHERE id = ? AND owner_uid = ?')
+      .get(assetId, uid) as { id: number; path: string } | undefined;
+    if (!asset) return res.status(404).json({ detail: 'Media asset not found' });
+    try {
+      const safePath = resolveSafePath(ASSETS_DIR, asset.path);
+      fs.rmSync(safePath, { force: true });
+    } catch {
+      // ignore invalid path
+    }
+    db.prepare('DELETE FROM media_assets WHERE id = ? AND owner_uid = ?').run(assetId, uid);
+    res.json({ deleted: true });
+  });
+
+  app.post('/api/content/:content_id/render', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const contentId = Number(req.params.content_id);
+    const project = db
+      .prepare('SELECT * FROM content_projects WHERE id = ? AND owner_uid = ?')
+      .get(contentId, uid) as
+      | {
+          id: number;
+          channel_id: number;
+          duration_seconds: number;
+          script: string;
+        }
+      | undefined;
+    if (!project) return res.status(404).json({ detail: 'Content project not found' });
+
+    const assetId = req.body?.asset_id ? Number(req.body.asset_id) : null;
+    const asset = assetId
+      ? (db
+          .prepare("SELECT * FROM media_assets WHERE id = ? AND channel_id = ? AND owner_uid = ? AND asset_type = 'video'")
+          .get(assetId, project.channel_id, uid) as { path: string } | undefined)
+      : (db
+          .prepare("SELECT * FROM media_assets WHERE channel_id = ? AND owner_uid = ? AND asset_type = 'video' ORDER BY created_at DESC LIMIT 1")
+          .get(project.channel_id, uid) as { path: string } | undefined);
+
+    if (!asset) {
+      return res.status(409).json({
+        detail: 'Import at least one authorized video asset for this channel before rendering.',
+      });
+    }
+
+    const now = nowIso();
+    const jobRes = db
+      .prepare(
+        `INSERT INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, attempts, idempotency_key, created_at, updated_at)
+         VALUES (?, ?, ?, 'render', 'running', 'ffmpeg_render', 10, 1, ?, ?, ?)`,
+      )
+      .run(uid, project.channel_id, project.id, createDeterministicIdempotencyKey('render'), now, now);
+    const jobId = Number(jobRes.lastInsertRowid);
+
+    db.prepare("UPDATE content_projects SET status = 'rendering', updated_at = ? WHERE id = ?").run(now, project.id);
+
+    const userSettings = getOrInitUserSettings(db, uid);
+    try {
+      const { outputPath, encoder } = await runPersistentRenderJob(db, {
+        jobId,
+        ownerUid: uid,
+        channelId: project.channel_id,
+        contentId: project.id,
+        assetPath: asset.path,
+        durationSeconds: project.duration_seconds || 35,
+        includeNarration: Boolean(req.body?.include_narration),
+        ttsProvider: userSettings.tts_provider,
+        scriptText: project.script,
+      });
+      const doneAt = nowIso();
+      db.prepare("UPDATE content_projects SET rendered_path = ?, render_encoder = ?, status = 'ready', updated_at = ? WHERE id = ?").run(
+        outputPath,
+        encoder,
+        doneAt,
+        project.id,
+      );
+      db.prepare("UPDATE publishing_jobs SET status = 'ready', stage = 'rendered', progress = 100, updated_at = ? WHERE id = ?").run(
+        doneAt,
+        jobId,
+      );
+      res.json({
+        job_id: jobId,
+        content_id: project.id,
+        encoder,
+        caption_alignment: 'estimated_from_script',
+        url: `/api/exports/${project.channel_id}/${project.id}`,
+      });
+    } catch (err) {
+      const msg = redactSecrets(err);
+      const failAt = nowIso();
+      db.prepare("UPDATE publishing_jobs SET status = 'failed', error = ?, updated_at = ? WHERE id = ?").run(
+        msg.slice(0, 800),
+        failAt,
+        jobId,
+      );
+      db.prepare("UPDATE content_projects SET status = 'failed', updated_at = ? WHERE id = ?").run(failAt, project.id);
+      res.status(500).json({ detail: msg, job_id: jobId });
+    }
+  });
+
+  app.post('/api/content/:content_id/stage', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const contentId = Number(req.params.content_id);
+    const project = db
+      .prepare('SELECT id FROM content_projects WHERE id = ? AND owner_uid = ?')
+      .get(contentId, uid) as { id: number } | undefined;
+    if (!project) return res.status(404).json({ detail: 'Content project not found' });
+
+    const stagedVideoUrl = String(req.body?.staged_video_url || '').trim();
+    const stagedStoragePath = String(req.body?.staged_storage_path || '').trim();
+    if (!isValidDefaultBucketUrl(stagedVideoUrl, uid)) {
+      return res.status(422).json({
+        detail: `Invalid staged bucket URL. Upload into your user path on default bucket "${config.defaultBucket || 'configured bucket'}".`,
+      });
+    }
+    db.prepare(
+      'UPDATE content_projects SET staged_video_url = ?, staged_storage_path = ?, updated_at = ? WHERE id = ? AND owner_uid = ?',
+    ).run(stagedVideoUrl, stagedStoragePath.slice(0, 400), nowIso(), contentId, uid);
+    addOwnerLog(db, uid, 'storage', `Staged content #${contentId} in default bucket (${config.defaultBucket}).`);
+    res.json({ staged_video_url: stagedVideoUrl, staged_storage_path: stagedStoragePath });
+  });
+
+  app.delete('/api/content/:content_id/stage', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const contentId = Number(req.params.content_id);
+    db.prepare(
+      'UPDATE content_projects SET staged_video_url = NULL, staged_storage_path = NULL, updated_at = ? WHERE id = ? AND owner_uid = ?',
+    ).run(nowIso(), contentId, uid);
+    res.json({ cleared: true });
+  });
+
+  app.post('/api/content/:content_id/gemini-stage', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const contentId = Number(req.params.content_id);
+    const project = db
+      .prepare('SELECT id, title, rendered_path FROM content_projects WHERE id = ? AND owner_uid = ?')
+      .get(contentId, uid) as { id: number; title: string; rendered_path: string | null } | undefined;
+    if (!project) return res.status(404).json({ detail: 'Content project not found' });
+    if (!project.rendered_path) {
+      return res.status(409).json({ detail: 'Render the vertical MP4 first before staging to Gemini Files.' });
+    }
+    try {
+      const safePath = resolveSafePath(EXPORTS_DIR, project.rendered_path);
+      if (!fs.existsSync(safePath)) {
+        return res.status(409).json({ detail: 'Rendered MP4 missing on disk.' });
+      }
+      const uploaded = await stageVideoToGeminiDefaultFiles({
+        filePath: safePath,
+        displayName: `${project.title || 'Studio Render'} (#${project.id})`,
+      });
+      db.prepare('UPDATE content_projects SET gemini_file_uri = ?, updated_at = ? WHERE id = ? AND owner_uid = ?').run(
+        uploaded.uri,
+        nowIso(),
+        contentId,
+        uid,
+      );
+      addOwnerLog(db, uid, 'storage', `Uploaded rendered MP4 #${contentId} to free Gemini Files bucket.`);
+      res.json(uploaded);
+    } catch (err) {
+      const status = (err as { status?: number })?.status || 502;
+      res.status(status).json({ detail: redactSecrets(err) });
+    }
+  });
+
+  app.delete('/api/content/:content_id/render', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const contentId = Number(req.params.content_id);
+    const project = db
+      .prepare('SELECT id, rendered_path FROM content_projects WHERE id = ? AND owner_uid = ?')
+      .get(contentId, uid) as { id: number; rendered_path: string | null } | undefined;
+    if (!project) return res.status(404).json({ detail: 'Content project not found' });
+
+    if (project.rendered_path) {
+      try {
+        const safePath = resolveSafePath(EXPORTS_DIR, project.rendered_path);
+        fs.rmSync(safePath, { force: true });
+      } catch {
+        // ignore
+      }
+    }
+    db.prepare(
+      "UPDATE content_projects SET rendered_path = NULL, render_encoder = NULL, staged_video_url = NULL, staged_storage_path = NULL, gemini_file_uri = NULL, status = 'draft', updated_at = ? WHERE id = ? AND owner_uid = ?",
+    ).run(nowIso(), contentId, uid);
+    res.json({ cleaned: true });
+  });
+
+  app.get('/api/exports/:channel_id/:content_id', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const channelId = Number(req.params.channel_id);
+    const contentId = Number(req.params.content_id);
+    const project = db
+      .prepare('SELECT rendered_path FROM content_projects WHERE id = ? AND channel_id = ? AND owner_uid = ?')
+      .get(contentId, channelId, uid) as { rendered_path: string | null } | undefined;
+    if (!project || !project.rendered_path) {
+      return res.status(404).json({ detail: 'Rendered export not found for this user' });
+    }
+    try {
+      const safePath = resolveSafePath(EXPORTS_DIR, project.rendered_path);
+      if (!fs.existsSync(safePath)) return res.status(404).json({ detail: 'Export file missing on disk' });
+      if (req.query.download === '1') {
+        return res.download(safePath, `content-${contentId}.mp4`);
+      }
+      return res.sendFile(safePath);
+    } catch {
+      return res.status(403).json({ detail: 'Access denied' });
+    }
+  });
+
+  // --- Persistent Queue & Scheduler Controls ---
+  app.get('/api/jobs', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const rows = db
+      .prepare('SELECT * FROM publishing_jobs WHERE owner_uid = ? ORDER BY created_at DESC LIMIT 100')
+      .all(uid) as Array<Record<string, unknown>>;
+    res.json(
+      rows.map((r) => ({
+        ...r,
+        logs: JSON.parse(String(r.logs_json || '[]')),
+        history: JSON.parse(String(r.history_json || '[]')),
+      })),
+    );
+  });
+
+  app.post('/api/jobs/:job_id/retry', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const jobId = Number(req.params.job_id);
+    const job = db
+      .prepare('SELECT * FROM publishing_jobs WHERE id = ? AND owner_uid = ?')
+      .get(jobId, uid) as { id: number; status: string } | undefined;
+    if (!job) return res.status(404).json({ detail: 'Job not found' });
+    if (!['failed', 'canceled'].includes(job.status)) {
+      return res.status(409).json({ detail: `Cannot retry job in "${job.status}" state` });
+    }
+    db.prepare("UPDATE publishing_jobs SET status = 'pending', error = NULL, next_retry_at = NULL, updated_at = ? WHERE id = ?").run(
+      nowIso(),
+      jobId,
+    );
+    void processNextPendingJob(db);
+    res.json({ id: jobId, status: 'pending' });
+  });
+
+  app.post('/api/jobs/:job_id/cancel', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const jobId = Number(req.params.job_id);
+    const job = db
+      .prepare('SELECT * FROM publishing_jobs WHERE id = ? AND owner_uid = ?')
+      .get(jobId, uid) as { id: number; status: string } | undefined;
+    if (!job) return res.status(404).json({ detail: 'Job not found' });
+    if (['published', 'canceled'].includes(job.status)) {
+      return res.status(409).json({ detail: `Job is already ${job.status}` });
+    }
+    db.prepare("UPDATE publishing_jobs SET status = 'canceled', updated_at = ? WHERE id = ?").run(nowIso(), jobId);
+    cancelRenderJobProcess(jobId);
+    res.json({ id: jobId, status: 'canceled' });
+  });
+
+  app.get('/api/scheduler/status', requireAuth, (_req, res) => {
+    res.json({ paused: isSchedulerPaused() });
+  });
+
+  app.post('/api/scheduler/pause', requireAuth, (req: AuthedRequest, res) => {
+    setSchedulerPaused(true);
+    addOwnerLog(db, req.authUser!.uid, 'scheduler', 'Queue processing paused by user.');
+    res.json({ paused: true });
+  });
+
+  app.post('/api/scheduler/resume', requireAuth, (req: AuthedRequest, res) => {
+    setSchedulerPaused(false);
+    addOwnerLog(db, req.authUser!.uid, 'scheduler', 'Queue processing resumed by user.');
+    void processNextPendingJob(db);
+    res.json({ paused: false });
+  });
+
+  // --- Explicit Live Publishing (Simulation-Guarded & Approval-Gated) ---
+  app.post('/api/publish/youtube/:content_id', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const contentId = Number(req.params.content_id);
+    try {
+      const result = await publishToYouTube(
+        db,
+        uid,
+        contentId,
+        {
+          privacyStatus: req.body?.privacy_status || 'private',
+          publishAt: req.body?.publish_at || null,
+          confirmLive: Boolean(req.body?.confirm_live),
+        },
+        fetchFn,
+      );
+      res.json(result);
+    } catch (err) {
+      const status = (err as { status?: number })?.status || 400;
+      res.status(status).json({ detail: err instanceof Error ? err.message : 'YouTube upload failed' });
+    }
+  });
+
+  app.post('/api/publish/instagram/:content_id', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const contentId = Number(req.params.content_id);
+    try {
+      const result = await publishToInstagramReel(
+        db,
+        uid,
+        contentId,
+        {
+          caption: typeof req.body?.caption === 'string' ? req.body.caption : undefined,
+          shareToFeed: req.body?.share_to_feed !== false,
+          confirmLive: Boolean(req.body?.confirm_live),
+        },
+        fetchFn,
+      );
+      res.json(result);
+    } catch (err) {
+      const status = (err as { status?: number })?.status || 400;
+      res.status(status).json({ detail: err instanceof Error ? err.message : 'Instagram Reel publish failed' });
+    }
+  });
+
+  app.get('/api/published', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const rows = db
+      .prepare('SELECT * FROM published_posts WHERE owner_uid = ? ORDER BY published_at DESC LIMIT 100')
+      .all(uid);
+    res.json(rows);
+  });
+
+  // --- Real Platform Analytics ---
+  app.get('/api/analytics/:channel_id', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const channelId = Number(req.params.channel_id);
+    const days = Number(req.query.days || 28);
+    try {
+      const result = await fetchChannelAnalytics(db, uid, channelId, days, fetchFn);
+      res.json(result);
+    } catch (err) {
+      const status = (err as { status?: number })?.status || 400;
+      res.status(status).json({ detail: err instanceof Error ? err.message : 'Analytics fetch failed' });
+    }
+  });
+
+  app.get('/api/analytics/:channel_id/history', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const channelId = Number(req.params.channel_id);
+    const rows = db
+      .prepare('SELECT * FROM analytics_snapshots WHERE owner_uid = ? AND channel_id = ? ORDER BY fetched_at DESC LIMIT 20')
+      .all(uid, channelId) as Array<Record<string, unknown>>;
+    res.json(rows.map((r) => ({ ...r, metrics: JSON.parse(String(r.metrics_json || '{}')) })));
+  });
+
+  // --- Settings & Logs ---
+  app.get('/api/settings', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const userSettings = getOrInitUserSettings(db, uid);
+    const toolchain = await detectMediaToolchain();
+    res.json({
+      simulation_mode: Boolean(userSettings.simulation_mode),
+      automation_enabled: Boolean(userSettings.automation_enabled),
+      free_tier_only: Boolean(userSettings.free_tier_only),
+      llm_provider: userSettings.llm_provider,
+      gemini_model: userSettings.gemini_model || config.geminiModel,
+      ollama_model: userSettings.ollama_model || config.ollamaModel,
+      tts_provider: userSettings.tts_provider,
+      timezone: config.timezone,
+      gemini_configured: Boolean(config.geminiApiKey),
+      ollama_configured: Boolean(config.ollamaUrl),
+      google_oauth_configured: Boolean(config.googleClientId && config.googleClientSecret),
+      meta_oauth_configured: Boolean(config.metaAppId && config.metaAppSecret),
+      firebase_configured: Boolean(firebaseConfig.projectId && firebaseConfig.apiKey),
+      default_bucket: config.defaultBucket,
+      app_secret_source: config.appSecretSource,
+      toolchain,
+      storage: getMediaStorageStatus(),
+    });
+  });
+
+  app.patch('/api/settings', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    getOrInitUserSettings(db, uid);
+    const updates: string[] = [];
+    const params: unknown[] = [];
+
+    if (typeof req.body?.simulation_mode === 'boolean') {
+      updates.push('simulation_mode = ?');
+      params.push(req.body.simulation_mode ? 1 : 0);
+    }
+    if (typeof req.body?.automation_enabled === 'boolean') {
+      if (req.body.automation_enabled && !req.body?.confirm_automation) {
+        return res.status(400).json({ detail: 'Enabling automation requires explicit confirmation (confirm_automation=true).' });
+      }
+      updates.push('automation_enabled = ?');
+      params.push(req.body.automation_enabled ? 1 : 0);
+    }
+    if (typeof req.body?.free_tier_only === 'boolean') {
+      updates.push('free_tier_only = ?');
+      params.push(req.body.free_tier_only ? 1 : 0);
+    }
+    if (req.body?.llm_provider === 'gemini' || req.body?.llm_provider === 'ollama') {
+      updates.push('llm_provider = ?');
+      params.push(req.body.llm_provider);
+    }
+    if (typeof req.body?.gemini_model === 'string') {
+      updates.push('gemini_model = ?');
+      params.push(req.body.gemini_model.trim().slice(0, 120));
+    }
+    if (typeof req.body?.ollama_model === 'string') {
+      updates.push('ollama_model = ?');
+      params.push(req.body.ollama_model.trim().slice(0, 120));
+    }
+    if (req.body?.tts_provider === 'none' || req.body?.tts_provider === 'gemini' || req.body?.tts_provider === 'elevenlabs') {
+      updates.push('tts_provider = ?');
+      params.push(req.body.tts_provider);
+    }
+    if (updates.length > 0) {
+      updates.push('updated_at = ?');
+      params.push(nowIso(), uid);
+      db.prepare(`UPDATE user_settings SET ${updates.join(', ')} WHERE owner_uid = ?`).run(...params);
+    }
+    res.json(getOrInitUserSettings(db, uid));
+  });
+
+  app.get('/api/logs', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const rows = db
+      .prepare('SELECT * FROM system_logs WHERE owner_uid = ? ORDER BY created_at DESC LIMIT 120')
+      .all(uid) as Array<{ message: string; [k: string]: unknown }>;
+    res.json(rows.map((r) => ({ ...r, message: redactSecrets(r.message) })));
+  });
+
+  return app;
+}

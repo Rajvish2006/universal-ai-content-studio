@@ -1,0 +1,608 @@
+import fs from 'node:fs';
+import crypto from 'node:crypto';
+import type Database from 'better-sqlite3';
+import { config, EXPORTS_DIR, redactSecrets } from '../config.ts';
+import { addOwnerLog, getOrInitUserSettings, nowIso } from '../db.ts';
+import { resolveSafePath } from '../security.ts';
+import { ensureValidAccessToken } from './oauth.ts';
+import { getMediaStorageStatus, isValidDefaultBucketUrl, uploadAndSignVideoForMeta } from './storage.ts';
+
+export interface YouTubePublishOptions {
+  privacyStatus?: 'private' | 'unlisted' | 'public';
+  publishAt?: string | null;
+  confirmLive?: boolean;
+  confirmationText?: string;
+}
+
+export interface InstagramPublishOptions {
+  caption?: string;
+  shareToFeed?: boolean;
+  confirmLive?: boolean;
+  confirmationText?: string;
+}
+
+function appendJobEvent(db: Database.Database, jobId: number, ownerUid: string, message: string, progress?: number) {
+  const row = db
+    .prepare('SELECT logs_json, history_json FROM publishing_jobs WHERE id = ? AND owner_uid = ?')
+    .get(jobId, ownerUid) as { logs_json: string; history_json: string } | undefined;
+  if (!row) return;
+  const logs = JSON.parse(row.logs_json || '[]') as string[];
+  const history = JSON.parse(row.history_json || '[]') as Array<{ at: string; event: string }>;
+  const ts = nowIso();
+  const clean = redactSecrets(message);
+  logs.push(`[${ts}] ${clean}`);
+  history.push({ at: ts, event: clean });
+  db.prepare(
+    'UPDATE publishing_jobs SET logs_json = ?, history_json = ?, progress = COALESCE(?, progress), updated_at = ? WHERE id = ? AND owner_uid = ?',
+  ).run(JSON.stringify(logs.slice(-40)), JSON.stringify(history.slice(-30)), progress ?? null, ts, jobId, ownerUid);
+}
+
+export async function publishToYouTube(
+  db: Database.Database,
+  ownerUid: string,
+  contentId: number,
+  options: YouTubePublishOptions,
+  fetchFn: typeof fetch = fetch,
+) {
+  const userSettings = getOrInitUserSettings(db, ownerUid);
+  const project = db
+    .prepare('SELECT * FROM content_projects WHERE id = ? AND owner_uid = ?')
+    .get(contentId, ownerUid) as
+    | {
+        id: number;
+        channel_id: number;
+        title: string;
+        description: string;
+        hashtags_json: string;
+        rendered_path: string | null;
+        approval_status: string;
+        status: string;
+      }
+    | undefined;
+
+  if (!project) throw Object.assign(new Error('Content project not found.'), { status: 404 });
+
+  const channel = db
+    .prepare('SELECT * FROM channels WHERE id = ? AND owner_uid = ?')
+    .get(project.channel_id, ownerUid) as { id: number; platform: string; name: string } | undefined;
+  if (!channel || channel.platform !== 'youtube') {
+    throw Object.assign(new Error('This content draft is not assigned to a YouTube channel.'), { status: 422 });
+  }
+
+  const account = db
+    .prepare('SELECT * FROM platform_accounts WHERE channel_id = ? AND owner_uid = ?')
+    .get(channel.id, ownerUid) as { connected: number; account_label: string; granted_scopes: string } | undefined;
+  if (!account || !account.connected) {
+    throw Object.assign(new Error('Connect this YouTube channel via OAuth before publishing.'), { status: 409 });
+  }
+
+  if (project.approval_status !== 'approved') {
+    throw Object.assign(
+      new Error('Content must be explicitly approved in Content Review before publishing.'),
+      { status: 409 },
+    );
+  }
+
+  if (!project.rendered_path) {
+    throw Object.assign(new Error('Render a vertical MP4 asset for this draft before publishing.'), { status: 409 });
+  }
+  const safeRenderedPath = resolveSafePath(EXPORTS_DIR, project.rendered_path);
+  if (!fs.existsSync(safeRenderedPath)) {
+    throw Object.assign(new Error('Rendered video file is missing on disk. Re-render before publishing.'), { status: 409 });
+  }
+
+  const existingPost = db
+    .prepare(
+      'SELECT * FROM published_posts WHERE owner_uid = ? AND channel_id = ? AND content_id = ? AND platform = ?',
+    )
+    .get(ownerUid, channel.id, project.id, 'youtube') as
+    | { platform_post_id: string; platform_url: string }
+    | undefined;
+  if (existingPost) {
+    throw Object.assign(
+      new Error(`Already published to YouTube (${existingPost.platform_url || existingPost.platform_post_id}).`),
+      { status: 409 },
+    );
+  }
+
+  const privacy = options.privacyStatus || 'private';
+  if (!['private', 'unlisted', 'public'].includes(privacy)) {
+    throw Object.assign(new Error('privacyStatus must be private, unlisted, or public.'), { status: 422 });
+  }
+  const publishAt = options.publishAt ? String(options.publishAt).trim() : null;
+  if (publishAt) {
+    const dt = new Date(publishAt);
+    if (Number.isNaN(dt.getTime()) || dt.getTime() <= Date.now()) {
+      throw Object.assign(new Error('Scheduled publishAt must be a valid future ISO timestamp.'), { status: 422 });
+    }
+    if (privacy !== 'private') {
+      throw Object.assign(new Error('YouTube scheduled publishing requires privacyStatus="private" with publishAt.'), {
+        status: 422,
+      });
+    }
+  }
+
+  // Simulation Mode guard — NEVER contacts YouTube upload endpoint
+  if (userSettings.simulation_mode === 1) {
+    addOwnerLog(
+      db,
+      ownerUid,
+      'publisher',
+      `Simulation mode active: YouTube upload for content #${project.id} was blocked before network call.`,
+      channel.id,
+    );
+    return {
+      status: 'simulation',
+      uploaded: false,
+      message: 'Simulation mode is enabled. No request was sent to YouTube.',
+    };
+  }
+
+  if (!options.confirmLive) {
+    throw Object.assign(
+      new Error('Explicit user confirmation (confirm_live=true) is required before uploading to YouTube.'),
+      { status: 400 },
+    );
+  }
+
+  if (!account.granted_scopes.includes('youtube.upload')) {
+    throw Object.assign(
+      new Error('Connected YouTube account is missing the youtube.upload permission scope. Reconnect via OAuth.'),
+      { status: 403 },
+    );
+  }
+
+  const { accessToken } = await ensureValidAccessToken(db, ownerUid, channel.id);
+  const stat = fs.statSync(safeRenderedPath);
+  const hashtags = (JSON.parse(project.hashtags_json || '[]') as string[])
+    .map((h) => h.replace(/^#/, ''))
+    .filter(Boolean)
+    .slice(0, 15);
+
+  const now = nowIso();
+  const idempotencyKey = `yt:${ownerUid}:${channel.id}:${project.id}`;
+  const existingJob = db
+    .prepare('SELECT id, status, platform_post_id, platform_url FROM publishing_jobs WHERE idempotency_key = ?')
+    .get(idempotencyKey) as
+    | { id: number; status: string; platform_post_id: string | null; platform_url: string | null }
+    | undefined;
+
+  let jobId: number;
+  if (existingJob?.status === 'published' && existingJob.platform_post_id) {
+    throw Object.assign(new Error(`Duplicate upload blocked; video ${existingJob.platform_post_id} already uploaded.`), {
+      status: 409,
+    });
+  } else if (existingJob) {
+    jobId = existingJob.id;
+    db.prepare(
+      'UPDATE publishing_jobs SET status = ?, stage = ?, error = NULL, attempts = attempts + 1, updated_at = ? WHERE id = ?',
+    ).run('running', 'youtube_resumable_init', now, jobId);
+  } else {
+    const resInsert = db
+      .prepare(
+        `INSERT INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, attempts, idempotency_key, created_at, updated_at)
+         VALUES (?, ?, ?, 'publish_youtube', 'running', 'youtube_resumable_init', 5, 1, ?, ?, ?)`,
+      )
+      .run(ownerUid, channel.id, project.id, idempotencyKey, now, now);
+    jobId = Number(resInsert.lastInsertRowid);
+  }
+
+  try {
+    appendJobEvent(db, jobId, ownerUid, `Initiating YouTube resumable upload (${privacy})...`, 10);
+
+    const metadata = {
+      snippet: {
+        title: project.title.slice(0, 100),
+        description: `${project.description}\n\n${hashtags.map((h) => `#${h}`).join(' ')}`.trim().slice(0, 5000),
+        tags: hashtags,
+        categoryId: '22',
+      },
+      status: {
+        privacyStatus: privacy,
+        ...(publishAt ? { publishAt } : {}),
+        selfDeclaredMadeForKids: false,
+      },
+    };
+
+    const initRes = await fetchFn(
+      'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json; charset=UTF-8',
+          'X-Upload-Content-Length': String(stat.size),
+          'X-Upload-Content-Type': 'video/mp4',
+        },
+        body: JSON.stringify(metadata),
+      },
+    );
+
+    if (!initRes.ok) {
+      const errText = redactSecrets(await initRes.text().catch(() => ''));
+      throw Object.assign(new Error(`YouTube upload initiation failed (${initRes.status}): ${errText.slice(0, 260)}`), {
+        status: initRes.status === 403 ? 403 : 502,
+      });
+    }
+
+    const uploadUrl = initRes.headers.get('location');
+    if (!uploadUrl) {
+      throw new Error('YouTube did not return a resumable upload Location header.');
+    }
+
+    appendJobEvent(db, jobId, ownerUid, `Uploading ${stat.size} bytes to YouTube resumable session...`, 35);
+
+    const fileBuffer = fs.readFileSync(safeRenderedPath);
+    const chunkSize = 4 * 1024 * 1024; // 4 MiB chunks
+    let offset = 0;
+    let uploadedJson: { id?: string } | null = null;
+
+    while (offset < fileBuffer.length) {
+      const end = Math.min(offset + chunkSize, fileBuffer.length);
+      const chunk = fileBuffer.subarray(offset, end);
+      const putRes = await fetchFn(uploadUrl, {
+        method: 'PUT',
+        headers: {
+          'Content-Length': String(chunk.length),
+          'Content-Range': `bytes ${offset}-${end - 1}/${fileBuffer.length}`,
+          'Content-Type': 'video/mp4',
+        },
+        body: chunk,
+      });
+
+      if (putRes.status === 308) {
+        offset = end;
+        const pct = Math.min(95, 35 + Math.round((offset / fileBuffer.length) * 60));
+        appendJobEvent(db, jobId, ownerUid, `Uploaded ${offset}/${fileBuffer.length} bytes`, pct);
+        continue;
+      }
+
+      if (putRes.ok) {
+        uploadedJson = (await putRes.json()) as { id?: string };
+        offset = fileBuffer.length;
+        break;
+      }
+
+      const errBody = redactSecrets(await putRes.text().catch(() => ''));
+      throw new Error(`YouTube chunk upload failed (${putRes.status}): ${errBody.slice(0, 260)}`);
+    }
+
+    const videoId = uploadedJson?.id;
+    if (!videoId) {
+      throw new Error('YouTube upload completed without returning a video ID.');
+    }
+
+    const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
+    const doneAt = nowIso();
+    db.prepare(
+      `UPDATE publishing_jobs SET status = 'published', stage = 'completed', progress = 100, platform_post_id = ?, platform_url = ?, updated_at = ? WHERE id = ?`,
+    ).run(videoId, videoUrl, doneAt, jobId);
+    db.prepare('UPDATE content_projects SET status = ?, updated_at = ? WHERE id = ?').run('published', doneAt, project.id);
+    db.prepare(
+      `INSERT INTO published_posts (owner_uid, channel_id, content_id, platform, platform_post_id, platform_url, privacy_status, scheduled_publish_at, published_at)
+       VALUES (?, ?, ?, 'youtube', ?, ?, ?, ?, ?)`,
+    ).run(ownerUid, channel.id, project.id, videoId, videoUrl, privacy, publishAt, doneAt);
+
+    appendJobEvent(db, jobId, ownerUid, `Published to YouTube (${privacy}): ${videoUrl}`, 100);
+    addOwnerLog(db, ownerUid, 'publisher', `YouTube video uploaded (${privacy}): ${videoUrl}`, channel.id);
+
+    return {
+      status: 'published',
+      uploaded: true,
+      video_id: videoId,
+      video_url: videoUrl,
+      privacy_status: privacy,
+      publish_at: publishAt,
+      job_id: jobId,
+    };
+  } catch (err) {
+    const msg = redactSecrets(err);
+    db.prepare('UPDATE publishing_jobs SET status = ?, error = ?, updated_at = ? WHERE id = ?').run(
+      'failed',
+      msg.slice(0, 800),
+      nowIso(),
+      jobId,
+    );
+    appendJobEvent(db, jobId, ownerUid, `Upload error: ${msg}`);
+    addOwnerLog(db, ownerUid, 'publisher', `YouTube publish failed: ${msg}`, channel.id, 'ERROR');
+    throw Object.assign(new Error(msg), { status: (err as { status?: number })?.status || 502 });
+  }
+}
+
+export async function publishToInstagramReel(
+  db: Database.Database,
+  ownerUid: string,
+  contentId: number,
+  options: InstagramPublishOptions,
+  fetchFn: typeof fetch = fetch,
+) {
+  const userSettings = getOrInitUserSettings(db, ownerUid);
+  const project = db
+    .prepare('SELECT * FROM content_projects WHERE id = ? AND owner_uid = ?')
+    .get(contentId, ownerUid) as
+    | {
+        id: number;
+        channel_id: number;
+        title: string;
+        description: string;
+        hashtags_json: string;
+        rendered_path: string | null;
+        staged_video_url: string | null;
+        staged_storage_path: string | null;
+        approval_status: string;
+      }
+    | undefined;
+  if (!project) throw Object.assign(new Error('Content project not found.'), { status: 404 });
+
+  const channel = db
+    .prepare('SELECT * FROM channels WHERE id = ? AND owner_uid = ?')
+    .get(project.channel_id, ownerUid) as { id: number; platform: string } | undefined;
+  if (!channel || channel.platform !== 'instagram') {
+    throw Object.assign(new Error('This content draft is not assigned to an Instagram channel.'), { status: 422 });
+  }
+
+  const account = db
+    .prepare('SELECT * FROM platform_accounts WHERE channel_id = ? AND owner_uid = ?')
+    .get(channel.id, ownerUid) as
+    | { connected: number; account_type: string; granted_scopes: string }
+    | undefined;
+  if (!account || !account.connected) {
+    throw Object.assign(new Error('Connect an eligible Instagram professional account via OAuth first.'), { status: 409 });
+  }
+  if (account.account_type && !['BUSINESS', 'MEDIA_CREATOR'].includes(account.account_type)) {
+    throw Object.assign(new Error('Instagram Reel publishing requires a Business or Creator professional account.'), {
+      status: 403,
+    });
+  }
+
+  if (project.approval_status !== 'approved') {
+    throw Object.assign(new Error('Content must be approved before publishing.'), { status: 409 });
+  }
+  if (!project.rendered_path) {
+    throw Object.assign(new Error('Render a vertical MP4 video before publishing.'), { status: 409 });
+  }
+  const safeRenderedPath = resolveSafePath(EXPORTS_DIR, project.rendered_path);
+  if (!fs.existsSync(safeRenderedPath)) {
+    throw Object.assign(new Error('Rendered MP4 file does not exist on disk.'), { status: 409 });
+  }
+
+  const existingPost = db
+    .prepare('SELECT * FROM published_posts WHERE owner_uid = ? AND channel_id = ? AND content_id = ? AND platform = ?')
+    .get(ownerUid, channel.id, project.id, 'instagram') as
+    | { platform_post_id: string; platform_url: string }
+    | undefined;
+  if (existingPost) {
+    throw Object.assign(new Error(`Already published to Instagram (${existingPost.platform_post_id}).`), { status: 409 });
+  }
+
+  if (userSettings.simulation_mode === 1) {
+    addOwnerLog(
+      db,
+      ownerUid,
+      'publisher',
+      `Simulation mode active: Instagram Reel publish for content #${project.id} was blocked.`,
+      channel.id,
+    );
+    return {
+      status: 'simulation',
+      uploaded: false,
+      message: 'Simulation mode is enabled. No Reel container was created on Meta.',
+    };
+  }
+
+  const storageStatus = getMediaStorageStatus();
+  if (!storageStatus.ready) {
+    const missing = storageStatus.items.filter((i) => !i.configured).map((i) => i.key);
+    throw Object.assign(
+      new Error(`Instagram Reel publishing requires media storage (${missing.join(', ')}).`),
+      { status: 503 },
+    );
+  }
+
+  const usingDefaultBucket = storageStatus.provider === 'firebase_default' || storageStatus.provider === 'gemini_files';
+  if (usingDefaultBucket) {
+    if (!project.staged_video_url || !isValidDefaultBucketUrl(project.staged_video_url, ownerUid)) {
+      throw Object.assign(
+        new Error(
+          `Stage this rendered MP4 to your Firebase Default Bucket (${storageStatus.defaultBucket}) first so Meta receives a valid HTTPS video_url.`,
+        ),
+        { status: 409 },
+      );
+    }
+  }
+
+  if (!account.granted_scopes.includes('instagram_business_content_publishing')) {
+    throw Object.assign(
+      new Error('Missing approved instagram_business_content_publishing scope. Reconnect account or check Meta App Review.'),
+      { status: 403 },
+    );
+  }
+
+  if (!options.confirmLive) {
+    throw Object.assign(
+      new Error('Explicit user confirmation (confirm_live=true) is required before publishing an Instagram Reel.'),
+      { status: 400 },
+    );
+  }
+
+  const { accessToken, accountId: igUserId } = await ensureValidAccessToken(db, ownerUid, channel.id);
+  const now = nowIso();
+  const idempotencyKey = `ig:${ownerUid}:${channel.id}:${project.id}`;
+  const existingJob = db
+    .prepare('SELECT id, status, platform_container_id, platform_post_id FROM publishing_jobs WHERE idempotency_key = ?')
+    .get(idempotencyKey) as
+    | { id: number; status: string; platform_container_id: string | null; platform_post_id: string | null }
+    | undefined;
+
+  let jobId: number;
+  let containerId = existingJob?.platform_container_id || null;
+  if (existingJob?.status === 'published' && existingJob.platform_post_id) {
+    throw Object.assign(new Error(`Duplicate Reel publish blocked (${existingJob.platform_post_id}).`), { status: 409 });
+  } else if (existingJob) {
+    jobId = existingJob.id;
+    db.prepare('UPDATE publishing_jobs SET status = ?, stage = ?, error = NULL, attempts = attempts + 1, updated_at = ? WHERE id = ?').run(
+      'running',
+      'instagram_media_stage',
+      now,
+      jobId,
+    );
+  } else {
+    const resInsert = db
+      .prepare(
+        `INSERT INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, attempts, idempotency_key, created_at, updated_at)
+         VALUES (?, ?, ?, 'publish_instagram', 'running', 'instagram_media_stage', 10, 1, ?, ?, ?)`,
+      )
+      .run(ownerUid, channel.id, project.id, idempotencyKey, now, now);
+    jobId = Number(resInsert.lastInsertRowid);
+  }
+
+  let cleanupStorage: (() => Promise<void>) | null = null;
+  try {
+    const hashtags = (JSON.parse(project.hashtags_json || '[]') as string[]).slice(0, 20).join(' ');
+    const caption = (options.caption || `${project.title}\n\n${project.description}\n\n${hashtags}`).trim().slice(0, 2200);
+
+    if (!containerId) {
+      let videoUrl = '';
+      if (usingDefaultBucket && project.staged_video_url) {
+        appendJobEvent(db, jobId, ownerUid, `Using default bucket HTTPS URL (${storageStatus.defaultBucket})...`, 25);
+        videoUrl = project.staged_video_url;
+      } else {
+        appendJobEvent(db, jobId, ownerUid, 'Uploading rendered MP4 to short-lived HTTPS object storage...', 20);
+        const signed = await uploadAndSignVideoForMeta({
+          filePath: safeRenderedPath,
+          ownerUid,
+          channelId: channel.id,
+          contentId: project.id,
+        });
+        cleanupStorage = signed.cleanup;
+        videoUrl = signed.signedUrl;
+      }
+
+      appendJobEvent(db, jobId, ownerUid, 'Creating Meta Instagram Reel container...', 40);
+      const createRes = await fetchFn(
+        `https://graph.instagram.com/${config.metaApiVersion}/${encodeURIComponent(igUserId)}/media`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            media_type: 'REELS',
+            video_url: videoUrl,
+            caption,
+            share_to_feed: String(options.shareToFeed ?? true),
+            access_token: accessToken,
+          }),
+        },
+      );
+      const createJson = (await createRes.json().catch(() => ({}))) as { id?: string; error?: { message?: string } };
+      if (!createRes.ok || !createJson.id) {
+        throw new Error(createJson.error?.message || `Meta container creation failed (${createRes.status})`);
+      }
+      containerId = createJson.id;
+      db.prepare('UPDATE publishing_jobs SET platform_container_id = ?, stage = ?, updated_at = ? WHERE id = ?').run(
+        containerId,
+        'instagram_container_processing',
+        nowIso(),
+        jobId,
+      );
+    }
+
+    appendJobEvent(db, jobId, ownerUid, `Polling container ${containerId} processing status...`, 60);
+    let containerStatus = 'IN_PROGRESS';
+    for (let poll = 0; poll < 15; poll++) {
+      const statusRes = await fetchFn(
+        `https://graph.instagram.com/${config.metaApiVersion}/${encodeURIComponent(
+          containerId,
+        )}?fields=status_code,status&access_token=${encodeURIComponent(accessToken)}`,
+      );
+      const statusJson = (await statusRes.json().catch(() => ({}))) as {
+        status_code?: string;
+        status?: string;
+        error?: { message?: string };
+      };
+      if (!statusRes.ok) {
+        throw new Error(statusJson.error?.message || `Container status poll failed (${statusRes.status})`);
+      }
+      containerStatus = String(statusJson.status_code || statusJson.status || '').toUpperCase();
+      if (containerStatus === 'FINISHED') break;
+      if (containerStatus === 'ERROR' || containerStatus === 'EXPIRED') {
+        throw new Error(`Instagram media container ${containerStatus}: ${statusJson.status || 'processing failed'}`);
+      }
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+
+    if (containerStatus !== 'FINISHED') {
+      throw new Error(`Instagram container ${containerId} did not finish processing in time (last status: ${containerStatus}). Retry later without creating a new container.`);
+    }
+
+    appendJobEvent(db, jobId, ownerUid, 'Publishing Instagram Reel container...', 85);
+    const pubRes = await fetchFn(
+      `https://graph.instagram.com/${config.metaApiVersion}/${encodeURIComponent(igUserId)}/media_publish`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          creation_id: containerId,
+          access_token: accessToken,
+        }),
+      },
+    );
+    const pubJson = (await pubRes.json().catch(() => ({}))) as { id?: string; error?: { message?: string } };
+    if (!pubRes.ok || !pubJson.id) {
+      throw new Error(pubJson.error?.message || `Instagram media_publish failed (${pubRes.status})`);
+    }
+
+    let permalink = '';
+    try {
+      const linkRes = await fetchFn(
+        `https://graph.instagram.com/${config.metaApiVersion}/${encodeURIComponent(pubJson.id)}?fields=permalink&access_token=${encodeURIComponent(
+          accessToken,
+        )}`,
+      );
+      if (linkRes.ok) {
+        const linkJson = (await linkRes.json()) as { permalink?: string };
+        permalink = linkJson.permalink || '';
+      }
+    } catch {
+      // optional permalink
+    }
+
+    const doneAt = nowIso();
+    db.prepare(
+      `UPDATE publishing_jobs SET status = 'published', stage = 'completed', progress = 100, platform_post_id = ?, platform_url = ?, updated_at = ? WHERE id = ?`,
+    ).run(pubJson.id, permalink, doneAt, jobId);
+    db.prepare('UPDATE content_projects SET status = ?, updated_at = ? WHERE id = ?').run('published', doneAt, project.id);
+    db.prepare(
+      `INSERT INTO published_posts (owner_uid, channel_id, content_id, platform, platform_post_id, platform_url, privacy_status, published_at)
+       VALUES (?, ?, ?, 'instagram', ?, ?, 'public', ?)`,
+    ).run(ownerUid, channel.id, project.id, pubJson.id, permalink, doneAt);
+
+    appendJobEvent(db, jobId, ownerUid, `Published Instagram Reel (${pubJson.id})`, 100);
+    addOwnerLog(db, ownerUid, 'publisher', `Instagram Reel published: ${pubJson.id}`, channel.id);
+
+    return {
+      status: 'published',
+      uploaded: true,
+      media_id: pubJson.id,
+      container_id: containerId,
+      permalink,
+      job_id: jobId,
+    };
+  } catch (err) {
+    const msg = redactSecrets(err);
+    db.prepare('UPDATE publishing_jobs SET status = ?, error = ?, updated_at = ? WHERE id = ?').run(
+      'failed',
+      msg.slice(0, 800),
+      nowIso(),
+      jobId,
+    );
+    appendJobEvent(db, jobId, ownerUid, `Instagram publish error: ${msg}`);
+    addOwnerLog(db, ownerUid, 'publisher', `Instagram Reel publish failed: ${msg}`, channel.id, 'ERROR');
+    throw Object.assign(new Error(msg), { status: (err as { status?: number })?.status || 502 });
+  } finally {
+    if (cleanupStorage) await cleanupStorage();
+  }
+}
+
+export function createDeterministicIdempotencyKey(prefix: string): string {
+  return `${prefix}:${crypto.randomUUID()}`;
+}

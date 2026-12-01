@@ -1,16 +1,440 @@
-import React, { useEffect, useState } from 'react';
-import { Activity, AlertTriangle, ArrowUpRight, Bell, Clapperboard, FlaskConical, LayoutDashboard, LoaderCircle, Plus, Radio, RefreshCw, Settings, Sparkles } from 'lucide-react';
-import { api } from '../lib/api';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Activity,
+  AlertTriangle,
+  ArrowUpRight,
+  BarChart3,
+  CheckCircle2,
+  Clapperboard,
+  Download,
+  FlaskConical,
+  KeyRound,
+  LayoutDashboard,
+  LoaderCircle,
+  LogOut,
+  Mail,
+  Pause,
+  Play,
+  Plus,
+  Radio,
+  RefreshCw,
+  Send,
+  Settings,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  User,
+  UserPlus,
+  Video,
+  XCircle,
+} from 'lucide-react';
+import { api, fetchAuthenticatedBlobUrl, getFreshIdToken, setSessionExpiredHandler } from '../lib/api';
+import {
+  auth,
+  defaultStorageBucket,
+  deleteCurrentFirebaseAccount,
+  deleteFromDefaultBucket,
+  mapFirebaseAuthError,
+  reloadFirebaseUser,
+  resendVerificationEmail,
+  sendPasswordReset,
+  signInWithEmail,
+  signInWithGoogle,
+  signOutFirebase,
+  signUpWithEmail,
+  subscribeAuth,
+  syncUserProfile,
+  uploadVideoBlobToDefaultBucket,
+} from '../lib/firebase';
 
-const nav = [['Dashboard', LayoutDashboard], ['Channel Manager', Radio], ['Trending Topics', FlaskConical], ['Content Generator', Clapperboard], ['Settings', Settings]];
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-export default function Studio() {
+function checkPasswordRules(pw) {
+  return {
+    length: pw.length >= 8,
+    upper: /[A-Z]/.test(pw),
+    lower: /[a-z]/.test(pw),
+    number: /[0-9]/.test(pw),
+  };
+}
+
+class ErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+  static getDerivedStateFromError(error) {
+    return { hasError: true, message: error?.message || 'Unexpected studio error' };
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="auth-page">
+          <div className="auth-card">
+            <div className="error-banner">
+              <AlertTriangle size={17} />
+              <span>{this.state.message}</span>
+            </div>
+            <button
+              className="button primary wide"
+              onClick={() => this.setState({ hasError: false, message: '' })}
+            >
+              Reload workspace
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+export default function StudioApp() {
+  return (
+    <ErrorBoundary>
+      <StudioRoot />
+    </ErrorBoundary>
+  );
+}
+
+function StudioRoot() {
+  const [firebaseUser, setFirebaseUser] = useState(null);
+  const [verifiedMe, setVerifiedMe] = useState(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [sessionBanner, setSessionBanner] = useState('');
+
+  async function verifySessionWithBackend() {
+    if (!auth.currentUser) {
+      setVerifiedMe(null);
+      return;
+    }
+    try {
+      const me = await api('/auth/me');
+      setVerifiedMe(me);
+      setSessionBanner('');
+      if (auth.currentUser?.emailVerified) {
+        await syncUserProfile(auth.currentUser).catch(() => {});
+      }
+    } catch (err) {
+      setVerifiedMe(null);
+      setSessionBanner(err.message);
+    }
+  }
+
+  useEffect(() => {
+    setSessionExpiredHandler((msg) => {
+      setSessionBanner(msg);
+      setVerifiedMe(null);
+    });
+    const unsub = subscribeAuth(async (user) => {
+      setFirebaseUser(user);
+      if (user) {
+        await verifySessionWithBackend();
+      } else {
+        setVerifiedMe(null);
+      }
+      setAuthLoading(false);
+    });
+    return () => unsub();
+  }, []);
+
+  async function handleLogout() {
+    setVerifiedMe(null);
+    setSessionBanner('');
+    await signOutFirebase().catch(() => {});
+  }
+
+  if (authLoading) {
+    return (
+      <div className="auth-page">
+        <div className="loading">
+          <LoaderCircle className="spin" /> Verifying Firebase session…
+        </div>
+      </div>
+    );
+  }
+
+  if (!firebaseUser) {
+    return <AuthScreen sessionBanner={sessionBanner} onSignedIn={verifySessionWithBackend} />;
+  }
+
+  return (
+    <StudioWorkspace
+      firebaseUser={firebaseUser}
+      verifiedMe={verifiedMe}
+      sessionBanner={sessionBanner}
+      onRefreshAuth={verifySessionWithBackend}
+      onLogout={handleLogout}
+    />
+  );
+}
+
+function AuthScreen({ sessionBanner, onSignedIn }) {
+  const [mode, setMode] = useState('login'); // 'login' | 'signup' | 'reset'
+  const [name, setName] = useState('');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [touched, setTouched] = useState({});
+  const [error, setError] = useState('');
+  const [info, setInfo] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const pwRules = checkPasswordRules(password);
+  const passwordValid = pwRules.length && pwRules.upper && pwRules.lower && pwRules.number;
+
+  const errors = {};
+  if (mode === 'signup' && name.trim().length < 2) {
+    errors.name = 'Display name must be at least 2 characters';
+  }
+  if (!EMAIL_RE.test(email.trim())) {
+    errors.email = 'Enter a valid email address';
+  }
+  if (mode === 'login' && !password) {
+    errors.password = 'Password is required';
+  }
+  if (mode === 'signup') {
+    if (!passwordValid) errors.password = 'Password must meet all requirements below';
+    if (confirmPassword !== password) errors.confirmPassword = 'Passwords do not match';
+  }
+
+  async function handleSubmit(e) {
+    e.preventDefault();
+    setTouched({ name: true, email: true, password: true, confirmPassword: true });
+    setError('');
+    setInfo('');
+    if (Object.keys(errors).length > 0) return;
+
+    setBusy(true);
+    try {
+      if (mode === 'signup') {
+        await signUpWithEmail(name, email, password);
+        setInfo('Account created and verification email sent. Check your inbox.');
+        await onSignedIn();
+      } else if (mode === 'reset') {
+        await sendPasswordReset(email);
+        setInfo('Password reset email sent. Follow the link in your inbox, then sign in.');
+      } else {
+        await signInWithEmail(email, password);
+        await onSignedIn();
+      }
+    } catch (err) {
+      setError(mapFirebaseAuthError(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleGoogle() {
+    setError('');
+    setInfo('');
+    setBusy(true);
+    try {
+      await signInWithGoogle();
+      await onSignedIn();
+    } catch (err) {
+      setError(mapFirebaseAuthError(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="auth-page">
+      <div className="auth-card">
+        <div className="auth-brand">
+          <div className="brand-mark text-white">
+            <Sparkles size={19} />
+          </div>
+          <div>
+            <b>
+              CONTENT<span>OS</span>
+            </b>
+            <small>UNIVERSAL AI CONTENT STUDIO</small>
+          </div>
+        </div>
+
+        <div className="auth-tabs">
+          <button
+            type="button"
+            className={`auth-tab ${mode === 'login' ? 'active' : ''}`}
+            onClick={() => {
+              setMode('login');
+              setError('');
+              setInfo('');
+              setTouched({});
+            }}
+          >
+            Sign In
+          </button>
+          <button
+            type="button"
+            className={`auth-tab ${mode === 'signup' ? 'active' : ''}`}
+            onClick={() => {
+              setMode('signup');
+              setError('');
+              setInfo('');
+              setTouched({});
+            }}
+          >
+            Sign Up
+          </button>
+          <button
+            type="button"
+            className={`auth-tab ${mode === 'reset' ? 'active' : ''}`}
+            onClick={() => {
+              setMode('reset');
+              setError('');
+              setInfo('');
+              setTouched({});
+            }}
+          >
+            Reset Password
+          </button>
+        </div>
+
+        {sessionBanner && (
+          <div className="error-banner">
+            <AlertTriangle size={16} />
+            <span>{sessionBanner}</span>
+          </div>
+        )}
+        {error && (
+          <div className="error-banner">
+            <AlertTriangle size={16} />
+            <span>{error}</span>
+          </div>
+        )}
+        {info && (
+          <div className="callout" style={{ marginBottom: 12 }}>
+            <CheckCircle2 size={16} />
+            <span>{info}</span>
+          </div>
+        )}
+
+        <form className="auth-form" onSubmit={handleSubmit} noValidate>
+          {mode === 'signup' && (
+            <label className="auth-field">
+              Creator name
+              <input
+                type="text"
+                value={name}
+                className={touched.name && errors.name ? 'invalid' : ''}
+                onBlur={() => setTouched((t) => ({ ...t, name: true }))}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="Your studio name"
+              />
+              {touched.name && errors.name && <span className="field-error">{errors.name}</span>}
+            </label>
+          )}
+
+          <label className="auth-field">
+            Email address
+            <input
+              type="email"
+              value={email}
+              className={touched.email && errors.email ? 'invalid' : ''}
+              onBlur={() => setTouched((t) => ({ ...t, email: true }))}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="creator@example.com"
+            />
+            {touched.email && errors.email && <span className="field-error">{errors.email}</span>}
+          </label>
+
+          {mode !== 'reset' && (
+            <label className="auth-field">
+              Password
+              <input
+                type="password"
+                value={password}
+                className={touched.password && errors.password ? 'invalid' : ''}
+                onBlur={() => setTouched((t) => ({ ...t, password: true }))}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="••••••••"
+              />
+              {touched.password && errors.password && <span className="field-error">{errors.password}</span>}
+            </label>
+          )}
+
+          {mode === 'signup' && (
+            <>
+              <div className="pw-rules">
+                <span className={pwRules.length ? 'ok' : ''}>• 8+ characters</span>
+                <span className={pwRules.upper ? 'ok' : ''}>• 1 uppercase (A-Z)</span>
+                <span className={pwRules.lower ? 'ok' : ''}>• 1 lowercase (a-z)</span>
+                <span className={pwRules.number ? 'ok' : ''}>• 1 number (0-9)</span>
+              </div>
+              <label className="auth-field">
+                Confirm password
+                <input
+                  type="password"
+                  value={confirmPassword}
+                  className={touched.confirmPassword && errors.confirmPassword ? 'invalid' : ''}
+                  onBlur={() => setTouched((t) => ({ ...t, confirmPassword: true }))}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="Re-enter password"
+                />
+                {touched.confirmPassword && errors.confirmPassword && (
+                  <span className="field-error">{errors.confirmPassword}</span>
+                )}
+              </label>
+            </>
+          )}
+
+          <button className="button primary wide" disabled={busy}>
+            {busy ? (
+              <LoaderCircle size={15} className="spin" />
+            ) : mode === 'signup' ? (
+              <UserPlus size={15} />
+            ) : mode === 'reset' ? (
+              <Mail size={15} />
+            ) : (
+              <KeyRound size={15} />
+            )}
+            {mode === 'signup'
+              ? 'Create Account'
+              : mode === 'reset'
+                ? 'Send Reset Link'
+                : 'Sign In'}
+          </button>
+        </form>
+
+        <div className="auth-divider">OR SIGN IN WITH GOOGLE</div>
+
+        <button type="button" className="google-btn" disabled={busy} onClick={handleGoogle}>
+          <ShieldCheck size={15} color="#7952fa" />
+          Continue with Google (Firebase Auth)
+        </button>
+
+        <p className="auth-note">
+          Firebase Authentication secures your workspace account only. YouTube and Instagram channels connect separately via OAuth inside Channel Manager.
+        </p>
+      </div>
+    </div>
+  );
+}
+
+function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAuth, onLogout }) {
+  const nav = [
+    ['Dashboard', LayoutDashboard],
+    ['Channel Manager', Radio],
+    ['Research & Review', FlaskConical],
+    ['Content & Media', Clapperboard],
+    ['Publishing & Queue', Send],
+    ['Analytics', BarChart3],
+    ['Profile', User],
+    ['Settings', Settings],
+  ];
+
   const [page, setPage] = useState('Dashboard');
   const [channels, setChannels] = useState([]);
   const [niches, setNiches] = useState([]);
   const [trends, setTrends] = useState([]);
   const [drafts, setDrafts] = useState([]);
+  const [assets, setAssets] = useState([]);
   const [jobs, setJobs] = useState([]);
+  const [published, setPublished] = useState([]);
+  const [logs, setLogs] = useState([]);
   const [dashboard, setDashboard] = useState(null);
   const [settings, setSettings] = useState({});
   const [error, setError] = useState('');
@@ -19,71 +443,1853 @@ export default function Studio() {
 
   async function load() {
     try {
-      const [d, c, n, t, p, j, s] = await Promise.all([
-        api('/dashboard'), api('/channels'), api('/niches'), api('/trends'), api('/content'), api('/jobs'), api('/settings'),
+      const [d, c, n, t, p, a, j, pub, l, s] = await Promise.all([
+        api('/dashboard'),
+        api('/channels'),
+        api('/niches'),
+        api('/trends'),
+        api('/content'),
+        api('/assets'),
+        api('/jobs'),
+        api('/published'),
+        api('/logs'),
+        api('/settings'),
       ]);
-      setDashboard(d); setChannels(c); setNiches(n); setTrends(t); setDrafts(p); setJobs(j); setSettings(s); setError('');
-    } catch (e) { setError(e.message); }
+      setDashboard(d);
+      setChannels(c);
+      setNiches(n);
+      setTrends(t);
+      setDrafts(p);
+      setAssets(a);
+      setJobs(j);
+      setPublished(pub);
+      setLogs(l);
+      setSettings(s);
+      setError('');
+    } catch (e) {
+      setError(e.message);
+    }
   }
-  useEffect(() => { load(); const timer = setInterval(load, 12000); return () => clearInterval(timer); }, []);
+
+  useEffect(() => {
+    load();
+    const timer = setInterval(load, 15000);
+    return () => clearInterval(timer);
+  }, []);
+
   async function act(fn, message) {
-    setBusy(true); setError('');
-    try { await fn(); setNotice(message); setTimeout(() => setNotice(''), 3000); await load(); }
-    catch (e) { setError(e.message); }
-    finally { setBusy(false); }
+    setBusy(true);
+    setError('');
+    try {
+      const result = await fn();
+      if (message) {
+        setNotice(message);
+        setTimeout(() => setNotice(''), 3500);
+      }
+      await load();
+      return result;
+    } catch (e) {
+      setError(e.message);
+      return null;
+    } finally {
+      setBusy(false);
+    }
   }
 
-  return <div className="app-shell">
-    <aside className="sidebar"><div className="brand"><div className="brand-mark text-white"><Sparkles size={19}/></div><div><b>CONTENT<span>OS</span></b><small>AI STUDIO</small></div></div>
-      <div className="workspace"><div className="workspace-icon">U</div><div><b>My workspace</b><small>{channels.length} channel profiles</small></div></div>
-      <div className="nav-label">WORKSPACE</div><nav>{nav.map(([label, Icon]) => <button key={label} className={`nav-item ${page === label ? 'selected' : ''}`} onClick={() => setPage(label)}><Icon size={17}/><span>{label}</span></button>)}</nav>
-      <div className="sidebar-bottom"><div className="plan-card"><div className="plan-line"><span className="live-dot"/> LOCAL ENGINE</div><p>Simulation is <b>ON</b>. Public publishing requires account authorization.</p></div><div className="profile"><div className="avatar">U</div><div><b>Workspace owner</b><small>Local instance</small></div></div></div>
-    </aside>
-    <main className="main"><header className="topbar"><div className="crumb"><span>Workspace</span><b>/</b><strong>{page}</strong></div><div className="top-actions"><div className="health"><span className={`live-dot ${error?'offline':''}`}/>{error?'Backend unavailable':dashboard?'System operational':'Connecting…'}</div><button className="icon-btn"><Bell size={18}/></button><div className="top-avatar">U</div></div></header>
-      <div className="page-content"><div className="page-heading"><div><div className="eyebrow"><span className="eyebrow-line"/> CREATOR WORKSPACE</div><h1>{page === 'Dashboard' ? 'Your content engine, at a glance.' : page}</h1><p>Manage independent channels and review the studio pipeline.</p></div><button className="button secondary" onClick={() => act(load, 'Workspace refreshed')}><RefreshCw size={15}/> Refresh</button></div>
-        {error && <div className="error-banner"><AlertTriangle size={17}/>{error}</div>}{notice && <div className="toast">{notice}</div>}{!dashboard && !error && <div className="loading"><LoaderCircle className="spin"/> Connecting to local studio…</div>}
-        {page === 'Dashboard' && <Dashboard data={dashboard} channels={channels} trends={trends} jobs={jobs} onNavigate={setPage}/>}
-        {page === 'Channel Manager' && <ChannelManager channels={channels} niches={niches} act={act} busy={busy}/>}
-        {page === 'Trending Topics' && <TrendManager trends={trends} niches={niches} act={act} busy={busy}/>}
-        {page === 'Content Generator' && <ContentManager channels={channels} drafts={drafts} act={act} busy={busy}/>}
-        {page === 'Settings' && <section className="panel coming-main"><h2>Local settings</h2><p>Simulation: {settings.simulation_mode ? 'Enabled' : 'Disabled'} · Timezone: {settings.timezone} · Model: {settings.ollama_model}</p><p>Provider credentials are configured server-side in the project .env file.</p></section>}
-        <footer><span>UNIVERSAL AI CONTENT STUDIO <b>·</b> LOCAL FIRST</span><span>Simulation mode {settings.simulation_mode ? 'enabled' : 'disabled'} <i className="live-dot"/></span></footer>
+  const emailVerified = Boolean(verifiedMe?.email_verified ?? firebaseUser?.emailVerified);
+  const avatarLetter = (firebaseUser?.displayName || firebaseUser?.email || 'U').charAt(0).toUpperCase();
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <div className="brand-mark text-white">
+            <Sparkles size={19} />
+          </div>
+          <div>
+            <b>
+              CONTENT<span>OS</span>
+            </b>
+            <small>CREATOR STUDIO</small>
+          </div>
+        </div>
+        <div className="workspace">
+          <div className="workspace-icon">{avatarLetter}</div>
+          <div>
+            <b>{firebaseUser.displayName || 'Creator Workspace'}</b>
+            <small>{channels.length} isolated channel(s)</small>
+          </div>
+        </div>
+        <div className="nav-label">WORKSPACE</div>
+        <nav>
+          {nav.map(([label, Icon]) => (
+            <button
+              key={label}
+              className={`nav-item ${page === label ? 'selected' : ''}`}
+              onClick={() => setPage(label)}
+            >
+              <Icon size={17} />
+              <span>{label}</span>
+            </button>
+          ))}
+        </nav>
+        <div className="sidebar-bottom">
+          <div className="plan-card">
+            <div className="plan-line">
+              <span className={`live-dot ${settings.simulation_mode ? '' : 'offline'}`} /> SAFETY STATE
+            </div>
+            <p>
+              Simulation: <b>{settings.simulation_mode ? 'ON' : 'OFF'}</b> · Automation:{' '}
+              <b>{settings.automation_enabled ? 'ON' : 'OFF'}</b>
+            </p>
+          </div>
+          <div className="profile">
+            <div className="avatar">{avatarLetter}</div>
+            <div>
+              <b>{firebaseUser.email}</b>
+              <small>
+                <span className={`role-tag ${emailVerified ? 'verified' : 'unverified'}`}>
+                  {emailVerified ? 'Verified' : 'Unverified'}
+                </span>
+              </small>
+            </div>
+            <button className="logout-btn" onClick={onLogout} title="Sign out">
+              <LogOut size={12} /> Exit
+            </button>
+          </div>
+        </div>
+      </aside>
+      <main className="main">
+        <header className="topbar">
+          <div className="crumb">
+            <span>Workspace</span>
+            <b>/</b>
+            <strong>{page}</strong>
+          </div>
+          <div className="top-actions">
+            <div className="health">
+              <span className={`live-dot ${error ? 'offline' : ''}`} />
+              {error ? 'Attention needed' : dashboard ? 'Isolated SQLite + Firebase Auth' : 'Connecting…'}
+            </div>
+            <div className="top-avatar">{avatarLetter}</div>
+          </div>
+        </header>
+        <div className="page-content">
+          {!emailVerified && (
+            <div className="callout" style={{ marginBottom: 14, justifyContent: 'space-between', alignItems: 'center' }}>
+              <span>
+                Your email address ({firebaseUser.email}) is not yet verified. Verify it to unlock full security workflows.
+              </span>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button
+                  className="button secondary"
+                  onClick={() =>
+                    act(async () => {
+                      await resendVerificationEmail();
+                    }, 'Verification email resent')
+                  }
+                >
+                  Resend email
+                </button>
+                <button
+                  className="button primary"
+                  onClick={async () => {
+                    await reloadFirebaseUser();
+                    await onRefreshAuth();
+                    await load();
+                  }}
+                >
+                  I verified — refresh
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="page-heading">
+            <div>
+              <div className="eyebrow">
+                <span className="eyebrow-line" /> OWNER-ISOLATED STUDIO
+              </div>
+              <h1>{page === 'Dashboard' ? 'Creator pipeline overview' : page}</h1>
+              <p>Every channel, source, draft, video, and OAuth token is scoped strictly to your Firebase UID.</p>
+            </div>
+            <button className="button secondary" onClick={() => act(load, 'Workspace refreshed')}>
+              <RefreshCw size={15} /> Refresh
+            </button>
+          </div>
+
+          {sessionBanner && (
+            <div className="error-banner">
+              <AlertTriangle size={17} />
+              <span>{sessionBanner}</span>
+            </div>
+          )}
+          {error && (
+            <div className="error-banner">
+              <AlertTriangle size={17} />
+              <span>{error}</span>
+            </div>
+          )}
+          {notice && <div className="toast">{notice}</div>}
+
+          {page === 'Dashboard' && (
+            <Dashboard
+              data={dashboard}
+              channels={channels}
+              trends={trends}
+              jobs={jobs}
+              onNavigate={setPage}
+            />
+          )}
+          {page === 'Channel Manager' && (
+            <ChannelManager channels={channels} niches={niches} settings={settings} act={act} busy={busy} setError={setError} setNotice={setNotice} load={load} />
+          )}
+          {page === 'Research & Review' && (
+            <TrendManager trends={trends} niches={niches} channels={channels} act={act} busy={busy} onDraftFromTrend={() => setPage('Content & Media')} />
+          )}
+          {page === 'Content & Media' && (
+            <ContentAndMediaManager
+              channels={channels}
+              trends={trends}
+              drafts={drafts}
+              assets={assets}
+              settings={settings}
+              firebaseUser={firebaseUser}
+              act={act}
+              busy={busy}
+              setError={setError}
+            />
+          )}
+          {page === 'Publishing & Queue' && (
+            <PublishingAndQueue
+              channels={channels}
+              drafts={drafts}
+              jobs={jobs}
+              published={published}
+              logs={logs}
+              dashboard={dashboard}
+              settings={settings}
+              firebaseUser={firebaseUser}
+              act={act}
+              busy={busy}
+            />
+          )}
+          {page === 'Analytics' && <AnalyticsPage channels={channels} />}
+          {page === 'Profile' && (
+            <ProfilePage
+              firebaseUser={firebaseUser}
+              verifiedMe={verifiedMe}
+              onRefreshAuth={onRefreshAuth}
+              onLogout={onLogout}
+              act={act}
+            />
+          )}
+          {page === 'Settings' && <SettingsPage settings={settings} act={act} busy={busy} />}
+
+          <footer>
+            <span>
+              UNIVERSAL AI CONTENT STUDIO <b>·</b> SQLITE + FIREBASE AUTH
+            </span>
+            <span>
+              Simulation {settings.simulation_mode ? 'enabled' : 'disabled'} · Automation{' '}
+              {settings.automation_enabled ? 'enabled' : 'off'} <i className="live-dot" />
+            </span>
+          </footer>
+        </div>
+      </main>
+    </div>
+  );
+}
+
+function Dashboard({ data, channels, trends, jobs, onNavigate }) {
+  const metrics = [
+    ['Channel profiles', data?.total_channels ?? 0, Radio],
+    ['Connected OAuth', data?.connected_channels ?? 0, ShieldCheck],
+    ['Approved drafts', data?.approved_drafts ?? 0, CheckCircle2],
+    ['Published today', data?.published_today ?? 0, ArrowUpRight],
+  ];
+  return (
+    <>
+      <div className="hero-strip">
+        <div className="hero-copy">
+          <div className="hero-icon">
+            <Sparkles size={20} />
+          </div>
+          <div>
+            <div className="hero-title">
+              Simulation-first publishing workspace <span className="hero-pill">SAFE BY DEFAULT</span>
+            </div>
+            <p>
+              Pending review drafts: <b>{data?.pending_review_drafts ?? 0}</b> · Queued/running jobs:{' '}
+              <b>{data?.pending_jobs ?? 0}</b> · Failed jobs: <b>{data?.failed_jobs ?? 0}</b>
+            </p>
+          </div>
+        </div>
+        <button className="button white" onClick={() => onNavigate('Content & Media')}>
+          <Plus size={16} /> New draft
+        </button>
       </div>
-    </main>
-  </div>;
+      <div className="stats-grid">
+        {metrics.map(([name, value, Icon]) => (
+          <div className="stat-card" key={name}>
+            <div className="stat-top">
+              <span>{name}</span>
+              <div className="stat-icon purple">
+                <Icon size={16} />
+              </div>
+            </div>
+            <div className="stat-value">{value}</div>
+            <div className="stat-sub">
+              <span className="muted-dot" /> Confirmed local/API state only
+            </div>
+          </div>
+        ))}
+      </div>
+      <div className="dashboard-grid">
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <h2>Your channels</h2>
+              <p>Separate YouTube & Instagram profiles</p>
+            </div>
+            <button className="text-button" onClick={() => onNavigate('Channel Manager')}>
+              Manage <ArrowUpRight size={14} />
+            </button>
+          </div>
+          {channels.length ? (
+            <div className="channel-list">
+              {channels.map((c) => (
+                <div className="channel-row" key={c.id}>
+                  <div className={`channel-logo ${c.platform}`}>{c.platform === 'youtube' ? '▶' : '◎'}</div>
+                  <div className="channel-info">
+                    <b>{c.name}</b>
+                    <small>
+                      {c.platform} · {c.connected ? `OAuth: ${c.account_label}` : 'OAuth not connected'}
+                    </small>
+                  </div>
+                  <span className={`badge ${c.connected ? 'active' : 'paused'}`}>
+                    {c.connected ? 'Connected' : 'Disconnected'}
+                  </span>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <Empty
+              icon={Radio}
+              title="No channel profiles"
+              body="Create separate YouTube and Instagram channel profiles."
+              action={() => onNavigate('Channel Manager')}
+            />
+          )}
+        </section>
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <h2>Recent source discoveries</h2>
+              <p>Source-linked RSS items</p>
+            </div>
+            <button className="text-button" onClick={() => onNavigate('Research & Review')}>
+              Review <ArrowUpRight size={14} />
+            </button>
+          </div>
+          {trends.length ? (
+            trends.slice(0, 5).map((t) => (
+              <div className="trend-row" key={t.id}>
+                <span className="trend-rank">•</span>
+                <div>
+                  <b>{t.source_title || t.topic}</b>
+                  <small>
+                    {t.publisher} · {t.verified ? 'Verified' : 'Unverified'} · {t.review_status}
+                  </small>
+                </div>
+              </div>
+            ))
+          ) : (
+            <Empty
+              icon={FlaskConical}
+              title="No sources discovered"
+              body="Fetch an RSS/Atom feed in Research & Review."
+              action={() => onNavigate('Research & Review')}
+            />
+          )}
+        </section>
+      </div>
+      <section className="panel queue-panel">
+        <div className="panel-header">
+          <div>
+            <h2>Persistent job history</h2>
+            <p>Survives restarts with recovery & retry</p>
+          </div>
+          <button className="text-button" onClick={() => onNavigate('Publishing & Queue')}>
+            Open Queue <ArrowUpRight size={14} />
+          </button>
+        </div>
+        {jobs.length ? (
+          jobs.slice(0, 5).map((j) => (
+            <div className="job-row" key={j.id}>
+              <div className={`job-icon ${j.status}`}>
+                <Activity size={14} />
+              </div>
+              <div className="job-info">
+                <b>
+                  Job #{j.id} · {j.job_type}
+                </b>
+                <small>
+                  {j.stage} · {j.progress}% · {new Date(j.created_at).toLocaleString()}
+                  {j.error ? ` · ${j.error}` : ''}
+                </small>
+              </div>
+              <span className={`job-status ${j.status}`}>{j.status}</span>
+            </div>
+          ))
+        ) : (
+          <p className="muted">No render or publish jobs queued yet.</p>
+        )}
+      </section>
+    </>
+  );
 }
 
-function Dashboard({data, channels, trends, jobs, onNavigate}) {
-  const metrics = [['Connected channels', data?.total_channels || 0, Radio], ['Drafts generated', data?.generated_today || 0, Clapperboard], ['Queued jobs', data?.pending_jobs || 0, Activity], ['Published today', data?.published_today || 0, ArrowUpRight]];
-  return <><div className="hero-strip"><div className="hero-copy"><div className="hero-icon"><Sparkles size={20}/></div><div><div className="hero-title">Your studio is ready to create <span className="hero-pill">SIMULATION</span></div><p>Draft generation is active. Live publishing is not enabled.</p></div></div><button className="button white" onClick={() => onNavigate('Content Generator')}><Plus size={16}/> New content</button></div>
-    <div className="stats-grid">{metrics.map(([name, value, Icon]) => <div className="stat-card" key={name}><div className="stat-top"><span>{name}</span><div className="stat-icon purple"><Icon size={16}/></div></div><div className="stat-value">{value}</div><div className="stat-sub"><span className="muted-dot"/> Platform-confirmed data only</div></div>)}</div>
-    <div className="dashboard-grid"><section className="panel"><div className="panel-header"><div><h2>Your channels</h2><p>Independent content pipelines</p></div><button className="text-button" onClick={() => onNavigate('Channel Manager')}>Manage <ArrowUpRight size={14}/></button></div>
-      {channels.length ? <div className="channel-list">{channels.map(c => <div className="channel-row" key={c.id}><div className={`channel-logo ${c.platform}`}>{c.platform === 'youtube' ? '▶' : '◎'}</div><div className="channel-info"><b>{c.name}</b><small>{c.platform} · {c.language} · {c.posts_per_day}/day</small></div><span className="badge active">Active</span></div>)}</div> : <Empty icon={Radio} title="No channel profiles" body="Add a channel profile and choose its niche." action={() => onNavigate('Channel Manager')}/>}</section>
-      <section className="panel"><div className="panel-header"><div><h2>Recent topics</h2><p>Source-linked discoveries</p></div><button className="text-button" onClick={() => onNavigate('Trending Topics')}>Explore <ArrowUpRight size={14}/></button></div>
-        {trends.length ? trends.slice(0, 5).map(t => <div className="trend-row" key={t.id}><span className="trend-rank">•</span><div><b>{t.topic}</b><small>{t.source_name}</small></div><span className="score">{Math.round(t.trend_score * 100)}</span></div>) : <Empty icon={FlaskConical} title="No topics discovered" body="Refresh a niche feed to collect recent topics." action={() => onNavigate('Trending Topics')}/>}</section></div>
-    <section className="panel queue-panel"><div className="panel-header"><div><h2>Pipeline activity</h2><p>Persistent jobs across channels</p></div></div>{jobs.length ? jobs.slice(0, 5).map(j => <div className="job-row" key={j.id}><div className={`job-icon ${j.status}`}><Activity size={14}/></div><div className="job-info"><b>Content job #{j.id}</b><small>{j.stage.replaceAll('_', ' ')} · {new Date(j.created_at).toLocaleString()}</small></div><span className={`job-status ${j.status}`}>{j.status}</span></div>) : <p className="muted">Queue is empty. New drafts show here as they are created.</p>}</section>
-  </>;
+function Empty({ icon: Icon, title, body, action }) {
+  return (
+    <div className="empty">
+      <div className="empty-icon">
+        <Icon size={19} />
+      </div>
+      <b>{title}</b>
+      <p>{body}</p>
+      {action && (
+        <button className="text-button" onClick={action}>
+          Open module <ArrowUpRight size={14} />
+        </button>
+      )}
+    </div>
+  );
 }
 
-function Empty({icon: Icon, title, body, action}) { return <div className="empty"><div className="empty-icon"><Icon size={19}/></div><b>{title}</b><p>{body}</p>{action && <button className="text-button" onClick={action}>Open module <ArrowUpRight size={14}/></button>}</div>; }
-
-function ChannelManager({channels, niches, act, busy}) {
-  const [name, setName] = useState(''); const [platform, setPlatform] = useState('youtube'); const [niche, setNiche] = useState(''); const [language, setLanguage] = useState('English');
-  useEffect(() => { if (niches.length && !niche) setNiche(String(niches.find(n => n.name === 'Technology')?.id || niches[0].id)); }, [niches, niche]);
-  async function submit(e) { e.preventDefault(); await act(() => api('/channels', {method:'POST', body:JSON.stringify({name, platform, niche_id:Number(niche), language})}), 'Channel profile added'); setName(''); }
-  return <><form className="panel form-panel" onSubmit={submit}><div className="form-title"><div><h2>Add a channel profile</h2><p>Each channel keeps its own niche and publishing preferences.</p></div></div><div className="form-grid"><label>Channel name<input value={name} onChange={e=>setName(e.target.value)} required placeholder="e.g. Everyday Tech"/></label><label>Platform<select value={platform} onChange={e=>setPlatform(e.target.value)}><option value="youtube">YouTube</option><option value="instagram">Instagram</option></select></label><label>Niche<select value={niche} onChange={e=>setNiche(e.target.value)}>{niches.map(n=><option key={n.id} value={n.id}>{n.name}{n.sensitivity==='high'?' · stronger review':''}</option>)}</select></label><label>Language<select value={language} onChange={e=>setLanguage(e.target.value)}>{['English','Hindi','Hinglish'].map(x=><option key={x}>{x}</option>)}</select></label></div><div className="form-bottom"><span>Profiles start in manual mode. Platform OAuth connection is separate.</span><button className="button primary" disabled={busy || !name || !niche}><Plus size={15}/> Add profile</button></div></form>
-    <div className="channels-grid">{channels.map(c => <article className="channel-card" key={c.id}><div className="channel-card-top"><div className={`channel-logo large ${c.platform}`}>{c.platform==='youtube'?'▶':'◎'}</div><span className={`badge ${c.external_id?'active':'paused'}`}>{c.external_id?'Connected':'Not connected'}</span></div><div className="channel-card-name"><h3>{c.name}</h3></div><div className="channel-platform">{c.platform} · {niches.find(n=>n.id===c.niche_id)?.name || 'Custom niche'} · {c.language}</div><div className="channel-divider"/><div className="channel-kpis"><div><small>DAILY GOAL</small><b>{c.posts_per_day} posts</b></div><div><small>TIMEZONE</small><b>{c.timezone}</b></div><div><small>STATUS</small><b>Manual</b></div></div><button className="channel-manage" onClick={()=>{window.location.href=`http://127.0.0.1:8000/api/oauth/${c.platform}/start?channel_id=${c.id}`}}>Connect / refresh account <ArrowUpRight size={14}/></button></article>)}</div>
-  </>;
-}
-
-function TrendManager({trends, niches, act, busy}) {
+function ChannelManager({ channels, niches, settings, act, busy, setError, setNotice, load }) {
+  const [name, setName] = useState('');
+  const [platform, setPlatform] = useState('youtube');
   const [niche, setNiche] = useState('');
-  return <><section className="panel trend-tools"><div><h2>Source-based discovery</h2><p>RSS sources only. Relevance values are estimates, not live search statistics.</p></div><div className="trend-controls"><select value={niche} onChange={e=>setNiche(e.target.value)}><option value="">Choose niche</option>{niches.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select><button className="button primary" disabled={!niche || busy} onClick={()=>act(()=>api(`/trends/discover/${niche}`,{method:'POST'}),'Discovery finished')}><RefreshCw size={15}/> Refresh</button></div></section><section className="panel trend-table">{trends.length ? trends.map(t=><div className="trend-row" key={t.id}><span className="trend-rank">•</span><div><b>{t.topic}</b><small>{t.summary || t.source_name}</small></div><a className="source-link" href={t.source_url} target="_blank" rel="noreferrer">Source <ArrowUpRight size={12}/></a></div>) : <Empty icon={FlaskConical} title="No topics collected" body="RSS discovery currently includes starter feeds for technology, science, and gaming."/>}</section></>;
+  const [language, setLanguage] = useState('English');
+  const [timezone, setTimezone] = useState('Asia/Kolkata');
+  const [windowStart, setWindowStart] = useState('09:00');
+  const [windowEnd, setWindowEnd] = useState('21:00');
+  const [postsPerDay, setPostsPerDay] = useState(1);
+
+  useEffect(() => {
+    if (niches.length && !niche) {
+      setNiche(String(niches.find((n) => n.name === 'Technology')?.id || niches[0].id));
+    }
+  }, [niches, niche]);
+
+  useEffect(() => {
+    const onMessage = (event) => {
+      if (
+        !event.origin.endsWith('.run.app') &&
+        !event.origin.endsWith('.ai.studio') &&
+        !event.origin.includes('localhost') &&
+        !event.origin.includes('127.0.0.1')
+      ) {
+        return;
+      }
+      if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
+        setNotice(event.data.message || 'OAuth account connected');
+        load();
+      } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
+        setError(event.data.message || 'OAuth authorization failed');
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, []);
+
+  async function submit(e) {
+    e.preventDefault();
+    await act(
+      () =>
+        api('/channels', {
+          method: 'POST',
+          body: JSON.stringify({
+            name,
+            platform,
+            niche_id: Number(niche),
+            language,
+            timezone,
+            publish_window_start: windowStart,
+            publish_window_end: windowEnd,
+            posts_per_day: Number(postsPerDay),
+          }),
+        }),
+      'Channel profile added',
+    );
+    setName('');
+  }
+
+  async function startOAuthPopup(channel) {
+    setError('');
+    try {
+      const origin = encodeURIComponent(window.location.origin);
+      const data = await api(`/oauth/${channel.platform}/start?channel_id=${channel.id}&origin=${origin}`);
+      const popup = window.open(data.auth_url, `${channel.platform}_oauth`, 'width=600,height=720');
+      if (!popup) {
+        setError('Browser blocked the OAuth popup window. Allow popups for this site and try again.');
+      }
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  return (
+    <>
+      <div className="callout" style={{ marginBottom: 14 }}>
+        <AlertTriangle size={16} />
+        <span>
+          OAuth only — never enter YouTube or Instagram passwords. Instagram Reel publishing requires an eligible{' '}
+          <b>Professional (Creator or Business)</b> Instagram account and approved Meta permissions (
+          <code>instagram_business_basic</code>, <code>instagram_business_content_publishing</code>).
+        </span>
+      </div>
+
+      <form className="panel form-panel" onSubmit={submit}>
+        <div className="form-title">
+          <div>
+            <h2>Add a channel profile</h2>
+            <p>Each profile isolates niche, language, timezone window, and OAuth credentials.</p>
+          </div>
+        </div>
+        <div className="form-grid">
+          <label>
+            Channel name
+            <input value={name} onChange={(e) => setName(e.target.value)} required placeholder="e.g. Everyday Tech Shorts" />
+          </label>
+          <label>
+            Platform
+            <select value={platform} onChange={(e) => setPlatform(e.target.value)}>
+              <option value="youtube">YouTube</option>
+              <option value="instagram">Instagram Professional</option>
+            </select>
+          </label>
+          <label>
+            Niche
+            <select value={niche} onChange={(e) => setNiche(e.target.value)}>
+              {niches.map((n) => (
+                <option key={n.id} value={n.id}>
+                  {n.name}
+                  {n.sensitivity === 'high' ? ' · stronger review' : ''}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Language
+            <select value={language} onChange={(e) => setLanguage(e.target.value)}>
+              {['English', 'Hindi', 'Hinglish', 'Spanish'].map((x) => (
+                <option key={x}>{x}</option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Timezone
+            <input value={timezone} onChange={(e) => setTimezone(e.target.value)} placeholder="Asia/Kolkata" />
+          </label>
+          <label>
+            Publishing window & daily limit
+            <div style={{ display: 'flex', gap: 6 }}>
+              <input type="time" value={windowStart} onChange={(e) => setWindowStart(e.target.value)} />
+              <input type="time" value={windowEnd} onChange={(e) => setWindowEnd(e.target.value)} />
+              <input type="number" min={1} max={20} value={postsPerDay} onChange={(e) => setPostsPerDay(e.target.value)} style={{ width: 65 }} />
+            </div>
+          </label>
+        </div>
+        <div className="form-bottom">
+          <span>
+            Google OAuth: {settings.google_oauth_configured ? 'Configured' : 'Missing client creds'} · Meta OAuth:{' '}
+            {settings.meta_oauth_configured ? 'Configured' : 'Missing app creds'}
+          </span>
+          <button className="button primary" disabled={busy || !name || !niche}>
+            <Plus size={15} /> Add profile
+          </button>
+        </div>
+      </form>
+
+      <div className="channels-grid">
+        {channels.map((c) => {
+          const oauthConfigured =
+            c.platform === 'youtube' ? settings.google_oauth_configured : settings.meta_oauth_configured;
+          return (
+            <article className="channel-card" key={c.id}>
+              <div className="channel-card-top">
+                <div className={`channel-logo large ${c.platform}`}>{c.platform === 'youtube' ? '▶' : '◎'}</div>
+                <span className={`badge ${c.connected ? 'active' : 'paused'}`}>
+                  {c.connected ? `Connected · ${c.account_label || c.account_id}` : 'Not connected'}
+                </span>
+              </div>
+              <div className="channel-card-name">
+                <h3>{c.name}</h3>
+              </div>
+              <div className="channel-platform">
+                {c.platform} · {niches.find((n) => n.id === c.niche_id)?.name || 'Custom'} · {c.language}
+              </div>
+
+              <div className="meta-chips">
+                {c.account_type && <span className="meta-chip">{c.account_type}</span>}
+                {c.last_refreshed_at && (
+                  <span className="meta-chip">Refreshed {new Date(c.last_refreshed_at).toLocaleDateString()}</span>
+                )}
+                {c.granted_scopes && <span className="meta-chip ok">Scopes granted</span>}
+                {!oauthConfigured && <span className="meta-chip warn">Server OAuth creds missing</span>}
+              </div>
+
+              {c.last_error && (
+                <div className="error-banner" style={{ marginTop: 8 }}>
+                  <AlertTriangle size={14} />
+                  <span>{c.last_error}</span>
+                </div>
+              )}
+
+              <div className="channel-divider" />
+              <div className="channel-kpis">
+                <div>
+                  <small>WINDOW</small>
+                  <b>
+                    {c.publish_window_start}–{c.publish_window_end}
+                  </b>
+                </div>
+                <div>
+                  <small>QUOTA</small>
+                  <b>{c.posts_per_day}/day</b>
+                </div>
+                <div>
+                  <small>TIMEZONE</small>
+                  <b>{c.timezone}</b>
+                </div>
+              </div>
+
+              <div className="draft-actions" style={{ marginTop: 12 }}>
+                <button
+                  type="button"
+                  className="button primary"
+                  disabled={busy || !oauthConfigured}
+                  onClick={() => startOAuthPopup(c)}
+                  title={!oauthConfigured ? 'Configure OAuth credentials in server environment first' : ''}
+                >
+                  {c.connected ? 'Reconnect OAuth' : 'Connect via OAuth'}
+                </button>
+                {c.connected && (
+                  <button
+                    type="button"
+                    className="button secondary"
+                    disabled={busy}
+                    onClick={() => act(() => api(`/oauth/${c.id}/disconnect`, { method: 'POST' }), `${c.name} disconnected`)}
+                  >
+                    Disconnect
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="delete-link"
+                  disabled={busy}
+                  onClick={() => act(() => api(`/channels/${c.id}`, { method: 'DELETE' }), 'Channel deleted')}
+                >
+                  Delete
+                </button>
+              </div>
+            </article>
+          );
+        })}
+      </div>
+    </>
+  );
 }
 
-function ContentManager({channels, drafts, act, busy}) {
-  const [channel, setChannel] = useState(''); const [topic, setTopic] = useState(''); const [language, setLanguage] = useState('English');
-  useEffect(() => { if (channels.length && !channel) setChannel(String(channels[0].id)); }, [channels, channel]);
-  async function submit(e) { e.preventDefault(); await act(()=>api('/content/generate',{method:'POST',body:JSON.stringify({channel_id:Number(channel),topic,language})}),'Draft queued for script generation'); setTopic(''); }
-  return <div className="studio-grid"><section className="panel generator-form"><div className="panel-header"><div><h2>New short-form draft</h2><p>Original script tied to one channel.</p></div></div><form onSubmit={submit}><label>Destination channel<select required value={channel} onChange={e=>setChannel(e.target.value)}><option value="">Select a channel</option>{channels.map(c=><option key={c.id} value={c.id}>{c.name} · {c.platform}</option>)}</select></label><label>Topic<input value={topic} onChange={e=>setTopic(e.target.value)} minLength="3" required placeholder="What should this short cover?"/></label><label>Language<select value={language} onChange={e=>setLanguage(e.target.value)}>{['English','Hindi','Hinglish'].map(x=><option key={x}>{x}</option>)}</select></label><div className="callout"><AlertTriangle size={16}/><span>Drafts require source and rights review. Creating a script never publishes anything.</span></div><button className="button primary wide" disabled={!channel || !topic || busy}><Sparkles size={16}/> Generate draft</button></form><label className="asset-upload">Import authorized video footage<input type="file" accept="video/mp4,video/quicktime,video/webm,video/x-matroska" onChange={async e=>{const file=e.target.files?.[0];if(!file||!channel)return;const form=new FormData();form.append('channel_id',channel);form.append('rights','user_owned');form.append('file',file);await act(()=>fetch('http://127.0.0.1:8000/api/assets/import',{method:'POST',body:form}).then(async r=>{if(!r.ok)throw new Error((await r.json()).detail||'Import failed');return r.json()}),'Authorized footage imported');e.target.value=''}}/></label></section><section className="panel"><div className="panel-header"><div><h2>Recent drafts</h2><p>Channel-specific content</p></div></div>{drafts.length ? drafts.map(d=><article className="draft" key={d.id}><div className="draft-icon"><Clapperboard size={16}/></div><div className="draft-body"><b>{d.title || d.topic}</b><p>{d.script || d.topic}</p><div>Channel #{d.channel_id} · {d.language} · {d.status}</div>{d.rendered_url&&<a className="source-link" href={`http://127.0.0.1:8000${d.rendered_url}`} target="_blank" rel="noreferrer">Rendered file <ArrowUpRight size={12}/></a>}<button className="text-button" onClick={()=>act(()=>api(`/content/${d.id}/render`,{method:'POST'}),'Render finished')}>Render with channel footage <ArrowUpRight size={12}/></button></div></article>) : <Empty icon={Clapperboard} title="No drafts yet" body="Choose a channel and topic to start."/>}</section></div>;
+function TrendManager({ trends, niches, channels, act, busy, onDraftFromTrend }) {
+  const [niche, setNiche] = useState('');
+  const [feedUrl, setFeedUrl] = useState('');
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState('all');
+
+  const filtered = useMemo(() => {
+    return trends.filter((t) => {
+      if (statusFilter !== 'all' && t.review_status !== statusFilter) return false;
+      if (search.trim()) {
+        const q = search.trim().toLowerCase();
+        return (
+          (t.source_title || t.topic || '').toLowerCase().includes(q) ||
+          (t.publisher || '').toLowerCase().includes(q) ||
+          (t.summary || '').toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [trends, search, statusFilter]);
+
+  return (
+    <>
+      <section className="panel trend-tools" style={{ flexWrap: 'wrap' }}>
+        <div>
+          <h2>Source-linked discovery & review</h2>
+          <p>Saves publisher, URL, publication date, and fetch timestamp. Unverified feeds are flagged explicitly.</p>
+        </div>
+        <div className="trend-controls" style={{ flexWrap: 'wrap' }}>
+          <select value={niche} onChange={(e) => setNiche(e.target.value)}>
+            <option value="">Choose niche</option>
+            {niches.map((n) => (
+              <option key={n.id} value={n.id}>
+                {n.name}
+              </option>
+            ))}
+          </select>
+          <input
+            value={feedUrl}
+            onChange={(e) => setFeedUrl(e.target.value)}
+            placeholder="Optional custom RSS/Atom HTTPS URL"
+            style={{ height: 34, border: '1px solid #2b2e39', background: '#0d0f15', borderRadius: 6, padding: '0 10px', color: '#e6e8f0', minWidth: 220 }}
+          />
+          <button
+            className="button primary"
+            disabled={!niche || busy}
+            onClick={() =>
+              act(async () => {
+                const res = await api(`/trends/discover/${niche}`, {
+                  method: 'POST',
+                  body: JSON.stringify({ feed_url: feedUrl.trim() || undefined }),
+                });
+                if (res.errors?.length) throw new Error(res.errors.join(' | '));
+              }, 'Sources refreshed')
+            }
+          >
+            <RefreshCw size={15} /> Refresh Sources
+          </button>
+        </div>
+      </section>
+
+      <div className="section-toolbar" style={{ gap: 10, flexWrap: 'wrap' }}>
+        <input
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="Search title, publisher, summary…"
+          style={{ height: 34, border: '1px solid #2b2e39', background: '#0d0f15', borderRadius: 6, padding: '0 10px', color: '#e6e8f0', minWidth: 240 }}
+        />
+        <select
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value)}
+          style={{ height: 34, border: '1px solid #2b2e39', background: '#0d0f15', borderRadius: 6, padding: '0 10px', color: '#e6e8f0' }}
+        >
+          <option value="all">All review statuses</option>
+          <option value="pending">Pending review</option>
+          <option value="approved">Approved</option>
+          <option value="rejected">Rejected</option>
+        </select>
+      </div>
+
+      <section className="panel trend-table">
+        {filtered.length ? (
+          filtered.map((t) => (
+            <div className="trend-row" key={t.id} style={{ alignItems: 'flex-start' }}>
+              <span className="trend-rank">•</span>
+              <div>
+                <b>{t.source_title || t.topic}</b>
+                <small>{t.summary || t.verification_note}</small>
+                <div className="meta-chips">
+                  <span className="meta-chip">{t.publisher || 'Unknown publisher'}</span>
+                  <span className={`meta-chip ${t.verified ? 'ok' : 'warn'}`}>
+                    {t.verified ? 'Verified RSS source' : 'Unverified metadata'}
+                  </span>
+                  <span className="meta-chip">
+                    Published: {t.published_at ? new Date(t.published_at).toLocaleString() : 'Unknown'}
+                  </span>
+                  <span className="meta-chip">Fetched: {new Date(t.fetched_at).toLocaleString()}</span>
+                  <span className={`meta-chip ${t.review_status === 'approved' ? 'ok' : t.review_status === 'rejected' ? 'err' : ''}`}>
+                    Review: {t.review_status}
+                  </span>
+                </div>
+                <div className="draft-actions">
+                  <button
+                    className="button secondary"
+                    disabled={busy}
+                    onClick={() =>
+                      act(
+                        () => api(`/trends/${t.id}/review`, { method: 'PATCH', body: JSON.stringify({ review_status: 'approved' }) }),
+                        'Source approved',
+                      )
+                    }
+                  >
+                    Approve Source
+                  </button>
+                  <button
+                    className="button secondary"
+                    disabled={busy}
+                    onClick={() =>
+                      act(
+                        () => api(`/trends/${t.id}/review`, { method: 'PATCH', body: JSON.stringify({ review_status: 'rejected' }) }),
+                        'Source rejected',
+                      )
+                    }
+                  >
+                    Reject
+                  </button>
+                  {channels.length > 0 && t.review_status !== 'rejected' && (
+                    <button
+                      className="text-button"
+                      onClick={onDraftFromTrend}
+                    >
+                      Use in Content Studio <ArrowUpRight size={12} />
+                    </button>
+                  )}
+                </div>
+              </div>
+              <a className="source-link" href={t.source_url} target="_blank" rel="noreferrer">
+                Source <ArrowUpRight size={12} />
+              </a>
+            </div>
+          ))
+        ) : (
+          <Empty
+            icon={FlaskConical}
+            title="No matching sources"
+            body="Select a niche or enter a verified HTTPS RSS/Atom feed URL above."
+          />
+        )}
+      </section>
+    </>
+  );
+}
+
+function ContentAndMediaManager({ channels, trends, drafts, assets, settings, firebaseUser, act, busy, setError }) {
+  const [channelId, setChannelId] = useState('');
+  const [trendId, setTrendId] = useState('');
+  const [topic, setTopic] = useState('');
+  const [language, setLanguage] = useState('English');
+  const [tone, setTone] = useState('Clear and informative');
+  const [durationSeconds, setDurationSeconds] = useState(35);
+  const [provider, setProvider] = useState(settings.llm_provider || 'gemini');
+  const [models, setModels] = useState([]);
+  const [selectedModel, setSelectedModel] = useState('');
+  const [modelError, setModelError] = useState('');
+  const [rights, setRights] = useState('user_owned');
+  const [includeNarration, setIncludeNarration] = useState(false);
+  const [previewUrls, setPreviewUrls] = useState({});
+
+  useEffect(() => {
+    if (channels.length && !channelId) setChannelId(String(channels[0].id));
+  }, [channels, channelId]);
+
+  async function fetchModels(targetProvider) {
+    setModelError('');
+    try {
+      const res = await api(`/ai/models?provider=${encodeURIComponent(targetProvider)}`);
+      setModels(res.models || []);
+      if (res.configured_model) {
+        setSelectedModel(res.configured_model);
+      } else if (res.models?.length) {
+        setSelectedModel(res.models[0].id);
+      } else {
+        setSelectedModel('');
+      }
+    } catch (err) {
+      setModels([]);
+      setModelError(err.message);
+    }
+  }
+
+  useEffect(() => {
+    fetchModels(provider);
+  }, [provider, settings.free_tier_only]);
+
+  async function submitDraft(e) {
+    e.preventDefault();
+    await act(
+      () =>
+        api('/content/generate', {
+          method: 'POST',
+          body: JSON.stringify({
+            channel_id: Number(channelId),
+            trend_id: trendId ? Number(trendId) : null,
+            topic,
+            language,
+            tone,
+            duration_seconds: Number(durationSeconds),
+            provider,
+            model: selectedModel || undefined,
+          }),
+        }),
+      'Structured draft generated — review required before rendering/publishing',
+    );
+    setTopic('');
+  }
+
+  async function loadVideoPreview(draft) {
+    try {
+      setError('');
+      const blobUrl = await fetchAuthenticatedBlobUrl(draft.rendered_url);
+      setPreviewUrls((prev) => ({ ...prev, [draft.id]: blobUrl }));
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  async function stageDraftToDefaultBucket(draft) {
+    const token = await getFreshIdToken(false);
+    const resp = await fetch(draft.rendered_url, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!resp.ok) throw new Error('Could not download rendered MP4 for staging.');
+    const blob = await resp.blob();
+    const { objectPath, downloadUrl } = await uploadVideoBlobToDefaultBucket(
+      firebaseUser.uid,
+      draft.channel_id,
+      draft.id,
+      blob,
+    );
+    return api(`/content/${draft.id}/stage`, {
+      method: 'POST',
+      body: JSON.stringify({ staged_video_url: downloadUrl, staged_storage_path: objectPath }),
+    });
+  }
+
+  async function unstageDraftFromDefaultBucket(draft) {
+    if (draft.staged_storage_path) {
+      await deleteFromDefaultBucket(draft.staged_storage_path);
+    }
+    return api(`/content/${draft.id}/stage`, { method: 'DELETE' });
+  }
+
+  const approvedTrends = trends.filter((t) => t.review_status !== 'rejected');
+
+  return (
+    <div className="studio-grid">
+      <section className="panel generator-form">
+        <div className="panel-header">
+          <div>
+            <h2>Generate structured draft</h2>
+            <p>Uses real configured Gemini or Ollama models with strict JSON validation.</p>
+          </div>
+        </div>
+        <form onSubmit={submitDraft}>
+          <label>
+            Destination channel
+            <select required value={channelId} onChange={(e) => setChannelId(e.target.value)}>
+              <option value="">Select a channel</option>
+              {channels.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name} · {c.platform}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Optional source link (Research & Review)
+            <select
+              value={trendId}
+              onChange={(e) => {
+                setTrendId(e.target.value);
+                const found = approvedTrends.find((t) => String(t.id) === e.target.value);
+                if (found && !topic) setTopic(found.source_title || found.topic);
+              }}
+            >
+              <option value="">No external source attached</option>
+              {approvedTrends.map((t) => (
+                <option key={t.id} value={t.id}>
+                  [{t.review_status}] {t.source_title || t.topic}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Topic
+            <input value={topic} onChange={(e) => setTopic(e.target.value)} minLength={3} required placeholder="Topic for this short video" />
+          </label>
+          <div className="two-col">
+            <label>
+              AI Provider
+              <select value={provider} onChange={(e) => setProvider(e.target.value)}>
+                <option value="gemini">Google Gemini SDK</option>
+                <option value="ollama">Local Ollama</option>
+              </select>
+            </label>
+            <label>
+              Model ID ({provider === 'gemini' ? 'GEMINI_MODEL' : 'OLLAMA_MODEL'})
+              {models.length > 0 ? (
+                <select value={selectedModel} onChange={(e) => setSelectedModel(e.target.value)}>
+                  {models.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.id}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  value={selectedModel}
+                  onChange={(e) => setSelectedModel(e.target.value)}
+                  placeholder={provider === 'gemini' ? 'Set GEMINI_MODEL or check API key' : 'e.g. llama3.2'}
+                />
+              )}
+            </label>
+          </div>
+          {modelError && (
+            <div className="error-banner">
+              <AlertTriangle size={14} />
+              <span>{modelError}</span>
+            </div>
+          )}
+          <div className="two-col">
+            <label>
+              Language
+              <select value={language} onChange={(e) => setLanguage(e.target.value)}>
+                {['English', 'Hindi', 'Hinglish', 'Spanish'].map((x) => (
+                  <option key={x}>{x}</option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Target duration (seconds)
+              <input type="number" min={10} max={180} value={durationSeconds} onChange={(e) => setDurationSeconds(e.target.value)} />
+            </label>
+          </div>
+          <label>
+            Tone
+            <input value={tone} onChange={(e) => setTone(e.target.value)} />
+          </label>
+          <button className="button primary wide" disabled={!channelId || !topic || busy}>
+            <Sparkles size={16} /> Generate Structured Draft
+          </button>
+        </form>
+
+        <div className="asset-upload">
+          <b>Channel Media Assets ({assets.length})</b>
+          <div className="meta-chips">
+            <span className={`meta-chip ${settings.toolchain?.ffmpegAvailable ? 'ok' : 'err'}`}>
+              {settings.toolchain?.ffmpegAvailable
+                ? `FFmpeg ready (${settings.toolchain.recommendedEncoder})`
+                : 'FFmpeg not detected'}
+            </span>
+            <span className="meta-chip ok">
+              Default Bucket: {settings.storage?.defaultBucket || defaultStorageBucket || 'None'}
+            </span>
+            <span className="meta-chip warn">Captions: estimated (not transcript-aligned)</span>
+          </div>
+          {settings.tts_provider === 'gemini' && (
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11, margin: '6px 0' }}>
+              <input type="checkbox" checked={includeNarration} onChange={(e) => setIncludeNarration(e.target.checked)} />
+              <span>Include free Gemini 3.8 Flash-Lite TTS voiceover during render</span>
+            </label>
+          )}
+          <label>
+            Rights declaration
+            <select value={rights} onChange={(e) => setRights(e.target.value)}>
+              <option value="user_owned">User owned footage</option>
+              <option value="licensed">Licensed stock/music</option>
+              <option value="original_ai">Original AI media</option>
+            </select>
+          </label>
+          <input
+            type="file"
+            accept=".mp4,.mov,.mkv,.webm,video/mp4,video/quicktime,video/webm,video/x-matroska"
+            onChange={async (e) => {
+              const file = e.target.files?.[0];
+              if (!file || !channelId) return;
+              const form = new FormData();
+              form.append('channel_id', channelId);
+              form.append('rights', rights);
+              form.append('file', file);
+              const token = await getFreshIdToken(false);
+              await act(
+                () =>
+                  fetch('/api/assets/import', {
+                    method: 'POST',
+                    headers: token ? { Authorization: `Bearer ${token}` } : {},
+                    body: form,
+                  }).then(async (r) => {
+                    if (!r.ok) throw new Error((await r.json()).detail || 'Import failed');
+                    return r.json();
+                  }),
+                'Owned footage imported',
+              );
+              e.target.value = '';
+            }}
+          />
+          {assets.map((a) => (
+            <div key={a.id} className="checklist-item">
+              <span>
+                #{a.id} · {a.metadata?.filename} ({a.rights}, {a.duration_seconds ? `${a.duration_seconds}s` : 'duration n/a'})
+              </span>
+              <button
+                type="button"
+                className="delete-link"
+                onClick={() => act(() => api(`/assets/${a.id}`, { method: 'DELETE' }), 'Asset deleted')}
+              >
+                <Trash2 size={12} /> Remove
+              </button>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <section className="panel">
+        <div className="panel-header">
+          <div>
+            <h2>Drafts, fact-check review & rendering ({drafts.length})</h2>
+            <p>Review claims & cited URLs, approve content, and render vertical 1080×1920 MP4 exports.</p>
+          </div>
+        </div>
+        {drafts.length ? (
+          drafts.map((d) => (
+            <article className="draft" key={d.id} style={{ flexDirection: 'column', gap: 8 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%', gap: 8 }}>
+                <div>
+                  <b>{d.title}</b>
+                  <div style={{ fontSize: 10, color: '#8d91a3', marginTop: 2 }}>
+                    Channel #{d.channel_id} · {d.provider_name}:{d.model_id} · {d.duration_seconds}s · {d.status}
+                  </div>
+                </div>
+                <span className={`badge ${d.approval_status === 'approved' ? 'active' : 'paused'}`}>
+                  {d.approval_status}
+                </span>
+              </div>
+
+              <div className="draft-detail-box" style={{ width: '100%' }}>
+                {d.hook && (
+                  <div>
+                    <h4>Hook</h4>
+                    <span>{d.hook}</span>
+                  </div>
+                )}
+                <div>
+                  <h4>Script</h4>
+                  <span style={{ whiteSpace: 'pre-wrap' }}>{d.script}</span>
+                </div>
+                {d.sourced_facts?.length > 0 && (
+                  <div>
+                    <h4>Sourced Facts</h4>
+                    <ul>
+                      {d.sourced_facts.map((sf, idx) => (
+                        <li key={idx}>
+                          {sf.fact} ({sf.source_url})
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {d.creative_suggestions?.length > 0 && (
+                  <div>
+                    <h4>Creative Suggestions</h4>
+                    <ul>
+                      {d.creative_suggestions.map((cs, idx) => (
+                        <li key={idx}>{cs}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {d.claims_to_check?.length > 0 && (
+                  <div>
+                    <h4>Claims Needing Verification</h4>
+                    <ul>
+                      {d.claims_to_check.map((cl, idx) => (
+                        <li key={idx}>{cl}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {d.cited_source_urls?.length > 0 && (
+                  <div>
+                    <h4>Cited Source URLs</h4>
+                    <ul>
+                      {d.cited_source_urls.map((u, idx) => (
+                        <li key={idx}>
+                          <a className="source-link" href={u} target="_blank" rel="noreferrer">
+                            {u}
+                          </a>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+
+              <div className="draft-actions">
+                <button
+                  className="button primary"
+                  disabled={busy || d.approval_status === 'approved'}
+                  onClick={() =>
+                    act(
+                      () => api(`/content/${d.id}/approve`, { method: 'POST', body: JSON.stringify({ approval_status: 'approved' }) }),
+                      'Draft approved',
+                    )
+                  }
+                >
+                  <CheckCircle2 size={14} /> Approve Draft
+                </button>
+                <button
+                  className="button secondary"
+                  disabled={busy}
+                  onClick={() =>
+                    act(
+                      () => api(`/content/${d.id}/approve`, { method: 'POST', body: JSON.stringify({ approval_status: 'rejected' }) }),
+                      'Draft marked rejected',
+                    )
+                  }
+                >
+                  <XCircle size={14} /> Reject
+                </button>
+                <button
+                  className="button secondary"
+                  disabled={busy}
+                  onClick={() =>
+                    act(
+                      () =>
+                        api(`/content/${d.id}/render`, {
+                          method: 'POST',
+                          body: JSON.stringify({ include_narration: includeNarration }),
+                        }),
+                      'Render complete',
+                    )
+                  }
+                >
+                  <Video size={14} /> Render MP4
+                </button>
+                {d.rendered_url && (
+                  <>
+                    <button className="button secondary" onClick={() => loadVideoPreview(d)}>
+                      Preview Video
+                    </button>
+                    {!d.staged_video_url ? (
+                      <button
+                        className="button secondary"
+                        disabled={busy}
+                        onClick={() =>
+                          act(() => stageDraftToDefaultBucket(d), `Staged MP4 to default bucket (${defaultStorageBucket})`)
+                        }
+                      >
+                        Stage to Default Bucket
+                      </button>
+                    ) : (
+                      <button
+                        className="button secondary"
+                        disabled={busy}
+                        onClick={() => act(() => unstageDraftFromDefaultBucket(d), 'Removed staged MP4 from default bucket')}
+                      >
+                        Unstage Bucket File
+                      </button>
+                    )}
+                    {settings.gemini_configured && (
+                      <button
+                        className="button secondary"
+                        disabled={busy}
+                        onClick={() =>
+                          act(
+                            () => api(`/content/${d.id}/gemini-stage`, { method: 'POST' }),
+                            'Uploaded rendered MP4 to free Gemini Files bucket (48h)',
+                          )
+                        }
+                      >
+                        Stage to Gemini Files
+                      </button>
+                    )}
+                    <button
+                      className="delete-link"
+                      onClick={() => act(() => api(`/content/${d.id}/render`, { method: 'DELETE' }), 'Render export removed')}
+                    >
+                      Clean export
+                    </button>
+                  </>
+                )}
+              </div>
+              {(d.staged_video_url || d.gemini_file_uri) && (
+                <div className="meta-chips" style={{ marginTop: 4 }}>
+                  {d.staged_video_url && <span className="meta-chip ok">Default Bucket Staged (HTTPS ready)</span>}
+                  {d.gemini_file_uri && <span className="meta-chip ok">Gemini Files Staged (48h)</span>}
+                </div>
+              )}
+              {previewUrls[d.id] && (
+                <div>
+                  <video className="video-preview" controls src={previewUrls[d.id]} />
+                  <a className="text-button" href={previewUrls[d.id]} download={`content-${d.id}.mp4`}>
+                    <Download size={13} /> Download MP4
+                  </a>
+                </div>
+              )}
+            </article>
+          ))
+        ) : (
+          <Empty icon={Clapperboard} title="No drafts yet" body="Choose a channel and topic on the left to generate a structured script." />
+        )}
+      </section>
+    </div>
+  );
+}
+
+function PublishingAndQueue({ channels, drafts, jobs, published, dashboard, settings, firebaseUser, act, busy }) {
+  const [selectedDraftId, setSelectedDraftId] = useState('');
+  const [privacyStatus, setPrivacyStatus] = useState('private');
+  const [publishAt, setPublishAt] = useState('');
+  const [confirmLive, setConfirmLive] = useState(false);
+
+  const selectedDraft = drafts.find((d) => String(d.id) === selectedDraftId);
+  const selectedChannel = selectedDraft ? channels.find((c) => c.id === selectedDraft.channel_id) : null;
+
+  async function publishInstagramWithDefaultBucket(draft) {
+    if (
+      !settings.simulation_mode &&
+      (settings.storage?.provider === 'firebase_default' || settings.storage?.provider === 'gemini_files') &&
+      !draft.staged_video_url
+    ) {
+      const token = await getFreshIdToken(false);
+      const resp = await fetch(draft.rendered_url, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!resp.ok) throw new Error('Could not read rendered MP4 before staging.');
+      const blob = await resp.blob();
+      const { objectPath, downloadUrl } = await uploadVideoBlobToDefaultBucket(
+        firebaseUser.uid,
+        draft.channel_id,
+        draft.id,
+        blob,
+      );
+      await api(`/content/${draft.id}/stage`, {
+        method: 'POST',
+        body: JSON.stringify({ staged_video_url: downloadUrl, staged_storage_path: objectPath }),
+      });
+    }
+    return api(`/publish/instagram/${draft.id}`, {
+      method: 'POST',
+      body: JSON.stringify({ confirm_live: confirmLive }),
+    });
+  }
+
+  return (
+    <>
+      <div className="two-col">
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <h2>Explicit Publish Controls</h2>
+              <p>Simulation mode is {settings.simulation_mode ? 'ON' : 'OFF'}. Live publishing requires an approved draft, rendered MP4, connected OAuth, and explicit confirmation.</p>
+            </div>
+          </div>
+
+          <div className="auth-form" style={{ marginTop: 14 }}>
+            <label className="auth-field">
+              Select rendered & approved draft
+              <select value={selectedDraftId} onChange={(e) => setSelectedDraftId(e.target.value)}>
+                <option value="">Choose a draft…</option>
+                {drafts.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    #{d.id} · {d.title} [{d.approval_status}] {d.rendered_url ? '· MP4 ready' : '· Not rendered'}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            {selectedChannel?.platform === 'youtube' && (
+              <>
+                <label className="auth-field">
+                  YouTube Privacy (defaults to private)
+                  <select value={privacyStatus} onChange={(e) => setPrivacyStatus(e.target.value)}>
+                    <option value="private">Private (Recommended default)</option>
+                    <option value="unlisted">Unlisted</option>
+                    <option value="public">Public</option>
+                  </select>
+                </label>
+                <label className="auth-field">
+                  Optional Scheduled publishAt (only when privacy = private)
+                  <input type="datetime-local" value={publishAt} onChange={(e) => setPublishAt(e.target.value)} />
+                </label>
+              </>
+            )}
+
+            {selectedChannel?.platform === 'instagram' && (
+              <div className="checklist">
+                <b>Instagram Reel Default Bucket Checklist</b>
+                {(settings.storage?.items || []).map((item) => (
+                  <div className="checklist-item" key={item.key}>
+                    <span>{item.label || item.key}</span>
+                    <span className={`meta-chip ${item.configured ? 'ok' : 'warn'}`}>
+                      {item.configured ? 'Ready' : 'Optional / Missing'}
+                    </span>
+                  </div>
+                ))}
+                {selectedDraft && (
+                  <div className="checklist-item">
+                    <span>Draft staged in default bucket ({settings.storage?.defaultBucket || 'default'})</span>
+                    <span className={`meta-chip ${selectedDraft.staged_video_url ? 'ok' : 'warn'}`}>
+                      {selectedDraft.staged_video_url ? 'Staged' : 'Auto-stages on live publish'}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11 }}>
+              <input type="checkbox" checked={confirmLive} onChange={(e) => setConfirmLive(e.target.checked)} />
+              <span>I confirm publishing this approved video asset to the connected platform.</span>
+            </label>
+
+            {selectedDraft && selectedChannel && (
+              <button
+                className="button primary"
+                disabled={busy || (!settings.simulation_mode && !confirmLive)}
+                onClick={() => {
+                  if (selectedChannel.platform === 'youtube') {
+                    act(
+                      () =>
+                        api(`/publish/youtube/${selectedDraft.id}`, {
+                          method: 'POST',
+                          body: JSON.stringify({
+                            privacy_status: privacyStatus,
+                            publish_at: publishAt ? new Date(publishAt).toISOString() : null,
+                            confirm_live: confirmLive,
+                          }),
+                        }),
+                      settings.simulation_mode ? 'Simulation completed (not sent to YouTube)' : 'YouTube upload completed',
+                    );
+                  } else {
+                    act(
+                      () => publishInstagramWithDefaultBucket(selectedDraft),
+                      settings.simulation_mode ? 'Simulation completed (not sent to Meta)' : 'Instagram Reel published',
+                    );
+                  }
+                }}
+              >
+                <Send size={14} />{' '}
+                {settings.simulation_mode
+                  ? `Test ${selectedChannel.platform} Publish (Simulation)`
+                  : `Publish Live to ${selectedChannel.platform}`}
+              </button>
+            )}
+          </div>
+        </section>
+
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <h2>Persistent Queue & Scheduler</h2>
+              <p>State: {dashboard?.scheduler_paused ? 'Paused' : 'Active'}</p>
+            </div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button
+                className="button secondary"
+                onClick={() => act(() => api('/scheduler/pause', { method: 'POST' }), 'Scheduler paused')}
+              >
+                <Pause size={14} /> Pause
+              </button>
+              <button
+                className="button primary"
+                onClick={() => act(() => api('/scheduler/resume', { method: 'POST' }), 'Scheduler resumed')}
+              >
+                <Play size={14} /> Resume
+              </button>
+            </div>
+          </div>
+          {jobs.length ? (
+            jobs.map((j) => (
+              <div className="job-row" key={j.id} style={{ flexDirection: 'column', alignItems: 'stretch' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <b>
+                    #{j.id} · {j.job_type} ({j.stage}) — {j.progress}%
+                  </b>
+                  <span className={`job-status ${j.status}`}>{j.status}</span>
+                </div>
+                {j.error && <small style={{ color: '#ff9da3' }}>{j.error}</small>}
+                {j.logs?.length > 0 && <small>{j.logs[j.logs.length - 1]}</small>}
+                <div className="draft-actions">
+                  {['failed', 'canceled'].includes(j.status) && (
+                    <button
+                      className="button secondary"
+                      onClick={() => act(() => api(`/jobs/${j.id}/retry`, { method: 'POST' }), 'Job requeued')}
+                    >
+                      Retry
+                    </button>
+                  )}
+                  {['pending', 'running', 'scheduled'].includes(j.status) && (
+                    <button
+                      className="delete-link"
+                      onClick={() => act(() => api(`/jobs/${j.id}/cancel`, { method: 'POST' }), 'Job canceled')}
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))
+          ) : (
+            <p className="muted" style={{ marginTop: 12 }}>No jobs in queue.</p>
+          )}
+        </section>
+      </div>
+
+      <section className="panel" style={{ marginTop: 14 }}>
+        <div className="panel-header">
+          <div>
+            <h2>Confirmed Platform Publications ({published.length})</h2>
+            <p>Only real API-confirmed YouTube & Instagram uploads appear here.</p>
+          </div>
+        </div>
+        {published.length ? (
+          published.map((p) => (
+            <div className="job-row" key={p.id}>
+              <div>
+                <b>
+                  {p.platform.toUpperCase()} · {p.platform_post_id} ({p.privacy_status})
+                </b>
+                <small>{new Date(p.published_at).toLocaleString()}</small>
+              </div>
+              {p.platform_url && (
+                <a className="source-link" href={p.platform_url} target="_blank" rel="noreferrer">
+                  View on {p.platform} <ArrowUpRight size={12} />
+                </a>
+              )}
+            </div>
+          ))
+        ) : (
+          <p className="muted" style={{ marginTop: 10 }}>No live uploads recorded yet.</p>
+        )}
+      </section>
+    </>
+  );
+}
+
+function AnalyticsPage({ channels }) {
+  const [selectedId, setSelectedId] = useState('');
+  const [days, setDays] = useState(28);
+  const [report, setReport] = useState(null);
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (channels.length && !selectedId) setSelectedId(String(channels[0].id));
+  }, [channels, selectedId]);
+
+  async function fetchReport() {
+    if (!selectedId) return;
+    setLoading(true);
+    try {
+      const data = await api(`/analytics/${selectedId}?days=${days}`);
+      setReport(data);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <section className="panel">
+      <div className="panel-header" style={{ flexWrap: 'wrap', gap: 12 }}>
+        <div>
+          <h2>Official Platform Analytics</h2>
+          <p>Displays verified YouTube Data/Analytics or Meta Instagram Graph API metrics with timestamps and exact permission messages.</p>
+        </div>
+        <div className="trend-controls">
+          <select value={selectedId} onChange={(e) => setSelectedId(e.target.value)}>
+            <option value="">Choose channel</option>
+            {channels.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name} ({c.platform})
+              </option>
+            ))}
+          </select>
+          <select value={days} onChange={(e) => setDays(Number(e.target.value))}>
+            <option value={7}>Last 7 days</option>
+            <option value={28}>Last 28 days</option>
+            <option value={90}>Last 90 days</option>
+          </select>
+          <button className="button primary" disabled={!selectedId || loading} onClick={fetchReport}>
+            <RefreshCw size={14} className={loading ? 'spin' : ''} /> Fetch Real Metrics
+          </button>
+        </div>
+      </div>
+
+      {report ? (
+        <div style={{ marginTop: 14 }}>
+          <div className="meta-chips">
+            <span className="meta-chip">Source: {report.metric_source}</span>
+            <span className="meta-chip">Range: {report.time_range}</span>
+            <span className="meta-chip">Updated: {new Date(report.fetched_at).toLocaleString()}</span>
+          </div>
+          {report.unavailable_reason && (
+            <div className="callout" style={{ marginTop: 10 }}>
+              <AlertTriangle size={15} />
+              <span>{report.unavailable_reason}</span>
+            </div>
+          )}
+          {report.metrics && (
+            <div className="analytics-grid">
+              {Object.entries(report.metrics).map(([k, v]) => (
+                <div className="analytics-tile" key={k}>
+                  <small>{k.replaceAll('_', ' ')}</small>
+                  <b>{v ?? 'Unavailable'}</b>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : (
+        <Empty icon={BarChart3} title="No analytics loaded" body="Select a connected channel and click Fetch Real Metrics." />
+      )}
+    </section>
+  );
+}
+
+function ProfilePage({ firebaseUser, verifiedMe, onRefreshAuth, onLogout, act }) {
+  const [confirmText, setConfirmText] = useState('');
+  const [delError, setDelError] = useState('');
+  const emailVerified = Boolean(verifiedMe?.email_verified ?? firebaseUser?.emailVerified);
+
+  async function handleDeleteAccount() {
+    setDelError('');
+    try {
+      await api('/account', {
+        method: 'DELETE',
+        body: JSON.stringify({ confirm: confirmText }),
+      });
+      await deleteCurrentFirebaseAccount();
+      await onLogout();
+    } catch (err) {
+      setDelError(mapFirebaseAuthError(err));
+    }
+  }
+
+  return (
+    <div className="two-col">
+      <section className="panel">
+        <div className="panel-header">
+          <div>
+            <h2>Firebase Account Profile</h2>
+            <p>Verified server-side from your Firebase ID token via /api/auth/me</p>
+          </div>
+        </div>
+        <div className="checklist" style={{ marginTop: 14 }}>
+          <div className="checklist-item">
+            <span>Firebase UID</span>
+            <code>{verifiedMe?.uid || firebaseUser.uid}</code>
+          </div>
+          <div className="checklist-item">
+            <span>Email</span>
+            <b>{verifiedMe?.email || firebaseUser.email}</b>
+          </div>
+          <div className="checklist-item">
+            <span>Verification Status</span>
+            <span className={`role-tag ${emailVerified ? 'verified' : 'unverified'}`}>
+              {emailVerified ? 'Verified' : 'Unverified'}
+            </span>
+          </div>
+        </div>
+        <div className="draft-actions">
+          {!emailVerified && (
+            <button
+              className="button secondary"
+              onClick={() => act(() => resendVerificationEmail(), 'Verification email sent')}
+            >
+              Resend Verification Email
+            </button>
+          )}
+          <button
+            className="button secondary"
+            onClick={async () => {
+              await reloadFirebaseUser();
+              await onRefreshAuth();
+            }}
+          >
+            Refresh Verification Status
+          </button>
+          <button className="button primary" onClick={onLogout}>
+            <LogOut size={14} /> Sign Out
+          </button>
+        </div>
+      </section>
+
+      <section className="panel danger-zone">
+        <div className="panel-header">
+          <div>
+            <h2>Delete Studio Account</h2>
+            <p>Revokes platform OAuth tokens, deletes all SQLite records/media owned by your UID, and deletes your Firebase Auth user.</p>
+          </div>
+        </div>
+        {delError && (
+          <div className="error-banner" style={{ marginTop: 10 }}>
+            <AlertTriangle size={14} />
+            <span>{delError}</span>
+          </div>
+        )}
+        <div className="auth-form" style={{ marginTop: 12 }}>
+          <label className="auth-field">
+            Type DELETE MY ACCOUNT to confirm
+            <input
+              value={confirmText}
+              onChange={(e) => setConfirmText(e.target.value)}
+              placeholder="DELETE MY ACCOUNT"
+            />
+          </label>
+          <button
+            className="danger-btn"
+            disabled={confirmText !== 'DELETE MY ACCOUNT'}
+            onClick={handleDeleteAccount}
+          >
+            Permanently Delete My Account & Data
+          </button>
+        </div>
+      </section>
+    </div>
+  );
+}
+
+function SettingsPage({ settings, act, busy }) {
+  const [confirmAuto, setConfirmAuto] = useState(false);
+
+  return (
+    <div className="two-col">
+      <section className="panel">
+        <div className="panel-header">
+          <div>
+            <h2>Safety & Automation Controls</h2>
+            <p>All secrets stay server-side in environment variables / AI Studio Secrets.</p>
+          </div>
+        </div>
+        <div className="checklist" style={{ marginTop: 14 }}>
+          <div className="checklist-item">
+            <span>All-Free Mode (Free-Tier Gemini Models & Default Bucket Only)</span>
+            <button
+              className="button secondary"
+              disabled={busy}
+              onClick={() =>
+                act(
+                  () => api('/settings', { method: 'PATCH', body: JSON.stringify({ free_tier_only: !settings.free_tier_only }) }),
+                  `All-Free Mode ${!settings.free_tier_only ? 'enabled' : 'disabled'}`,
+                )
+              }
+            >
+              {settings.free_tier_only ? 'All-Free Active (Default)' : 'Paid Models Allowed'}
+            </button>
+          </div>
+          <div className="checklist-item">
+            <span>Free Narration Voiceover (Gemini 3.8 Flash-Lite TTS)</span>
+            <select
+              value={settings.tts_provider || 'none'}
+              disabled={busy}
+              onChange={(e) =>
+                act(
+                  () => api('/settings', { method: 'PATCH', body: JSON.stringify({ tts_provider: e.target.value }) }),
+                  `Narration provider set to ${e.target.value}`,
+                )
+              }
+            >
+              <option value="none">Disabled (Free / Use Video Audio)</option>
+              <option value="gemini">Gemini 3.8 Flash-Lite TTS (Free Tier)</option>
+            </select>
+          </div>
+          <div className="checklist-item">
+            <span>Simulation Mode (blocks live YouTube/Meta uploads)</span>
+            <button
+              className="button secondary"
+              disabled={busy}
+              onClick={() =>
+                act(
+                  () => api('/settings', { method: 'PATCH', body: JSON.stringify({ simulation_mode: !settings.simulation_mode }) }),
+                  `Simulation mode ${!settings.simulation_mode ? 'enabled' : 'disabled'}`,
+                )
+              }
+            >
+              {settings.simulation_mode ? 'Enabled (Click to Disable)' : 'Disabled (Click to Enable)'}
+            </button>
+          </div>
+          <div className="checklist-item">
+            <span>Scheduled Automation (requires approval + non-simulation)</span>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              {!settings.automation_enabled && (
+                <label style={{ fontSize: 10, display: 'flex', gap: 4, alignItems: 'center' }}>
+                  <input type="checkbox" checked={confirmAuto} onChange={(e) => setConfirmAuto(e.target.checked)} />
+                  Confirm
+                </label>
+              )}
+              <button
+                className="button secondary"
+                disabled={busy || (!settings.automation_enabled && !confirmAuto)}
+                onClick={() =>
+                  act(
+                    () =>
+                      api('/settings', {
+                        method: 'PATCH',
+                        body: JSON.stringify({
+                          automation_enabled: !settings.automation_enabled,
+                          confirm_automation: confirmAuto,
+                        }),
+                      }),
+                    `Automation ${!settings.automation_enabled ? 'enabled' : 'paused'}`,
+                  )
+                }
+              >
+                {settings.automation_enabled ? 'Enabled (Turn Off)' : 'Off (Enable)'}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div className="checklist">
+          <b>Server Configuration Status</b>
+          <div className="checklist-item">
+            <span>Firebase Auth & Spark Free Tier</span>
+            <span className={`meta-chip ${settings.firebase_configured ? 'ok' : 'err'}`}>
+              {settings.firebase_configured ? 'Configured' : 'Missing'}
+            </span>
+          </div>
+          <div className="checklist-item">
+            <span>Gemini API (GEMINI_API_KEY / GEMINI_MODEL)</span>
+            <span className={`meta-chip ${settings.gemini_configured ? 'ok' : 'warn'}`}>
+              {settings.gemini_configured ? settings.gemini_model || 'Key set · choose free model' : 'Not set'}
+            </span>
+          </div>
+          <div className="checklist-item">
+            <span>Ollama (100% Free Local LLM)</span>
+            <span className={`meta-chip ${settings.ollama_configured ? 'ok' : 'warn'}`}>
+              {settings.ollama_configured ? settings.ollama_model || 'URL set' : 'Not set'}
+            </span>
+          </div>
+          <div className="checklist-item">
+            <span>YouTube OAuth (GOOGLE_CLIENT_ID/SECRET)</span>
+            <span className={`meta-chip ${settings.google_oauth_configured ? 'ok' : 'warn'}`}>
+              {settings.google_oauth_configured ? 'Configured' : 'Missing'}
+            </span>
+          </div>
+          <div className="checklist-item">
+            <span>Meta OAuth (META_APP_ID/SECRET)</span>
+            <span className={`meta-chip ${settings.meta_oauth_configured ? 'ok' : 'warn'}`}>
+              {settings.meta_oauth_configured ? 'Configured' : 'Missing'}
+            </span>
+          </div>
+          <div className="checklist-item">
+            <span>Default Media Bucket ({settings.storage?.provider || 'firebase_default'})</span>
+            <span className={`meta-chip ${settings.storage?.ready ? 'ok' : 'warn'}`}>
+              {settings.storage?.ready ? settings.storage?.defaultBucket || 'Ready' : 'Not configured'}
+            </span>
+          </div>
+        </div>
+      </section>
+
+      <section className="panel">
+        <div className="panel-header">
+          <div>
+            <h2>Database Backup & Recovery</h2>
+            <p>SQLite persistence + encrypted OAuth tokens</p>
+          </div>
+        </div>
+        <div className="draft-detail-box" style={{ marginTop: 14 }}>
+          <div>
+            <h4>Persistent Data Paths</h4>
+            <ul>
+              <li><code>data/studio.db</code> — SQLite database with forward schema migrations</li>
+              <li><code>data/assets/&lt;uid&gt;/</code> — Per-user imported source video assets</li>
+              <li><code>data/exports/&lt;uid&gt;/</code> — Per-user rendered 1080×1920 MP4 files</li>
+              <li>Token encryption source: <code>{settings.app_secret_source}</code></li>
+            </ul>
+          </div>
+          <div>
+            <h4>Backup & Restore Procedure</h4>
+            <ul>
+              <li>Stop the studio server before copying files so SQLite WAL journals flush cleanly.</li>
+              <li>Back up <code>data/studio.db</code>, <code>data/assets/</code>, <code>data/exports/</code>, and your <code>APP_SECRET</code> environment variable together.</li>
+              <li>Never commit <code>.env</code>, <code>data/</code>, or service account files to Git.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+    </div>
+  );
 }

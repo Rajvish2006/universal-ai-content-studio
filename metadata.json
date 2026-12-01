@@ -1,0 +1,8 @@
+{
+  "name": "Universal AI Content Studio",
+  "description": "Multi-channel AI content studio with admin authentication, user management, RSS trend discovery, and Gemini-powered short-form script generation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

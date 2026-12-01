@@ -1,81 +1,85 @@
 # Universal AI Content Studio
 
-Local-first Windows content workspace for independent YouTube and Instagram channel profiles. The build includes the React dashboard, FastAPI service, SQLite persistence and forward schema migrations, channel and custom niche management, source-linked RSS discovery, Ollama-assisted script drafting, a persistent SQLite job queue, channel-owned footage import, vertical FFmpeg rendering, OAuth account linking, and simulation-first safety defaults.
+Owner-isolated creator studio for managing independent YouTube and Instagram professional channel profiles, source-linked research & review, configurable Gemini/Ollama script drafting, vertical FFmpeg rendering, OAuth account linking, simulation-first publishing, persistent job scheduling, and official platform analytics.
 
-## Architecture
+## Runtime & Architecture
 
-- `frontend/`: React + Vite + Tailwind dashboard. It calls the API at `127.0.0.1:8000` and never receives OAuth secrets.
-- `backend/app/`: FastAPI routes, SQLAlchemy models, RSS research and local Ollama drafting, plus an APScheduler worker polling persistent jobs.
-- `data/studio.db`: SQLite database created on first run. Assets and exports stay under `data/`.
-- External services are adapters configured through `.env`. Simulation mode is enabled and public publishing is disabled by default.
-
-## Development checklist
-
-- [x] Inspect workspace; start clean project without overwriting an existing app.
-- [x] Establish API, database, frontend and provider boundaries.
-- [x] Create channel-specific data ownership and niche templates.
-- [x] Build local dashboard, channel manager, topic discovery and draft queue.
-- [x] Add local encryption-key setup, signed OAuth state, localhost-only services, and forward schema migration.
-- [x] Implement Google/YouTube and Instagram professional-account OAuth callbacks; encrypt token payloads at rest.
-- [x] Implement user-owned footage import, vertical FFmpeg render, ASS karaoke captions, thumbnail extraction, and NVENC probe with CPU fallback.
-- [x] Implement explicit YouTube resumable upload with confirmation IDs, retries, idempotency, and simulation-mode guard.
-- [ ] Implement secure external short-lived media storage and Instagram Reel publishing; local paths cannot be passed to Meta.
-- [ ] Implement narration, transcript-aligned captions, expanded source validation, and official platform analytics adapters.
-- [ ] Expand provider integration and application-recovery tests before production use.
+- **Frontend (`frontend/`)**: React + Vite + Tailwind workspace authenticating users via Firebase Auth Web SDK (`Email/Password` + `Google` popup) and calling `/api/*` with `Authorization: Bearer <firebase-id-token>`.
+- **Backend (`server.ts`, `server/`)**: Node.js 22 + Express TypeScript server (running on port `3000` for AI Studio preview and local Windows deployment) using `firebase-admin` `verifyIdToken()` and **SQLite** (`data/studio.db` via `better-sqlite3`) with forward schema migrations and strict `owner_uid` tenant isolation on every table and file path.
+  - *Architecture note*: The original repository used Python FastAPI; because the AI Studio container lacks `pip` and requires Node.js 22 (`server.ts`) on port `3000`, all routes, SQLite models, migrations, OAuth encryption, FFmpeg rendering, and publishing adapters were ported into modular TypeScript services under `server/`.
+- **Database (`data/studio.db`)**: SQLite in WAL mode with foreign keys enabled and versioned migrations in `schema_migrations`. User-uploaded footage and rendered exports are isolated under `data/assets/<uid>/` and `data/exports/<uid>/`.
 
 ## Requirements
 
-- Windows 11, Python 3.11+, Node.js 20+.
-- FFmpeg for rendering (optional for current dashboard and draft features).
-- Ollama is optional; configure `OLLAMA_URL` and `OLLAMA_MODEL` in `.env` for local script generation. Without it, the queue creates a review-only draft that prompts for source verification.
-- NVIDIA drivers/NVENC are optional; CPU fallback is intended when rendering is available.
+- **Node.js 22+** (runs TypeScript natively via `node server.ts` and Vite frontend build).
+- **FFmpeg & FFprobe** on `PATH` for vertical `1080×1920` rendering and duration probing (supports `h264_nvenc` with automatic CPU `libx264` fallback).
+- **Firebase Project** for user authentication (client config in `firebase-applet-config.json`).
 
-## Install and run
+## Local Windows Setup
 
-1. Run `install.bat`.
-2. Edit `.env` as needed. Keep the generated `APP_SECRET` private and back it up securely; losing it makes encrypted OAuth tokens unrecoverable.
-3. Run `start.bat` and open `http://127.0.0.1:5173`.
-4. API documentation is at `http://127.0.0.1:8000/docs`.
-5. Run `stop.bat` to stop the local services.
+1. Run `install.bat` (installs npm dependencies, copies `.env.example` to `.env` if missing, and builds the frontend).
+2. Edit `.env` with your environment secrets (never commit `.env` or `APP_SECRET`).
+3. Run `start.bat` (or `powershell -ExecutionPolicy Bypass -File start.ps1`) and open `http://127.0.0.1:3000`.
+4. Run `stop.bat` to stop the background server.
 
-For development, run the backend from the project root with `.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000`, and the frontend from `frontend` with `npm run dev`.
+For development:
+```bash
+npm run dev
+```
 
-## Database and backup
+## Firebase Authentication Setup (Required)
 
-Stop the app, then copy `data/studio.db` and the `data/assets` and `data/exports` folders to a private backup location. The database is created from SQLAlchemy models at startup. For a clean restore, stop the app and restore all three together. Do not put token keys or OAuth secrets in a public repository.
+Firebase Authentication secures user sign-in to Universal AI Content Studio itself (it is **separate** from YouTube/Instagram channel OAuth).
 
-## Provider setup
+1. Open [Firebase Console](https://console.firebase.google.com/) and select your project (`gleaming-dispatch-1kx2q` or your own project).
+2. Go to **Authentication -> Sign-in method** and enable:
+   - **Email/Password** (enables email signup, sign-in, verification emails, and password resets).
+   - **Google** (enables Google popup sign-in).
+3. Go to **Authentication -> Settings -> Authorized domains** and add:
+   - `127.0.0.1` and `localhost` (for local Windows use)
+   - `universal-ai-content-studio.ai.studio` and your AI Studio `.run.app` hostnames
+4. **Client configuration**: Stored in `firebase-applet-config.json` (contains public Firebase Web SDK identifiers and your default `storageBucket`, not server secrets).
+5. **Backend verification**: `server/auth.ts` initializes `firebase-admin/app` with `projectId` to verify Firebase ID tokens cryptographically (`verifyIdToken`) and derives `owner_uid` strictly from the verified token. If you later add Admin IAM user-management calls, configure `GOOGLE_APPLICATION_CREDENTIALS` or Application Default Credentials server-side (never commit service-account JSON keys).
 
-### Local LLM
+## All-Free Mode & Provider Configuration
 
-Install Ollama separately, download a model that fits available memory, then set `OLLAMA_URL` and `OLLAMA_MODEL`. Local drafting uses `/api/generate` with JSON output. Treat every generated item as a draft until its facts and rights have been reviewed.
+By default, the studio runs in **All-Free Mode** (`FREE_TIER_ONLY=true`) and uses free/local defaults everywhere: SQLite storage, local FFmpeg (`libx264`), free-tier Gemini models or local Ollama, free Gemini Flash-Lite TTS, and the Firebase / Google default bucket (`storageBucket` in `firebase-applet-config.json`).
 
-### YouTube
+### 1. AI Content Generation (`GEMINI_API_KEY` / `GEMINI_MODEL` or Ollama)
+- Set `LLM_PROVIDER=gemini`, `GEMINI_API_KEY` (in AI Studio **Settings -> Secrets** or `.env`), and `GEMINI_MODEL` to a free-tier model ID supported by your key (use `GET /api/ai/models` or the model dropdown in **Content & Media** to query usable models directly from your API key). Paid-only models are blocked while **All-Free Mode** is enabled (`403 PAID_MODEL_BLOCKED`), and unsupported or unset models fail clearly without silent fallback.
+- For 100% local offline generation, set `LLM_PROVIDER=ollama`, `OLLAMA_URL=http://127.0.0.1:11434`, and `OLLAMA_MODEL`.
 
-In Google Cloud Console, create a project, enable YouTube Data API v3, configure the OAuth consent screen, and create OAuth credentials. Add the local callback URI from `.env` to the credential. Add a YouTube channel profile and use its **Connect / refresh account** action. The upload adapter uses the official `videos.insert` resumable upload method; scheduled uploads are left private with `publishAt`, and uploads are never sent in simulation mode. API quota, account status, and Google verification rules still apply. See the [official upload guide](https://developers.google.com/youtube/data/guides/uploading_a_video).
+### 2. YouTube OAuth & Resumable Upload
+1. In Google Cloud Console, enable **YouTube Data API v3** and **YouTube Analytics API**.
+2. Create an OAuth 2.0 Web Client and add your callback URLs:
+   - Local: `http://127.0.0.1:3000/api/oauth/youtube/callback`
+   - Published: `https://universal-ai-content-studio.ai.studio/api/oauth/youtube/callback`
+3. Set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and optionally `GOOGLE_REDIRECT_URI`.
+4. Uploads default to `private`, support scheduled `publishAt` when `privacyStatus=private`, and are blocked whenever `SIMULATION_MODE` is enabled.
 
-### Instagram
+### 3. Meta / Instagram Professional Account & Default Bucket Media Staging
+1. Create a Meta App with **Instagram API with Instagram Login**, add callback URL `/api/oauth/instagram/callback` (for example `https://universal-ai-content-studio.ai.studio/api/oauth/instagram/callback`), and request:
+   - `instagram_business_basic`
+   - `instagram_business_content_publishing`
+   - `instagram_business_manage_insights`
+2. Set `META_APP_ID`, `META_APP_SECRET`, and `META_API_VERSION=v22.0`.
+3. Only **Business** or **Creator** professional Instagram accounts are eligible; personal accounts are rejected with an explanation during OAuth callback.
+4. Meta cannot fetch local file paths. By default (`MEDIA_STORAGE_PROVIDER=firebase_default`), signed-in creators stage rendered MP4s into `reels/<uid>/...` on the project's pre-configured Firebase default bucket (`gleaming-dispatch-1kx2q.firebasestorage.app` from `firebase-applet-config.json`, deploy `/storage.rules` in Firebase Storage). Free **Gemini Files API** (`ai.files.upload`, 48h ephemeral TTL) is also available for staging AI media. Optional S3/R2 override remains supported via `MEDIA_STORAGE_PROVIDER=s3`.
 
-Create a Meta developer app with Instagram API using Instagram Login, configure the redirect URI, and request only the professional-account basic and content-publishing permissions. Add an Instagram channel profile and use **Connect / refresh account**. The OAuth connection is implemented, but Reel publishing is disabled until short-lived signed media delivery is configured. A local disk path cannot be passed to Meta. The current Instagram Login API documents the `instagram_business_basic` and `instagram_business_content_publishing` permissions; verify the scopes enabled in your app dashboard before connecting. Check [Meta's Instagram API documentation](https://developers.facebook.com/docs/instagram-platform/) and its [Instagram API changelog](https://developers.facebook.com/docs/instagram/platform/instagram-api/changelog/).
+### 4. Optional Free Narration (TTS)
+- Disabled by default (`TTS_PROVIDER=none`). Set **Free Narration Voiceover** to `gemini` (or `TTS_PROVIDER=gemini`) to synthesize free WAV narration with `gemini-3.8-flash-lite-tts` using your existing `GEMINI_API_KEY` and mux it with FFmpeg. Paid ElevenLabs remains optional only when `TTS_PROVIDER=elevenlabs` and All-Free Mode is off. Captions are labeled as estimated from script unless transcript alignment is explicitly implemented.
 
-## Safety and limitations
+## Safety, Encryption & Backup
 
-- Simulation mode is on; no live publish request is made by the current build.
-- No social password is requested or stored. OAuth tokens are encrypted server-side using a local Fernet key. This is not Windows DPAPI yet; protect `.env` and the computer account.
-- RSS source lists are a small starting set. Discovery does not calculate live search volume, and no trend statistic is fabricated.
-- The queue creates reviewable scripts, but does not yet create voiceovers or automatically gather licensed assets. Subtitle timing is estimated from the text; it is not aligned to generated narration.
-- YouTube publishing is an explicit API action and needs a connected account, an approved rendered video, and simulation mode disabled. Full automatic cross-platform publishing is not ready: the scheduler, Instagram publishing, public media delivery, and analytics integrations remain to be completed.
-- Metrics are not fabricated; platform analytics are not yet connected.
-- Do not use third-party creator footage/music without appropriate rights.
+- **Simulation mode is ON by default** (`SIMULATION_MODE=true`) and **automation is OFF by default** (`AUTOMATION_ENABLED=false`). Live publishing requires turning simulation mode off, approving the draft, rendering an MP4, connecting an OAuth account, and checking explicit confirmation.
+- **Token encryption**: OAuth tokens are encrypted at rest with AES-256-GCM using `HKDF(APP_SECRET)`. Set a strong `APP_SECRET` in `.env` / Secrets and back it up securely.
+- **Backup & Restore**: Stop the app so SQLite WAL journals flush, then copy `data/studio.db`, `data/assets/`, `data/exports/`, and your `APP_SECRET` to a secure private location.
+- **Account Deletion**: On the **Profile** page, typing `DELETE MY ACCOUNT` revokes/disconnects platform OAuth tokens, deletes all SQLite rows and media files owned by your UID, and deletes your Firebase Auth user.
 
-## Troubleshooting
+## Running Checks & Tests
 
-- **UI cannot connect**: check that `start.bat` opened backend on port 8000; visit `/api/health`.
-- **Install fails**: verify Python and Node versions, rerun `install.bat`, and inspect terminal output.
-- **Draft falls back to review template**: verify Ollama is running and `OLLAMA_MODEL` exists locally.
-- **DB locked**: stop duplicate backend processes and restart the app.
-- **Encryption error**: ensure `.env` contains a valid generated Fernet `APP_SECRET`; replacing the key makes existing tokens unreadable.
-
-## Tests
-
-Activate `.venv`, set `PYTHONPATH=backend`, and run `pytest backend/tests`. Current automated checks cover API health and sensitive-niche initialization. Provider, renderer, OAuth, upload and recovery tests are still required before production use.
+```bash
+npm run lint
+npm run build
+npm test
+```

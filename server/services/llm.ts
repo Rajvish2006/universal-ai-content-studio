@@ -1,0 +1,545 @@
+import { GoogleGenAI, Type } from '@google/genai';
+import { config, redactSecrets } from '../config.ts';
+
+export interface DraftGenerationInput {
+  platform: 'youtube' | 'instagram';
+  niche: string;
+  topic: string;
+  language: string;
+  audience: string;
+  durationSeconds: number;
+  tone: string;
+  style: string;
+  sourceMaterial?: {
+    title?: string;
+    url?: string;
+    publisher?: string;
+    publishedAt?: string | null;
+    summary?: string;
+    verified?: boolean;
+  } | null;
+}
+
+export interface SuggestedScene {
+  timestamp_range: string;
+  visual_cue: string;
+  narration_line: string;
+}
+
+export interface SourcedFact {
+  fact: string;
+  source_url: string;
+}
+
+export interface StructuredDraftOutput {
+  title: string;
+  hook: string;
+  script: string;
+  description: string;
+  hashtags: string[];
+  suggested_scenes: SuggestedScene[];
+  sourced_facts: SourcedFact[];
+  creative_suggestions: string[];
+  claims_to_check: string[];
+  cited_source_urls: string[];
+  provider: 'gemini' | 'ollama';
+  model: string;
+}
+
+export interface AvailableModelInfo {
+  id: string;
+  displayName: string;
+  provider: 'gemini' | 'ollama';
+  tier: 'free' | 'paid';
+  supportedActions?: string[];
+}
+
+export const PAID_ONLY_GEMINI_MODELS = new Set([
+  'gemini-4-carbon',
+  'gemini-4-neon',
+  'gemini-4-argon',
+  'gemini-3-pro-image',
+  'gemini-nano-banana-2.1',
+  'gemini-3.1-flash-lite-image',
+  'gemini-omni-1.2-flash',
+  'genie-4',
+  'lyria-3-clip-preview',
+  'lyria-3-pro-preview',
+]);
+
+export function isPaidOnlyGeminiModel(modelId: string): boolean {
+  const clean = modelId.trim().replace(/^models\//, '').toLowerCase();
+  if (PAID_ONLY_GEMINI_MODELS.has(clean)) return true;
+  return /^(gemini-4-(carbon|neon|argon)|veo-|lyria-|genie-|.*-pro-image)/.test(clean);
+}
+
+export class ProviderError extends Error {
+  status: number;
+  code: string;
+  retryable: boolean;
+
+  constructor(message: string, status = 502, code = 'PROVIDER_ERROR', retryable = false) {
+    super(redactSecrets(message));
+    this.status = status;
+    this.code = code;
+    this.retryable = retryable;
+  }
+}
+
+export interface LLMProvider {
+  readonly name: 'gemini' | 'ollama';
+  listModels(options?: { freeTierOnly?: boolean }): Promise<AvailableModelInfo[]>;
+  generateDraft(
+    input: DraftGenerationInput,
+    modelOverride?: string,
+    options?: { freeTierOnly?: boolean },
+  ): Promise<StructuredDraftOutput>;
+}
+
+function buildDraftPrompt(input: DraftGenerationInput): string {
+  const sourceBlock = input.sourceMaterial
+    ? [
+        'SOURCE MATERIAL (preserve exact source URLs; mark unverified details in claims_to_check):',
+        `- Title: ${input.sourceMaterial.title || 'N/A'}`,
+        `- URL: ${input.sourceMaterial.url || 'N/A'}`,
+        `- Publisher: ${input.sourceMaterial.publisher || 'Unknown'}`,
+        `- Published At: ${input.sourceMaterial.publishedAt || 'Unknown'}`,
+        `- Verified Source Status: ${input.sourceMaterial.verified ? 'Verified RSS/publisher entry' : 'Unverified or partial metadata'}`,
+        `- Summary: ${input.sourceMaterial.summary || 'None provided'}`,
+      ].join('\n')
+    : 'SOURCE MATERIAL: None provided. Treat factual assertions carefully and list any factual statements in claims_to_check.';
+
+  return [
+    `Create a structured short-form video production draft for ${input.platform === 'youtube' ? 'YouTube Shorts' : 'Instagram Reels'}.`,
+    `Niche: ${input.niche}`,
+    `Topic: ${input.topic}`,
+    `Language: ${input.language}`,
+    `Target audience: ${input.audience || 'General viewers interested in ' + input.niche}`,
+    `Target duration: ${input.durationSeconds} seconds`,
+    `Tone: ${input.tone || 'Clear and informative'}`,
+    `Style: ${input.style || 'Educational'}`,
+    sourceBlock,
+    '',
+    'Strict output rules:',
+    '- Return valid JSON matching the requested schema.',
+    '- Strictly separate sourced_facts (ONLY facts directly supported by the provided source material with its exact source_url) from creative_suggestions (hooks, framing, visuals, pacing ideas).',
+    '- List every factual claim or statistic that a creator should independently verify in claims_to_check.',
+    '- Include cited_source_urls containing ONLY URLs actually present in the source material (empty array if none were provided). Never invent URLs.',
+    '- Do not include internal reasoning or chain-of-thought.',
+  ].join('\n');
+}
+
+export function validateStructuredDraftPayload(
+  raw: unknown,
+  provider: 'gemini' | 'ollama',
+  model: string,
+  allowedSourceUrl?: string,
+): StructuredDraftOutput {
+  if (!raw || typeof raw !== 'object') {
+    throw new ProviderError('Model returned malformed non-object JSON output.', 502, 'MALFORMED_OUTPUT', true);
+  }
+  const obj = raw as Record<string, unknown>;
+  const title = typeof obj.title === 'string' ? obj.title.trim() : '';
+  const hook = typeof obj.hook === 'string' ? obj.hook.trim() : '';
+  const script = typeof obj.script === 'string' ? obj.script.trim() : '';
+  const description = typeof obj.description === 'string' ? obj.description.trim() : '';
+
+  if (!title || !script) {
+    throw new ProviderError(
+      'Model output missed required "title" or "script" fields.',
+      502,
+      'INVALID_SCHEMA_OUTPUT',
+      true,
+    );
+  }
+
+  const hashtags = Array.isArray(obj.hashtags)
+    ? obj.hashtags
+        .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+        .slice(0, 20)
+        .map((x) => (x.startsWith('#') ? x.trim() : `#${x.trim()}`))
+    : [];
+
+  const suggested_scenes: SuggestedScene[] = Array.isArray(obj.suggested_scenes)
+    ? obj.suggested_scenes
+        .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
+        .slice(0, 12)
+        .map((s) => ({
+          timestamp_range: String(s.timestamp_range || '0-5s').slice(0, 40),
+          visual_cue: String(s.visual_cue || '').slice(0, 300),
+          narration_line: String(s.narration_line || '').slice(0, 500),
+        }))
+    : [];
+
+  const sourced_facts: SourcedFact[] = Array.isArray(obj.sourced_facts)
+    ? obj.sourced_facts
+        .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === 'object'))
+        .slice(0, 15)
+        .map((f) => ({
+          fact: String(f.fact || '').trim(),
+          source_url: String(f.source_url || allowedSourceUrl || '').trim(),
+        }))
+        .filter((f) => f.fact.length > 0)
+    : [];
+
+  const creative_suggestions = Array.isArray(obj.creative_suggestions)
+    ? obj.creative_suggestions.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 15)
+    : [];
+
+  const claims_to_check = Array.isArray(obj.claims_to_check)
+    ? obj.claims_to_check.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 20)
+    : [];
+
+  const rawCited = Array.isArray(obj.cited_source_urls)
+    ? obj.cited_source_urls.filter((x): x is string => typeof x === 'string' && /^https?:\/\//i.test(x.trim()))
+    : [];
+  const citedSet = new Set<string>(rawCited.map((u) => u.trim()));
+  if (allowedSourceUrl && /^https?:\/\//i.test(allowedSourceUrl)) {
+    citedSet.add(allowedSourceUrl);
+  }
+
+  return {
+    title: title.slice(0, 200),
+    hook: hook.slice(0, 500),
+    script: script.slice(0, 8000),
+    description: description.slice(0, 4000),
+    hashtags,
+    suggested_scenes,
+    sourced_facts,
+    creative_suggestions,
+    claims_to_check,
+    cited_source_urls: Array.from(citedSet),
+    provider,
+    model,
+  };
+}
+
+async function withTimeout<T>(promise: Promise<T>, ms: number, timeoutMessage: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new ProviderError(timeoutMessage, 504, 'TIMEOUT', true)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export class GeminiProvider implements LLMProvider {
+  readonly name = 'gemini' as const;
+  private client: GoogleGenAI | null;
+  private defaultModel: string;
+
+  constructor(apiKey: string = config.geminiApiKey, defaultModel: string = config.geminiModel) {
+    this.defaultModel = defaultModel.trim();
+    this.client = apiKey
+      ? new GoogleGenAI({
+          apiKey,
+          httpOptions: {
+            headers: {
+              'User-Agent': 'aistudio-build',
+            },
+          },
+        })
+      : null;
+  }
+
+  async listModels(options?: { freeTierOnly?: boolean }): Promise<AvailableModelInfo[]> {
+    if (!this.client) {
+      throw new ProviderError(
+        'GEMINI_API_KEY is not configured in server environment secrets.',
+        503,
+        'MISSING_GEMINI_KEY',
+        false,
+      );
+    }
+    try {
+      const pager = await withTimeout(this.client.models.list(), 15000, 'Timed out listing Gemini models');
+      const models: AvailableModelInfo[] = [];
+      for await (const m of pager) {
+        const actions = Array.isArray(m.supportedActions) ? m.supportedActions : [];
+        if (actions.length === 0 || actions.includes('generateContent')) {
+          const cleanId = String(m.name || '').replace(/^models\//, '');
+          if (cleanId) {
+            const tier: 'free' | 'paid' = isPaidOnlyGeminiModel(cleanId) ? 'paid' : 'free';
+            if (options?.freeTierOnly && tier === 'paid') continue;
+            models.push({
+              id: cleanId,
+              displayName: String(m.displayName || cleanId),
+              provider: 'gemini',
+              tier,
+              supportedActions: actions,
+            });
+          }
+        }
+      }
+      return models;
+    } catch (err) {
+      throw this.classifyGeminiError(err, 'listModels');
+    }
+  }
+
+  async generateDraft(
+    input: DraftGenerationInput,
+    modelOverride?: string,
+    options?: { freeTierOnly?: boolean },
+  ): Promise<StructuredDraftOutput> {
+    if (!this.client) {
+      throw new ProviderError(
+        'Gemini provider selected, but GEMINI_API_KEY is not configured in server secrets.',
+        503,
+        'MISSING_GEMINI_KEY',
+        false,
+      );
+    }
+    const modelId = (modelOverride || this.defaultModel || '').trim().replace(/^models\//, '');
+    if (!modelId) {
+      throw new ProviderError(
+        'GEMINI_MODEL is not configured. Set GEMINI_MODEL in environment variables or choose a free-tier model from /api/ai/models.',
+        422,
+        'MISSING_GEMINI_MODEL',
+        false,
+      );
+    }
+    if (options?.freeTierOnly && isPaidOnlyGeminiModel(modelId)) {
+      throw new ProviderError(
+        `Model "${modelId}" requires a paid Gemini API billing tier and is blocked while All-Free Mode is active. Choose a free-tier model or disable All-Free Mode in Settings.`,
+        403,
+        'PAID_MODEL_BLOCKED',
+        false,
+      );
+    }
+
+    const prompt = buildDraftPrompt(input);
+    const maxAttempts = 2;
+    let lastError: ProviderError | null = null;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const response = await withTimeout(
+          this.client.models.generateContent({
+            model: modelId,
+            contents: prompt,
+            config: {
+              systemInstruction:
+                'You are a factual, careful short-form video script editor. Output strict JSON only. Do not invent facts or URLs. Never output reasoning steps.',
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  title: { type: Type.STRING },
+                  hook: { type: Type.STRING },
+                  script: { type: Type.STRING },
+                  description: { type: Type.STRING },
+                  hashtags: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  suggested_scenes: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        timestamp_range: { type: Type.STRING },
+                        visual_cue: { type: Type.STRING },
+                        narration_line: { type: Type.STRING },
+                      },
+                      required: ['timestamp_range', 'visual_cue', 'narration_line'],
+                    },
+                  },
+                  sourced_facts: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        fact: { type: Type.STRING },
+                        source_url: { type: Type.STRING },
+                      },
+                      required: ['fact', 'source_url'],
+                    },
+                  },
+                  creative_suggestions: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  claims_to_check: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  cited_source_urls: { type: Type.ARRAY, items: { type: Type.STRING } },
+                },
+                required: [
+                  'title',
+                  'hook',
+                  'script',
+                  'description',
+                  'hashtags',
+                  'suggested_scenes',
+                  'sourced_facts',
+                  'creative_suggestions',
+                  'claims_to_check',
+                  'cited_source_urls',
+                ],
+              },
+            },
+          }),
+          35000,
+          `Gemini request timed out using model "${modelId}".`,
+        );
+
+        const text = (response.text ?? '').trim();
+        if (!text) {
+          throw new ProviderError('Gemini returned an empty response body.', 502, 'EMPTY_OUTPUT', true);
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          throw new ProviderError('Gemini returned malformed JSON output.', 502, 'MALFORMED_OUTPUT', true);
+        }
+        return validateStructuredDraftPayload(parsed, 'gemini', modelId, input.sourceMaterial?.url);
+      } catch (err) {
+        const classified = err instanceof ProviderError ? err : this.classifyGeminiError(err, modelId);
+        lastError = classified;
+        if (!classified.retryable || attempt === maxAttempts) {
+          throw classified;
+        }
+        await new Promise((r) => setTimeout(r, 800 * attempt));
+      }
+    }
+
+    throw lastError || new ProviderError('Gemini draft generation failed.', 502, 'PROVIDER_ERROR', false);
+  }
+
+  private classifyGeminiError(err: unknown, modelId: string): ProviderError {
+    const raw = err instanceof Error ? err.message : String(err);
+    const msg = redactSecrets(raw);
+    if (/404|NOT_FOUND|not found|is not supported/i.test(msg)) {
+      return new ProviderError(
+        `Configured Gemini model "${modelId}" is unsupported or unavailable for this API key. Check available models in Settings and update GEMINI_MODEL. No silent fallback was used.`,
+        400,
+        'UNSUPPORTED_MODEL',
+        false,
+      );
+    }
+    if (/429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(msg)) {
+      return new ProviderError(
+        'Gemini API rate limit or quota exceeded (429). Retry shortly or check your API billing tier.',
+        429,
+        'RATE_LIMITED',
+        true,
+      );
+    }
+    if (/401|403|PERMISSION_DENIED|API_KEY_INVALID|invalid api key/i.test(msg)) {
+      return new ProviderError(
+        'Gemini API key was rejected (401/403). Verify GEMINI_API_KEY in server Secrets.',
+        403,
+        'INVALID_API_KEY',
+        false,
+      );
+    }
+    if (/timeout|ETIMEDOUT|ECONNRESET|ENOTFOUND|fetch failed/i.test(msg)) {
+      return new ProviderError(`Gemini network/provider outage: ${msg.slice(0, 240)}`, 503, 'PROVIDER_OUTAGE', true);
+    }
+    return new ProviderError(`Gemini error: ${msg.slice(0, 300)}`, 502, 'PROVIDER_ERROR', false);
+  }
+}
+
+export class OllamaProvider implements LLMProvider {
+  readonly name = 'ollama' as const;
+  private baseUrl: string;
+  private defaultModel: string;
+
+  constructor(baseUrl: string = config.ollamaUrl, defaultModel: string = config.ollamaModel) {
+    this.baseUrl = baseUrl.replace(/\/+$/, '');
+    this.defaultModel = defaultModel.trim();
+  }
+
+  async listModels(): Promise<AvailableModelInfo[]> {
+    if (!this.baseUrl) {
+      throw new ProviderError('OLLAMA_URL is not configured in environment settings.', 503, 'MISSING_OLLAMA_URL', false);
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    try {
+      const res = await fetch(`${this.baseUrl}/api/tags`, { signal: ctrl.signal });
+      if (!res.ok) {
+        throw new ProviderError(`Ollama returned HTTP ${res.status} when listing models.`, 502, 'PROVIDER_OUTAGE', true);
+      }
+      const data = (await res.json()) as { models?: Array<{ name?: string }> };
+      return (data.models || [])
+        .map((m) => String(m.name || '').trim())
+        .filter(Boolean)
+        .map((id) => ({ id, displayName: id, provider: 'ollama' as const, tier: 'free' as const }));
+    } catch (err) {
+      if (err instanceof ProviderError) throw err;
+      throw new ProviderError(
+        `Could not connect to Ollama at ${this.baseUrl}: ${redactSecrets(err)}`,
+        503,
+        'PROVIDER_OUTAGE',
+        true,
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async generateDraft(
+    input: DraftGenerationInput,
+    modelOverride?: string,
+    _options?: { freeTierOnly?: boolean },
+  ): Promise<StructuredDraftOutput> {
+    if (!this.baseUrl) {
+      throw new ProviderError('OLLAMA_URL is not configured.', 503, 'MISSING_OLLAMA_URL', false);
+    }
+    const modelId = (modelOverride || this.defaultModel || '').trim();
+    if (!modelId) {
+      throw new ProviderError('OLLAMA_MODEL is not configured.', 422, 'MISSING_OLLAMA_MODEL', false);
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 45000);
+    try {
+      const res = await fetch(`${this.baseUrl}/api/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
+        body: JSON.stringify({
+          model: modelId,
+          prompt:
+            buildDraftPrompt(input) +
+            '\nReturn JSON object with keys: title, hook, script, description, hashtags, suggested_scenes, sourced_facts, creative_suggestions, claims_to_check, cited_source_urls.',
+          format: 'json',
+          stream: false,
+        }),
+      });
+      if (res.status === 404) {
+        throw new ProviderError(
+          `Ollama model "${modelId}" was not found on ${this.baseUrl}. Pull the model or update OLLAMA_MODEL.`,
+          400,
+          'UNSUPPORTED_MODEL',
+          false,
+        );
+      }
+      if (!res.ok) {
+        throw new ProviderError(`Ollama request failed with HTTP ${res.status}.`, res.status === 429 ? 429 : 502, 'PROVIDER_ERROR', res.status >= 500);
+      }
+      const data = (await res.json()) as { response?: string };
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(data.response || '');
+      } catch {
+        throw new ProviderError('Ollama returned malformed JSON output.', 502, 'MALFORMED_OUTPUT', true);
+      }
+      return validateStructuredDraftPayload(parsed, 'ollama', modelId, input.sourceMaterial?.url);
+    } catch (err) {
+      if (err instanceof ProviderError) throw err;
+      throw new ProviderError(`Ollama failure: ${redactSecrets(err)}`, 503, 'PROVIDER_OUTAGE', true);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
+export function createLlmProvider(
+  providerName: 'gemini' | 'ollama',
+  overrides?: { geminiModel?: string; ollamaModel?: string },
+): LLMProvider {
+  if (providerName === 'ollama') {
+    return new OllamaProvider(config.ollamaUrl, overrides?.ollamaModel || config.ollamaModel);
+  }
+  return new GeminiProvider(config.geminiApiKey, overrides?.geminiModel || config.geminiModel);
+}
