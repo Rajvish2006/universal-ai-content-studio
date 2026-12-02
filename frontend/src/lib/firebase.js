@@ -14,11 +14,16 @@ import {
 } from 'firebase/auth';
 import {
   getFirestore,
+  collection,
   doc,
   getDoc,
+  getDocs,
   getDocFromServer,
+  query,
+  where,
   setDoc,
   updateDoc,
+  deleteDoc,
   serverTimestamp,
 } from 'firebase/firestore';
 import {
@@ -186,6 +191,333 @@ export async function syncUserProfile(user) {
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, userPath);
     return null;
+  }
+}
+
+function toIsoString(val) {
+  if (!val) return '';
+  if (typeof val === 'string') return val;
+  if (typeof val?.toDate === 'function') return val.toDate().toISOString();
+  return '';
+}
+
+function clampStr(v, maxLen, fallback = '') {
+  const s = v === undefined || v === null ? fallback : String(v);
+  return s.slice(0, maxLen);
+}
+
+function clampNonEmpty(v, maxLen, fallback) {
+  const s = clampStr(v, maxLen).trim();
+  return s.length > 0 ? s : fallback;
+}
+
+function clampInt(v, min, max, fallback) {
+  const n = Math.round(Number(v));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+function isValidFirestoreId(id) {
+  return typeof id === 'string' && id.length >= 1 && id.length <= 128 && /^[a-zA-Z0-9_-]+$/.test(id);
+}
+
+const VALID_SUBTITLE_STYLES = ['Bold', 'Minimal', 'High Contrast', 'None'];
+const VALID_DRAFT_STATUSES = ['queued', 'draft', 'rendering', 'ready', 'published', 'failed', 'canceled'];
+const VALID_APPROVAL_STATUSES = ['pending_review', 'approved', 'rejected'];
+const VALID_REVIEW_STATUSES = ['pending', 'approved', 'rejected'];
+
+export async function fetchWorkspaceFromFirestore(uid) {
+  if (!uid || !auth.currentUser?.emailVerified) {
+    return { settings: null, channels: [], trends: [], drafts: [], published: [], knownDocs: new Map() };
+  }
+
+  const knownDocs = new Map();
+  let settings = null;
+
+  const settingsPath = `userSettings/${uid}`;
+  try {
+    const snap = await getDoc(doc(db, 'userSettings', uid));
+    if (snap.exists()) {
+      const d = snap.data();
+      settings = {
+        ...d,
+        createdAt: toIsoString(d.createdAt),
+        updatedAt: toIsoString(d.updatedAt),
+      };
+      knownDocs.set(settingsPath, { exists: true, status: 'active' });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, settingsPath);
+  }
+
+  const listOwnedCollection = async (colName) => {
+    try {
+      const q = query(collection(db, colName), where('ownerId', '==', uid));
+      const snap = await getDocs(q);
+      return snap.docs.map((docSnap) => {
+        const d = docSnap.data();
+        const docPath = `${colName}/${docSnap.id}`;
+        knownDocs.set(docPath, { exists: true, status: d.status || '' });
+        return {
+          id: docSnap.id,
+          ...d,
+          createdAt: toIsoString(d.createdAt),
+          updatedAt: toIsoString(d.updatedAt),
+        };
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, colName);
+      return [];
+    }
+  };
+
+  const [channels, trends, drafts, published] = await Promise.all([
+    listOwnedCollection('channels'),
+    listOwnedCollection('trends'),
+    listOwnedCollection('contentDrafts'),
+    listOwnedCollection('publishedPosts'),
+  ]);
+
+  return { settings, channels, trends, drafts, published, knownDocs };
+}
+
+async function upsertDocGuarded(colName, docId, mutablePayload, createOnlyPayload, hash, syncState) {
+  const docPath = `${colName}/${docId}`;
+  if (syncState.hashes.get(docPath) === hash) return;
+
+  const docRef = doc(db, colName, docId);
+  const meta = syncState.knownDocs.get(docPath);
+
+  try {
+    let existsOnServer = meta?.exists;
+    let docStatus = meta?.status || '';
+
+    if (meta === undefined && colName === 'userSettings') {
+      const existingSnap = await getDoc(docRef);
+      if (existingSnap.exists()) {
+        existsOnServer = true;
+        docStatus = existingSnap.data()?.status || 'active';
+        syncState.knownDocs.set(docPath, { exists: true, status: docStatus });
+      }
+    }
+
+    if (existsOnServer) {
+      if (colName === 'publishedPosts' || (colName === 'contentDrafts' && docStatus === 'published')) {
+        syncState.hashes.set(docPath, hash);
+        return;
+      }
+      try {
+        await updateDoc(docRef, {
+          ...mutablePayload,
+          updatedAt: serverTimestamp(),
+        });
+        syncState.knownDocs.set(docPath, { exists: true, status: mutablePayload.status || docStatus || '' });
+        syncState.hashes.set(docPath, hash);
+        return;
+      } catch (err) {
+        if (err?.code !== 'not-found') throw err;
+      }
+    }
+
+    await setDoc(docRef, {
+      ...createOnlyPayload,
+      ...mutablePayload,
+      createdAt: serverTimestamp(),
+      ...(colName === 'publishedPosts' ? {} : { updatedAt: serverTimestamp() }),
+    });
+    syncState.knownDocs.set(docPath, { exists: true, status: mutablePayload.status || '' });
+    syncState.hashes.set(docPath, hash);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, docPath);
+  }
+}
+
+export async function syncWorkspaceToFirestore(uid, exported, syncState) {
+  if (!uid || !auth.currentUser?.emailVerified || !exported) return;
+
+  // 1. UserSettings
+  if (exported.settings && isValidFirestoreId(uid)) {
+    const s = exported.settings;
+    const mutableSettings = {
+      simulationMode: Boolean(s.simulation_mode),
+      automationEnabled: Boolean(s.automation_enabled),
+      freeTierOnly: Boolean(s.free_tier_only),
+      llmProvider: s.llm_provider === 'ollama' ? 'ollama' : 'gemini',
+      geminiModel: clampStr(s.gemini_model, 120),
+      ollamaUrl: clampStr(s.ollama_url, 300),
+      ollamaModel: clampStr(s.ollama_model, 120),
+      ttsProvider: ['none', 'gemini', 'elevenlabs'].includes(s.tts_provider) ? s.tts_provider : 'none',
+      ttsVoice: ['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr'].includes(s.tts_voice) ? s.tts_voice : 'Kore',
+    };
+    const settingsHash = JSON.stringify(mutableSettings);
+    await upsertDocGuarded('userSettings', uid, mutableSettings, { ownerId: uid }, settingsHash, syncState);
+  }
+
+  // 2. Channels MUST sync before Trends / ContentDrafts / PublishedPosts (security rules verify parent channel ownership)
+  const syncedChannelIds = new Set();
+  for (const c of exported.channels || []) {
+    if (!isValidFirestoreId(c.cloud_id)) continue;
+    const mutableChannel = {
+      name: clampNonEmpty(c.name, 160, 'Channel'),
+      nicheName: clampNonEmpty(c.niche_name, 100, 'Other'),
+      language: clampNonEmpty(c.language, 40, 'English'),
+      audience: clampStr(c.audience, 200),
+      contentKind: clampStr(c.content_kind, 80, 'Educational Explainer'),
+      contentBrief: clampStr(c.content_brief, 300),
+      preferredFeedUrl: clampStr(c.preferred_feed_url, 300),
+      tone: clampStr(c.tone, 80, 'Clear and informative'),
+      durationSeconds: clampInt(c.duration_seconds, 10, 180, 35),
+      subtitleStyle: VALID_SUBTITLE_STYLES.includes(c.subtitle_style) ? c.subtitle_style : 'Bold',
+      postsPerDay: clampInt(c.posts_per_day, 1, 20, 1),
+      publishWindowStart: clampStr(c.publish_window_start, 5, '08:00'),
+      publishWindowEnd: clampStr(c.publish_window_end, 5, '22:00'),
+      timezone: clampNonEmpty(c.timezone, 80, 'Asia/Kolkata'),
+      agentEnabled: Boolean(c.agent_enabled),
+      agentGoal: clampStr(c.agent_goal, 400),
+      agentAutoApprove: Boolean(c.agent_auto_approve),
+      active: Boolean(c.active),
+    };
+    const createOnlyChannel = {
+      ownerId: uid,
+      platform: c.platform === 'instagram' ? 'instagram' : 'youtube',
+    };
+    const hash = JSON.stringify({ ...createOnlyChannel, ...mutableChannel });
+    await upsertDocGuarded('channels', c.cloud_id, mutableChannel, createOnlyChannel, hash, syncState);
+    syncedChannelIds.add(c.cloud_id);
+  }
+
+  // 3. Research Trends
+  for (const t of exported.trends || []) {
+    if (!isValidFirestoreId(t.cloud_id)) continue;
+    const chId = isValidFirestoreId(t.channel_cloud_id) && syncedChannelIds.has(t.channel_cloud_id) ? t.channel_cloud_id : '';
+    const mutableTrend = {
+      topic: clampNonEmpty(t.topic, 300, 'Topic'),
+      verified: Boolean(t.verified),
+      reviewStatus: VALID_REVIEW_STATUSES.includes(t.review_status) ? t.review_status : 'pending',
+      summary: clampStr(t.summary, 2000),
+    };
+    const createOnlyTrend = {
+      ownerId: uid,
+      channelId: chId,
+      nicheName: clampNonEmpty(t.niche_name, 100, 'Other'),
+      sourceTitle: clampNonEmpty(t.source_title, 300, 'Source'),
+      sourceUrl: clampNonEmpty(t.source_url, 500, 'https://example.com'),
+      publisher: clampStr(t.publisher, 160),
+      publishedAt: clampStr(t.published_at, 64),
+    };
+    const hash = JSON.stringify({ ...createOnlyTrend, ...mutableTrend });
+    await upsertDocGuarded('trends', t.cloud_id, mutableTrend, createOnlyTrend, hash, syncState);
+  }
+
+  // 4. Content Drafts
+  const syncedDraftIds = new Set();
+  for (const d of exported.drafts || []) {
+    if (!isValidFirestoreId(d.cloud_id) || !isValidFirestoreId(d.channel_cloud_id)) continue;
+    if (!syncedChannelIds.has(d.channel_cloud_id)) continue;
+    const tags = Array.isArray(d.hashtags)
+      ? d.hashtags
+          .map((x) => clampStr(x, 60).trim())
+          .filter(Boolean)
+          .slice(0, 20)
+      : [];
+    const mutableDraft = {
+      title: clampNonEmpty(d.title, 300, 'Untitled Draft'),
+      hook: clampStr(d.hook, 500),
+      topic: clampNonEmpty(d.topic, 300, 'General'),
+      language: clampNonEmpty(d.language, 40, 'English'),
+      durationSeconds: clampInt(d.duration_seconds, 5, 180, 35),
+      tone: clampStr(d.tone, 80, 'Educational'),
+      script: clampStr(d.script, 8000),
+      description: clampStr(d.description, 5000),
+      hashtags: tags,
+      subtitleStyle: VALID_SUBTITLE_STYLES.includes(d.subtitle_style) ? d.subtitle_style : 'Bold',
+      captionText: clampStr(d.caption_text, 5000),
+      approvalStatus: VALID_APPROVAL_STATUSES.includes(d.approval_status) ? d.approval_status : 'pending_review',
+      status: VALID_DRAFT_STATUSES.includes(d.status) ? d.status : 'draft',
+      stagedVideoUrl: clampStr(d.staged_video_url, 1500),
+      stagedStoragePath: clampStr(d.staged_storage_path, 500),
+      batchId: clampStr(d.batch_id, 128),
+      waveIndex: clampInt(d.wave_index, 0, 1000, 0),
+      autoRender: Boolean(d.auto_render),
+      includeNarration: Boolean(d.include_narration),
+      autoPublish: Boolean(d.auto_publish),
+      scheduledPublishAt: clampStr(d.scheduled_publish_at, 64),
+      providerName: clampStr(d.provider_name, 40),
+      modelId: clampStr(d.model_id, 120),
+    };
+    const createOnlyDraft = {
+      ownerId: uid,
+      channelId: d.channel_cloud_id,
+    };
+    const hash = JSON.stringify({ ...createOnlyDraft, ...mutableDraft });
+    await upsertDocGuarded('contentDrafts', d.cloud_id, mutableDraft, createOnlyDraft, hash, syncState);
+    syncedDraftIds.add(d.cloud_id);
+  }
+
+  // 5. Published Posts
+  for (const p of exported.published || []) {
+    if (!isValidFirestoreId(p.cloud_id) || !isValidFirestoreId(p.channel_cloud_id) || !isValidFirestoreId(p.content_cloud_id)) continue;
+    if (!syncedChannelIds.has(p.channel_cloud_id) || !syncedDraftIds.has(p.content_cloud_id)) continue;
+    const createPost = {
+      ownerId: uid,
+      channelId: p.channel_cloud_id,
+      contentId: p.content_cloud_id,
+      platform: p.platform === 'instagram' ? 'instagram' : 'youtube',
+      platformPostId: clampNonEmpty(p.platform_post_id, 200, 'post'),
+      platformUrl: clampStr(p.platform_url, 500),
+      privacyStatus: clampStr(p.privacy_status, 40, 'private'),
+      publishedAt: clampNonEmpty(p.published_at, 64, new Date().toISOString()),
+    };
+    const hash = JSON.stringify(createPost);
+    await upsertDocGuarded('publishedPosts', p.cloud_id, {}, createPost, hash, syncState);
+  }
+}
+
+export async function deleteChannelFromFirestore(channelCloudId, cascadeCloudIds, syncState) {
+  if (!auth.currentUser?.emailVerified || !isValidFirestoreId(channelCloudId)) return;
+  const delDoc = async (colName, id) => {
+    if (!isValidFirestoreId(id)) return;
+    const docPath = `${colName}/${id}`;
+    try {
+      await deleteDoc(doc(db, colName, id));
+      syncState?.knownDocs?.delete(docPath);
+      syncState?.hashes?.delete(docPath);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, docPath);
+    }
+  };
+
+  for (const id of cascadeCloudIds?.published || []) await delDoc('publishedPosts', id);
+  for (const id of cascadeCloudIds?.drafts || []) await delDoc('contentDrafts', id);
+  for (const id of cascadeCloudIds?.trends || []) await delDoc('trends', id);
+  await delDoc('channels', channelCloudId);
+}
+
+export async function purgeUserWorkspaceFromFirestore(uid) {
+  if (!uid || !auth.currentUser?.emailVerified) return;
+  const cols = ['publishedPosts', 'contentDrafts', 'trends', 'channels'];
+  for (const colName of cols) {
+    try {
+      const snap = await getDocs(query(collection(db, colName), where('ownerId', '==', uid)));
+      for (const docSnap of snap.docs) {
+        const docPath = `${colName}/${docSnap.id}`;
+        try {
+          await deleteDoc(docSnap.ref);
+        } catch (err) {
+          handleFirestoreError(err, OperationType.DELETE, docPath);
+        }
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, colName);
+    }
+  }
+  for (const singleton of ['userSettings', 'users']) {
+    const docPath = `${singleton}/${uid}`;
+    try {
+      await deleteDoc(doc(db, singleton, uid));
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, docPath);
+    }
   }
 }
 

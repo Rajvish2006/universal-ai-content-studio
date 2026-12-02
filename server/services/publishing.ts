@@ -7,7 +7,7 @@ import { resolveSafePath } from '../security.ts';
 import { ensureValidAccessToken } from './oauth.ts';
 import { getMediaStorageStatus, isValidDefaultBucketUrl, uploadAndSignVideoForMeta } from './storage.ts';
 
-import { buildSrtSubtitles, mapLanguageToIso639 } from './media.ts';
+import { buildSrtSubtitles, getOwnerExportPath, mapLanguageToIso639 } from './media.ts';
 
 export interface YouTubePublishOptions {
   privacyStatus?: 'private' | 'unlisted' | 'public';
@@ -99,12 +99,21 @@ export async function publishToYouTube(
     );
   }
 
-  if (!project.rendered_path) {
-    throw Object.assign(new Error('Render a vertical MP4 asset for this draft before publishing.'), { status: 409 });
+  let safeRenderedPath: string | null = project.rendered_path ? resolveSafePath(EXPORTS_DIR, project.rendered_path) : null;
+  if ((!safeRenderedPath || !fs.existsSync(safeRenderedPath)) && (project as { staged_video_url?: string | null }).staged_video_url) {
+    const stagedUrl = String((project as { staged_video_url?: string | null }).staged_video_url || '');
+    if (isValidDefaultBucketUrl(stagedUrl, ownerUid)) {
+      const resp = await fetchFn(stagedUrl);
+      if (resp.ok) {
+        const dest = getOwnerExportPath(ownerUid, channel.id, project.id);
+        fs.writeFileSync(dest, Buffer.from(await resp.arrayBuffer()));
+        db.prepare('UPDATE content_projects SET rendered_path = ?, updated_at = ? WHERE id = ?').run(dest, nowIso(), project.id);
+        safeRenderedPath = dest;
+      }
+    }
   }
-  const safeRenderedPath = resolveSafePath(EXPORTS_DIR, project.rendered_path);
-  if (!fs.existsSync(safeRenderedPath)) {
-    throw Object.assign(new Error('Rendered video file is missing on disk. Re-render before publishing.'), { status: 409 });
+  if (!safeRenderedPath || !fs.existsSync(safeRenderedPath)) {
+    throw Object.assign(new Error('Render a vertical MP4 asset for this draft before publishing.'), { status: 409 });
   }
 
   const existingPost = db
@@ -464,12 +473,12 @@ export async function publishToInstagramReel(
   if (project.approval_status !== 'approved') {
     throw Object.assign(new Error('Content must be approved before publishing.'), { status: 409 });
   }
-  if (!project.rendered_path) {
+  let safeRenderedPath: string | null = project.rendered_path ? resolveSafePath(EXPORTS_DIR, project.rendered_path) : null;
+  const hasLocalRenderedFile = Boolean(safeRenderedPath && fs.existsSync(safeRenderedPath));
+  const stagedUrl = String((project as { staged_video_url?: string | null }).staged_video_url || '').trim();
+  const hasValidStagedUrl = Boolean(stagedUrl && isValidDefaultBucketUrl(stagedUrl, ownerUid));
+  if (!hasLocalRenderedFile && !hasValidStagedUrl) {
     throw Object.assign(new Error('Render a vertical MP4 video before publishing.'), { status: 409 });
-  }
-  const safeRenderedPath = resolveSafePath(EXPORTS_DIR, project.rendered_path);
-  if (!fs.existsSync(safeRenderedPath)) {
-    throw Object.assign(new Error('Rendered MP4 file does not exist on disk.'), { status: 409 });
   }
 
   const existingPost = db
@@ -578,10 +587,22 @@ export async function publishToInstagramReel(
 
     if (!containerId) {
       let videoUrl = '';
-      if (usingDefaultBucket && project.staged_video_url) {
+      if (usingDefaultBucket && hasValidStagedUrl) {
         appendJobEvent(db, jobId, ownerUid, `Using default bucket HTTPS URL (${storageStatus.defaultBucket})...`, 25);
-        videoUrl = project.staged_video_url;
+        videoUrl = stagedUrl;
       } else {
+        if ((!safeRenderedPath || !fs.existsSync(safeRenderedPath)) && hasValidStagedUrl) {
+          const dlRes = await fetchFn(stagedUrl);
+          if (dlRes.ok) {
+            const dest = getOwnerExportPath(ownerUid, channel.id, project.id);
+            fs.writeFileSync(dest, Buffer.from(await dlRes.arrayBuffer()));
+            db.prepare('UPDATE content_projects SET rendered_path = ?, updated_at = ? WHERE id = ?').run(dest, nowIso(), project.id);
+            safeRenderedPath = dest;
+          }
+        }
+        if (!safeRenderedPath || !fs.existsSync(safeRenderedPath)) {
+          throw Object.assign(new Error('Rendered MP4 file does not exist on disk.'), { status: 409 });
+        }
         appendJobEvent(db, jobId, ownerUid, 'Uploading rendered MP4 to short-lived HTTPS object storage...', 20);
         const signed = await uploadAndSignVideoForMeta({
           filePath: safeRenderedPath,

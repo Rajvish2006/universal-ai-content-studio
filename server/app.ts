@@ -13,12 +13,13 @@ import {
   redactSecrets,
   validateOllamaUrl,
 } from './config.ts';
-import { addOwnerLog, getOrInitUserSettings, nowIso } from './db.ts';
+import { addOwnerLog, ensureOwnerCloudIds, getOrInitUserSettings, nowIso } from './db.ts';
 import { createAuthMiddleware, type AuthedRequest, type TokenVerifier } from './auth.ts';
 import { resolveSafePath } from './security.ts';
 import { createLlmProvider, ProviderError } from './services/llm.ts';
 import { discoverNicheTrends } from './services/research.ts';
 import {
+  VALID_GEMINI_TTS_VOICES,
   buildSrtSubtitles,
   cancelRenderJobProcess,
   detectMediaToolchain,
@@ -26,6 +27,7 @@ import {
   probeMediaDuration,
   runPersistentRenderJob,
 } from './services/media.ts';
+import { runChannelAutomationAgent } from './services/agent.ts';
 import {
   disconnectChannelAccount,
   getRedirectUri,
@@ -373,6 +375,8 @@ export function createStudioApp(
         connected: Boolean(r.connected),
         active: Boolean(r.active),
         approval_required: Boolean(r.approval_required),
+        agent_enabled: Boolean(r.agent_enabled),
+        agent_auto_approve: Boolean(r.agent_auto_approve),
         preferred_times: JSON.parse(String(r.preferred_times_json || '["12:30"]')),
       })),
     );
@@ -496,12 +500,38 @@ export function createStudioApp(
   app.delete('/api/channels/:channel_id', requireAuth, async (req: AuthedRequest, res) => {
     const uid = req.authUser!.uid;
     const channelId = Number(req.params.channel_id);
-    const channel = db.prepare('SELECT id FROM channels WHERE id = ? AND owner_uid = ?').get(channelId, uid);
+    const channel = db.prepare('SELECT id, cloud_id FROM channels WHERE id = ? AND owner_uid = ?').get(channelId, uid) as
+      | { id: number; cloud_id: string | null }
+      | undefined;
     if (!channel) return res.status(404).json({ detail: 'Channel not found' });
+
+    const draftCloudIds = (
+      db
+        .prepare("SELECT cloud_id FROM content_projects WHERE channel_id = ? AND owner_uid = ? AND cloud_id IS NOT NULL AND cloud_id != ''")
+        .all(channelId, uid) as Array<{ cloud_id: string }>
+    ).map((r) => r.cloud_id);
+    const trendCloudIds = (
+      db
+        .prepare("SELECT cloud_id FROM trends WHERE channel_id = ? AND owner_uid = ? AND cloud_id IS NOT NULL AND cloud_id != ''")
+        .all(channelId, uid) as Array<{ cloud_id: string }>
+    ).map((r) => r.cloud_id);
+    const postCloudIds = (
+      db
+        .prepare("SELECT cloud_id FROM published_posts WHERE channel_id = ? AND owner_uid = ? AND cloud_id IS NOT NULL AND cloud_id != ''")
+        .all(channelId, uid) as Array<{ cloud_id: string }>
+    ).map((r) => r.cloud_id);
 
     await disconnectChannelAccount(db, uid, channelId).catch(() => {});
     db.prepare('DELETE FROM channels WHERE id = ? AND owner_uid = ?').run(channelId, uid);
-    res.json({ deleted: true });
+    res.json({
+      deleted: true,
+      cloud_id: channel.cloud_id || null,
+      cascade_cloud_ids: {
+        drafts: draftCloudIds,
+        trends: trendCloudIds,
+        published: postCloudIds,
+      },
+    });
   });
 
   // --- OAuth-only Account Linking ---
@@ -1045,9 +1075,12 @@ export function createStudioApp(
           batch_id: string | null;
           title: string;
           hook: string;
+          topic: string;
+          tone: string;
           duration_seconds: number;
           script: string;
           scenes_json: string;
+          include_narration?: number;
           subtitle_style?: string;
         }
       | undefined;
@@ -1066,10 +1099,14 @@ export function createStudioApp(
       return res.status(404).json({ detail: 'Requested channel video asset was not found.' });
     }
 
+    const userSettings = getOrInitUserSettings(db, uid);
     const subtitleStyle = ['Bold', 'Minimal', 'High Contrast', 'None'].includes(String(req.body?.subtitle_style))
       ? String(req.body.subtitle_style)
       : project.subtitle_style || 'Bold';
-    const includeNarration = Boolean(req.body?.include_narration);
+    const includeNarration =
+      req.body?.include_narration !== undefined
+        ? Boolean(req.body.include_narration)
+        : Boolean(project.include_narration || userSettings.tts_provider !== 'none' || config.geminiApiKey);
     const now = nowIso();
 
     // Non-blocking background queue mode for smooth UI transitions
@@ -1092,6 +1129,7 @@ export function createStudioApp(
         batch_id: project.batch_id || `single-${project.id}`,
         status: 'rendering',
         subtitle_style: subtitleStyle,
+        include_narration: includeNarration,
       });
     }
 
@@ -1107,29 +1145,34 @@ export function createStudioApp(
       "UPDATE content_projects SET include_narration = ?, subtitle_style = ?, status = 'rendering', updated_at = ? WHERE id = ?",
     ).run(includeNarration ? 1 : 0, subtitleStyle, now, project.id);
 
-    const userSettings = getOrInitUserSettings(db, uid);
     const suggestedScenes = JSON.parse(project.scenes_json || '[]') as Array<{
       timestamp_range?: string;
       visual_cue?: string;
       narration_line?: string;
+      image_search_query?: string;
+      visual_motif?: string;
     }>;
 
     try {
-      const { outputPath, subtitlePath, encoder, mode } = await runPersistentRenderJob(db, {
-        jobId,
-        ownerUid: uid,
-        channelId: project.channel_id,
-        contentId: project.id,
-        assetPath: asset?.path || null,
-        durationSeconds: project.duration_seconds || 35,
-        includeNarration,
-        ttsProvider: userSettings.tts_provider,
-        subtitleStyle,
-        title: project.title,
-        hook: project.hook,
-        scriptText: project.script,
-        suggestedScenes,
-      });
+      const { outputPath, subtitlePath, encoder, mode, narrationIncluded, sceneCount, visualSources } =
+        await runPersistentRenderJob(db, {
+          jobId,
+          ownerUid: uid,
+          channelId: project.channel_id,
+          contentId: project.id,
+          assetPath: asset?.path || null,
+          durationSeconds: project.duration_seconds || 35,
+          includeNarration,
+          ttsProvider: userSettings.tts_provider,
+          ttsVoice: userSettings.tts_voice,
+          tone: project.tone,
+          subtitleStyle,
+          title: project.title,
+          hook: project.hook,
+          topic: project.topic,
+          scriptText: project.script,
+          suggestedScenes,
+        });
       const doneAt = nowIso();
       db.prepare(
         "UPDATE content_projects SET rendered_path = ?, subtitle_path = ?, render_encoder = ?, subtitle_style = ?, status = 'ready', updated_at = ? WHERE id = ?",
@@ -1143,8 +1186,11 @@ export function createStudioApp(
         content_id: project.id,
         encoder,
         render_mode: mode,
+        narration_included: narrationIncluded,
+        scene_count: sceneCount,
+        visual_sources: visualSources,
         subtitle_style: subtitleStyle,
-        caption_alignment: 'estimated_from_script',
+        caption_alignment: narrationIncluded ? 'audio_duration_synced' : 'estimated_from_script',
         url: `/api/exports/${project.channel_id}/${project.id}`,
         subtitle_url: `/api/exports/${project.channel_id}/${project.id}/subtitles`,
       });
@@ -1462,7 +1508,7 @@ export function createStudioApp(
     const rows = db
       .prepare(
         `SELECT cp.id, cp.channel_id, cp.batch_id, cp.title, cp.topic, cp.status, cp.approval_status,
-                cp.script, cp.rendered_path, cp.subtitle_path, cp.subtitle_style, cp.caption_text,
+                cp.script, cp.rendered_path, cp.staged_video_url, cp.subtitle_path, cp.subtitle_style, cp.caption_text,
                 cp.auto_render, cp.wave_index, cp.generate_at, cp.scheduled_publish_at, cp.production_brief_json,
                 cp.created_at, cp.updated_at,
                 c.name AS channel_name, c.platform AS channel_platform,
@@ -1485,6 +1531,7 @@ export function createStudioApp(
       const explicitBatchId = typeof r.batch_id === 'string' && r.batch_id.trim() ? r.batch_id.trim() : '';
       const hasRenderOrActive =
         Boolean(r.rendered_path) ||
+        Boolean(r.staged_video_url) ||
         ['queued', 'rendering', 'failed'].includes(String(r.status || '')) ||
         Boolean(r.job_id);
       if (!explicitBatchId && !hasRenderOrActive) continue;
@@ -1506,12 +1553,13 @@ export function createStudioApp(
           contentKind = '';
         }
 
+        const hasItemVideo = (i: Record<string, unknown>) => Boolean(i.rendered_path) || Boolean(i.staged_video_url);
         const totalItems = sortedItems.length;
         const scriptsCompleted = sortedItems.filter((i) => String(i.script || '').trim().length > 0).length;
         const scriptsPending = sortedItems.filter(
           (i) => String(i.script || '').trim().length === 0 && i.status !== 'canceled' && i.status !== 'failed',
         ).length;
-        const videosCompleted = sortedItems.filter((i) => Boolean(i.rendered_path)).length;
+        const videosCompleted = sortedItems.filter(hasItemVideo).length;
         const videosRendering = sortedItems.filter(
           (i) => i.status === 'rendering' || (i.job_type === 'render' && (i.job_status === 'pending' || i.job_status === 'running')),
         ).length;
@@ -1519,7 +1567,7 @@ export function createStudioApp(
         const approvedCount = sortedItems.filter((i) => i.approval_status === 'approved').length;
         const failedCount = sortedItems.filter((i) => i.status === 'failed' || i.job_status === 'failed').length;
         const canceledCount = sortedItems.filter((i) => i.status === 'canceled').length;
-        const expectsRender = sortedItems.some((i) => Number(i.auto_render) === 1 || Boolean(i.rendered_path) || i.job_type === 'render');
+        const expectsRender = sortedItems.some((i) => Number(i.auto_render) === 1 || hasItemVideo(i) || i.job_type === 'render');
 
         let currentPhase = 'ready_for_review';
         if (canceledCount === totalItems) {
@@ -1537,8 +1585,19 @@ export function createStudioApp(
         }
 
         const activeDenom = Math.max(1, totalItems - canceledCount);
+        const partialRenderFraction = sortedItems.reduce((sum, it) => {
+          if (it.status === 'canceled' || hasItemVideo(it)) return sum;
+          if (it.job_type === 'render' && it.job_status === 'running') {
+            const p = Math.max(0, Math.min(99, Number(it.job_progress || 0)));
+            return sum + p / 100;
+          }
+          return sum;
+        }, 0);
         const overallProgress = expectsRender
-          ? Math.min(100, Math.round(((scriptsCompleted + videosCompleted) / (activeDenom * 2)) * 100))
+          ? Math.min(
+              100,
+              Math.round(((scriptsCompleted + videosCompleted + partialRenderFraction) / (activeDenom * 2)) * 100),
+            )
           : Math.min(100, Math.round((scriptsCompleted / activeDenom) * 100));
 
         const waveMap = new Map<
@@ -1556,7 +1615,7 @@ export function createStudioApp(
           };
           cur.total++;
           if (String(it.script || '').trim().length > 0) cur.scripts_done++;
-          if (Boolean(it.rendered_path)) cur.videos_done++;
+          if (hasItemVideo(it)) cur.videos_done++;
           waveMap.set(wIdx, cur);
         }
 
@@ -1594,6 +1653,7 @@ export function createStudioApp(
             caption_text: String(it.caption_text || ''),
             has_script: String(it.script || '').trim().length > 0,
             rendered_url: it.rendered_path ? `/api/exports/${it.channel_id}/${it.id}` : null,
+            staged_video_url: it.staged_video_url ? String(it.staged_video_url) : null,
             subtitle_url:
               it.subtitle_path || it.rendered_path || String(it.script || '').trim()
                 ? `/api/exports/${it.channel_id}/${it.id}/subtitles`
@@ -1811,6 +1871,7 @@ export function createStudioApp(
       ollama_url: userSettings.ollama_url || config.ollamaUrl,
       ollama_model: userSettings.ollama_model || config.ollamaModel,
       tts_provider: userSettings.tts_provider,
+      tts_voice: userSettings.tts_voice || config.geminiTtsVoice || 'Kore',
       timezone: config.timezone,
       gemini_configured: Boolean(config.geminiApiKey),
       ollama_configured: Boolean(userSettings.ollama_url || config.ollamaUrl),
@@ -1875,6 +1936,10 @@ export function createStudioApp(
       updates.push('tts_provider = ?');
       params.push(req.body.tts_provider);
     }
+    if (typeof req.body?.tts_voice === 'string' && VALID_GEMINI_TTS_VOICES.includes(req.body.tts_voice as (typeof VALID_GEMINI_TTS_VOICES)[number])) {
+      updates.push('tts_voice = ?');
+      params.push(req.body.tts_voice);
+    }
     if (updates.length > 0) {
       updates.push('updated_at = ?');
       params.push(nowIso(), uid);
@@ -1883,12 +1948,622 @@ export function createStudioApp(
     res.json(getOrInitUserSettings(db, uid));
   });
 
+  // --- Free-Tier AI Channel Automation Agent ---
+  app.get('/api/agent/runs', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const channelId = req.query.channel_id ? Number(req.query.channel_id) : null;
+    const rows = (
+      channelId
+        ? db
+            .prepare(
+              `SELECT ar.*, c.name AS channel_name, c.platform AS channel_platform
+               FROM agent_runs ar
+               JOIN channels c ON c.id = ar.channel_id
+               WHERE ar.owner_uid = ? AND ar.channel_id = ?
+               ORDER BY ar.created_at DESC LIMIT 30`,
+            )
+            .all(uid, channelId)
+        : db
+            .prepare(
+              `SELECT ar.*, c.name AS channel_name, c.platform AS channel_platform
+               FROM agent_runs ar
+               JOIN channels c ON c.id = ar.channel_id
+               WHERE ar.owner_uid = ?
+               ORDER BY ar.created_at DESC LIMIT 30`,
+            )
+            .all(uid)
+    ) as Array<Record<string, unknown>>;
+
+    res.json(
+      rows.map((r) => ({
+        ...r,
+        steps: JSON.parse(String(r.steps_json || '[]')),
+        actions: JSON.parse(String(r.actions_json || '[]')),
+      })),
+    );
+  });
+
+  app.patch('/api/channels/:channel_id/agent-policy', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const channelId = Number(req.params.channel_id);
+    const channel = db.prepare('SELECT id FROM channels WHERE id = ? AND owner_uid = ?').get(channelId, uid);
+    if (!channel) return res.status(404).json({ detail: 'Channel not found' });
+
+    const updates: string[] = [];
+    const params: unknown[] = [];
+    if (typeof req.body?.agent_enabled === 'boolean') {
+      updates.push('agent_enabled = ?');
+      params.push(req.body.agent_enabled ? 1 : 0);
+    }
+    if (typeof req.body?.agent_auto_approve === 'boolean') {
+      updates.push('agent_auto_approve = ?');
+      params.push(req.body.agent_auto_approve ? 1 : 0);
+    }
+    if (typeof req.body?.agent_goal === 'string') {
+      updates.push('agent_goal = ?');
+      params.push(req.body.agent_goal.trim().slice(0, 400));
+    }
+    if (updates.length > 0) {
+      updates.push('updated_at = ?');
+      params.push(nowIso(), channelId, uid);
+      db.prepare(`UPDATE channels SET ${updates.join(', ')} WHERE id = ? AND owner_uid = ?`).run(...params);
+    }
+    const updated = db.prepare('SELECT * FROM channels WHERE id = ? AND owner_uid = ?').get(channelId, uid) as Record<string, unknown>;
+    res.json({
+      ...updated,
+      agent_enabled: Boolean(updated.agent_enabled),
+      agent_auto_approve: Boolean(updated.agent_auto_approve),
+    });
+  });
+
+  app.post('/api/agent/run', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const channelId = Number(req.body?.channel_id);
+    if (!Number.isInteger(channelId) || channelId <= 0) {
+      return res.status(422).json({ detail: 'channel_id is required' });
+    }
+    try {
+      const result = await runChannelAutomationAgent(db, uid, {
+        channelId,
+        goal: typeof req.body?.goal === 'string' ? req.body.goal : undefined,
+        triggerType: 'manual',
+        allowAutoApprove: typeof req.body?.allow_auto_approve === 'boolean' ? req.body.allow_auto_approve : undefined,
+      });
+      void processNextPendingJob(db);
+      res.status(200).json(result);
+    } catch (err) {
+      if (err instanceof ProviderError) {
+        return res.status(err.status).json({ detail: err.message, code: err.code });
+      }
+      const status = (err as { status?: number })?.status || 500;
+      res.status(status).json({ detail: redactSecrets(err) });
+    }
+  });
+
   app.get('/api/logs', requireAuth, (req: AuthedRequest, res) => {
     const uid = req.authUser!.uid;
     const rows = db
       .prepare('SELECT * FROM system_logs WHERE owner_uid = ? ORDER BY created_at DESC LIMIT 120')
       .all(uid) as Array<{ message: string; [k: string]: unknown }>;
     res.json(rows.map((r) => ({ ...r, message: redactSecrets(r.message) })));
+  });
+
+  // --- Cloud Firestore Workspace Snapshot Sync (Survives Container Republishes) ---
+  app.get('/api/workspace/export', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    ensureOwnerCloudIds(db, uid);
+    const userSettings = getOrInitUserSettings(db, uid);
+
+    const channels = (
+      db
+        .prepare(
+          `SELECT c.*, COALESCE(n.name, 'Other') AS niche_name
+           FROM channels c
+           LEFT JOIN niches n ON n.id = c.niche_id
+           WHERE c.owner_uid = ?
+           ORDER BY c.created_at ASC`,
+        )
+        .all(uid) as Array<Record<string, unknown>>
+    ).map((r) => ({
+      cloud_id: String(r.cloud_id),
+      name: String(r.name || ''),
+      platform: String(r.platform || 'youtube'),
+      niche_name: String(r.niche_name || 'Other'),
+      language: String(r.language || 'English'),
+      audience: String(r.audience || ''),
+      content_kind: String(r.content_kind || r.style || 'Educational Explainer'),
+      content_brief: String(r.content_brief || ''),
+      preferred_feed_url: String(r.preferred_feed_url || ''),
+      tone: String(r.tone || 'Clear and informative'),
+      duration_seconds: Number(r.duration_seconds || 35),
+      subtitle_style: String(r.subtitle_style || 'Bold'),
+      posts_per_day: Number(r.posts_per_day || 1),
+      publish_window_start: String(r.publish_window_start || '08:00'),
+      publish_window_end: String(r.publish_window_end || '22:00'),
+      timezone: String(r.timezone || config.timezone),
+      agent_enabled: Boolean(r.agent_enabled),
+      agent_goal: String(r.agent_goal || ''),
+      agent_auto_approve: Boolean(r.agent_auto_approve),
+      active: Boolean(r.active),
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+    }));
+
+    const trends = (
+      db
+        .prepare(
+          `SELECT t.*, COALESCE(n.name, 'Other') AS niche_name, COALESCE(c.cloud_id, '') AS channel_cloud_id
+           FROM trends t
+           LEFT JOIN niches n ON n.id = t.niche_id
+           LEFT JOIN channels c ON c.id = t.channel_id
+           WHERE t.owner_uid = ?
+           ORDER BY t.fetched_at DESC
+           LIMIT 200`,
+        )
+        .all(uid) as Array<Record<string, unknown>>
+    ).map((r) => ({
+      cloud_id: String(r.cloud_id),
+      channel_cloud_id: String(r.channel_cloud_id || ''),
+      niche_name: String(r.niche_name || 'Other'),
+      topic: String(r.topic || ''),
+      source_title: String(r.source_title || ''),
+      source_url: String(r.source_url || ''),
+      publisher: String(r.publisher || ''),
+      published_at: String(r.published_at || ''),
+      verified: Boolean(r.verified),
+      review_status: String(r.review_status || 'pending'),
+      summary: String(r.summary || ''),
+      fetched_at: String(r.fetched_at),
+      reviewed_at: r.reviewed_at ? String(r.reviewed_at) : String(r.fetched_at),
+    }));
+
+    const drafts = (
+      db
+        .prepare(
+          `SELECT cp.*, COALESCE(c.cloud_id, '') AS channel_cloud_id
+           FROM content_projects cp
+           JOIN channels c ON c.id = cp.channel_id
+           WHERE cp.owner_uid = ?
+           ORDER BY cp.created_at ASC
+           LIMIT 250`,
+        )
+        .all(uid) as Array<Record<string, unknown>>
+    ).map((r) => ({
+      cloud_id: String(r.cloud_id),
+      channel_cloud_id: String(r.channel_cloud_id),
+      title: String(r.title || 'Untitled Draft'),
+      hook: String(r.hook || ''),
+      topic: String(r.topic || 'General'),
+      language: String(r.language || 'English'),
+      duration_seconds: Number(r.duration_seconds || 35),
+      tone: String(r.tone || 'Educational'),
+      script: String(r.script || ''),
+      description: String(r.description || ''),
+      hashtags: JSON.parse(String(r.hashtags_json || '[]')) as string[],
+      subtitle_style: String(r.subtitle_style || 'Bold'),
+      caption_text: String(r.caption_text || ''),
+      approval_status: String(r.approval_status || 'pending_review'),
+      status: String(r.status || 'draft'),
+      staged_video_url: String(r.staged_video_url || ''),
+      staged_storage_path: String(r.staged_storage_path || ''),
+      batch_id: String(r.batch_id || ''),
+      wave_index: Number(r.wave_index || 0),
+      auto_render: Boolean(r.auto_render),
+      include_narration: Boolean(r.include_narration),
+      auto_publish: Boolean(r.auto_publish),
+      scheduled_publish_at: String(r.scheduled_publish_at || ''),
+      provider_name: String(r.provider_name || ''),
+      model_id: String(r.model_id || ''),
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+    }));
+
+    const published = (
+      db
+        .prepare(
+          `SELECT pp.*, COALESCE(c.cloud_id, '') AS channel_cloud_id, COALESCE(cp.cloud_id, '') AS content_cloud_id
+           FROM published_posts pp
+           JOIN channels c ON c.id = pp.channel_id
+           JOIN content_projects cp ON cp.id = pp.content_id
+           WHERE pp.owner_uid = ?
+           ORDER BY pp.published_at DESC
+           LIMIT 200`,
+        )
+        .all(uid) as Array<Record<string, unknown>>
+    )
+      .filter((r) => Boolean(r.channel_cloud_id) && Boolean(r.content_cloud_id))
+      .map((r) => ({
+        cloud_id: String(r.cloud_id),
+        channel_cloud_id: String(r.channel_cloud_id),
+        content_cloud_id: String(r.content_cloud_id),
+        platform: String(r.platform),
+        platform_post_id: String(r.platform_post_id),
+        platform_url: String(r.platform_url || ''),
+        privacy_status: String(r.privacy_status || 'private'),
+        published_at: String(r.published_at),
+      }));
+
+    res.json({
+      settings: {
+        simulation_mode: Boolean(userSettings.simulation_mode),
+        automation_enabled: Boolean(userSettings.automation_enabled),
+        free_tier_only: Boolean(userSettings.free_tier_only),
+        llm_provider: userSettings.llm_provider,
+        gemini_model: userSettings.gemini_model,
+        ollama_url: userSettings.ollama_url,
+        ollama_model: userSettings.ollama_model,
+        tts_provider: userSettings.tts_provider,
+        tts_voice: userSettings.tts_voice || 'Kore',
+        updated_at: userSettings.updated_at,
+      },
+      channels,
+      trends,
+      drafts,
+      published,
+    });
+  });
+
+  app.post('/api/workspace/restore', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const now = nowIso();
+    const idRe = /^[a-zA-Z0-9_-]{1,128}$/;
+
+    const bodySettings =
+      req.body?.settings && typeof req.body.settings === 'object' ? (req.body.settings as Record<string, unknown>) : null;
+    const cloudChannels = Array.isArray(req.body?.channels) ? req.body.channels.slice(0, 100) : [];
+    const cloudTrends = Array.isArray(req.body?.trends) ? req.body.trends.slice(0, 250) : [];
+    const cloudDrafts = Array.isArray(req.body?.drafts) ? req.body.drafts.slice(0, 300) : [];
+    const cloudPublished = Array.isArray(req.body?.published) ? req.body.published.slice(0, 250) : [];
+
+    let restoredChannels = 0;
+    let restoredTrends = 0;
+    let restoredDrafts = 0;
+    let restoredPublished = 0;
+    let settingsRestored = false;
+
+    const resolveOrCreateNicheId = (nicheNameRaw: unknown): number => {
+      const cleanName = String(nicheNameRaw || 'Other').trim().slice(0, 100) || 'Other';
+      const existing = db
+        .prepare('SELECT id FROM niches WHERE LOWER(name) = LOWER(?) AND (owner_uid IS NULL OR owner_uid = ?) LIMIT 1')
+        .get(cleanName, uid) as { id: number } | undefined;
+      if (existing) return existing.id;
+      const ins = db
+        .prepare("INSERT INTO niches (owner_uid, name, description, sensitivity, research_rules_json, created_at) VALUES (?, ?, '', 'standard', '{}', ?)")
+        .run(uid, cleanName, now);
+      return Number(ins.lastInsertRowid);
+    };
+
+    const tx = db.transaction(() => {
+      ensureOwnerCloudIds(db, uid);
+      const localChannelCount = (
+        db.prepare('SELECT COUNT(*) as c FROM channels WHERE owner_uid = ?').get(uid) as { c: number }
+      ).c;
+      const localDraftCount = (
+        db.prepare('SELECT COUNT(*) as c FROM content_projects WHERE owner_uid = ?').get(uid) as { c: number }
+      ).c;
+      const localSettings = getOrInitUserSettings(db, uid);
+
+      // Restore user settings when container is fresh (empty local workspace) or cloud timestamp is newer
+      const cloudSettingsUpdatedAt = typeof bodySettings?.updatedAt === 'string' ? bodySettings.updatedAt : '';
+      const shouldRestoreSettings =
+        Boolean(bodySettings) &&
+        ((localChannelCount === 0 && localDraftCount === 0) ||
+          (cloudSettingsUpdatedAt && cloudSettingsUpdatedAt > localSettings.updated_at));
+
+      if (shouldRestoreSettings && bodySettings) {
+        let safeOllamaUrl = localSettings.ollama_url;
+        if (typeof bodySettings.ollamaUrl === 'string') {
+          try {
+            safeOllamaUrl = validateOllamaUrl(bodySettings.ollamaUrl).slice(0, 300);
+          } catch {
+            // ignore invalid stored URL
+          }
+        }
+        const llmProvider = bodySettings.llmProvider === 'ollama' ? 'ollama' : 'gemini';
+        const ttsProvider =
+          bodySettings.ttsProvider === 'gemini' || bodySettings.ttsProvider === 'elevenlabs'
+            ? bodySettings.ttsProvider
+            : 'none';
+        const ttsVoice = VALID_GEMINI_TTS_VOICES.includes(String(bodySettings.ttsVoice || '') as (typeof VALID_GEMINI_TTS_VOICES)[number])
+          ? String(bodySettings.ttsVoice)
+          : localSettings.tts_voice || 'Kore';
+        db.prepare(
+          `UPDATE user_settings
+           SET simulation_mode = ?, automation_enabled = ?, free_tier_only = ?,
+               llm_provider = ?, gemini_model = ?, ollama_url = ?, ollama_model = ?,
+               tts_provider = ?, tts_voice = ?, updated_at = ?
+           WHERE owner_uid = ?`,
+        ).run(
+          typeof bodySettings.simulationMode === 'boolean' ? (bodySettings.simulationMode ? 1 : 0) : localSettings.simulation_mode,
+          typeof bodySettings.automationEnabled === 'boolean' ? (bodySettings.automationEnabled ? 1 : 0) : localSettings.automation_enabled,
+          typeof bodySettings.freeTierOnly === 'boolean' ? (bodySettings.freeTierOnly ? 1 : 0) : localSettings.free_tier_only,
+          llmProvider,
+          String(bodySettings.geminiModel ?? localSettings.gemini_model).slice(0, 120),
+          safeOllamaUrl,
+          String(bodySettings.ollamaModel ?? localSettings.ollama_model).slice(0, 120),
+          ttsProvider,
+          ttsVoice,
+          cloudSettingsUpdatedAt || now,
+          uid,
+        );
+        settingsRestored = true;
+      }
+
+      // 1. Restore Channels
+      const channelMap = new Map<string, number>();
+      const existingChannels = db
+        .prepare('SELECT id, cloud_id, updated_at FROM channels WHERE owner_uid = ? AND cloud_id IS NOT NULL')
+        .all(uid) as Array<{ id: number; cloud_id: string; updated_at: string }>;
+      for (const ec of existingChannels) {
+        channelMap.set(ec.cloud_id, ec.id);
+      }
+
+      for (const raw of cloudChannels) {
+        if (!raw || typeof raw !== 'object') continue;
+        const c = raw as Record<string, unknown>;
+        const cloudId = String(c.id || c.cloud_id || '').trim();
+        const name = String(c.name || '').trim().slice(0, 160);
+        const platform = c.platform === 'instagram' ? 'instagram' : c.platform === 'youtube' ? 'youtube' : '';
+        if (!idRe.test(cloudId) || !name || !platform) continue;
+
+        const existingLocalId = channelMap.get(cloudId);
+        if (existingLocalId) continue;
+
+        const nicheId = resolveOrCreateNicheId(c.nicheName ?? c.niche_name);
+        const contentKind = String(c.contentKind ?? c.content_kind ?? 'Educational Explainer').slice(0, 80);
+        const createdAt = typeof c.createdAt === 'string' ? c.createdAt : now;
+        const updatedAt = typeof c.updatedAt === 'string' ? c.updatedAt : createdAt;
+
+        const ins = db
+          .prepare(
+            `INSERT INTO channels (
+               owner_uid, cloud_id, name, platform, niche_id, language, audience, style, tone,
+               content_kind, content_brief, preferred_feed_url,
+               duration_seconds, subtitle_style, posts_per_day,
+               publish_window_start, publish_window_end, timezone, automation_mode,
+               agent_enabled, agent_goal, agent_auto_approve,
+               approval_required, active, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?, ?, 1, ?, ?, ?)`,
+          )
+          .run(
+            uid,
+            cloudId,
+            name,
+            platform,
+            nicheId,
+            String(c.language || 'English').slice(0, 40),
+            String(c.audience || '').slice(0, 200),
+            contentKind,
+            String(c.tone || 'Clear and informative').slice(0, 80),
+            contentKind,
+            String(c.contentBrief ?? c.content_brief ?? '').slice(0, 300),
+            String(c.preferredFeedUrl ?? c.preferred_feed_url ?? '').slice(0, 300),
+            Math.min(180, Math.max(10, Math.round(Number(c.durationSeconds ?? c.duration_seconds) || 35))),
+            ['Bold', 'Minimal', 'High Contrast', 'None'].includes(String(c.subtitleStyle ?? c.subtitle_style))
+              ? String(c.subtitleStyle ?? c.subtitle_style)
+              : 'Bold',
+            Math.min(20, Math.max(1, Math.round(Number(c.postsPerDay ?? c.posts_per_day) || 1))),
+            String(c.publishWindowStart ?? c.publish_window_start ?? '08:00').slice(0, 5),
+            String(c.publishWindowEnd ?? c.publish_window_end ?? '22:00').slice(0, 5),
+            String(c.timezone || config.timezone).slice(0, 80),
+            c.agentEnabled || c.agent_enabled ? 1 : 0,
+            String(c.agentGoal ?? c.agent_goal ?? '').slice(0, 400),
+            c.agentAutoApprove || c.agent_auto_approve ? 1 : 0,
+            c.active === false ? 0 : 1,
+            createdAt,
+            updatedAt,
+          );
+        const newChId = Number(ins.lastInsertRowid);
+        db.prepare('INSERT OR IGNORE INTO platform_accounts (owner_uid, channel_id, platform, connected, updated_at) VALUES (?, ?, ?, 0, ?)').run(
+          uid,
+          newChId,
+          platform,
+          now,
+        );
+        channelMap.set(cloudId, newChId);
+        restoredChannels++;
+      }
+
+      // 2. Restore Trends
+      const existingTrendIds = new Set(
+        (
+          db.prepare('SELECT cloud_id FROM trends WHERE owner_uid = ? AND cloud_id IS NOT NULL').all(uid) as Array<{
+            cloud_id: string;
+          }>
+        ).map((r) => r.cloud_id),
+      );
+      for (const raw of cloudTrends) {
+        if (!raw || typeof raw !== 'object') continue;
+        const t = raw as Record<string, unknown>;
+        const cloudId = String(t.id || t.cloud_id || '').trim();
+        const sourceTitle = String(t.sourceTitle ?? t.source_title ?? '').trim().slice(0, 300);
+        const sourceUrl = String(t.sourceUrl ?? t.source_url ?? '').trim().slice(0, 500);
+        const topic = String(t.topic || '').trim().slice(0, 300);
+        if (!idRe.test(cloudId) || !sourceTitle || !sourceUrl || !topic) continue;
+        if (existingTrendIds.has(cloudId)) continue;
+
+        const nicheId = resolveOrCreateNicheId(t.nicheName ?? t.niche_name);
+        const chCloudId = String(t.channelId ?? t.channel_cloud_id ?? '').trim();
+        const localChannelId = chCloudId ? channelMap.get(chCloudId) || null : null;
+        const reviewStatus = ['pending', 'approved', 'rejected'].includes(String(t.reviewStatus ?? t.review_status))
+          ? String(t.reviewStatus ?? t.review_status)
+          : 'pending';
+        const fetchedAt = typeof t.createdAt === 'string' ? t.createdAt : now;
+        const updatedAt = typeof t.updatedAt === 'string' ? t.updatedAt : fetchedAt;
+
+        db.prepare(
+          `INSERT INTO trends (
+             owner_uid, cloud_id, niche_id, channel_id, topic, source_title, source_url, publisher,
+             published_at, fetched_at, verified, review_status, reviewed_at, summary
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(owner_uid, niche_id, source_url) DO UPDATE SET
+             cloud_id = COALESCE(trends.cloud_id, excluded.cloud_id),
+             review_status = excluded.review_status,
+             verified = excluded.verified`,
+        ).run(
+          uid,
+          cloudId,
+          nicheId,
+          localChannelId,
+          topic,
+          sourceTitle,
+          sourceUrl,
+          String(t.publisher || '').slice(0, 160),
+          t.publishedAt ? String(t.publishedAt).slice(0, 64) : null,
+          fetchedAt,
+          t.verified === false ? 0 : 1,
+          reviewStatus,
+          reviewStatus !== 'pending' ? updatedAt : null,
+          String(t.summary || '').slice(0, 2000),
+        );
+        existingTrendIds.add(cloudId);
+        restoredTrends++;
+      }
+
+      // 3. Restore Content Drafts
+      const draftMap = new Map<string, number>();
+      const existingDrafts = db
+        .prepare('SELECT id, cloud_id FROM content_projects WHERE owner_uid = ? AND cloud_id IS NOT NULL')
+        .all(uid) as Array<{ id: number; cloud_id: string }>;
+      for (const ed of existingDrafts) {
+        draftMap.set(ed.cloud_id, ed.id);
+      }
+
+      for (const raw of cloudDrafts) {
+        if (!raw || typeof raw !== 'object') continue;
+        const d = raw as Record<string, unknown>;
+        const cloudId = String(d.id || d.cloud_id || '').trim();
+        const chCloudId = String(d.channelId ?? d.channel_cloud_id ?? '').trim();
+        const title = String(d.title || '').trim().slice(0, 300);
+        const topic = String(d.topic || 'General').trim().slice(0, 300);
+        if (!idRe.test(cloudId) || !title) continue;
+        if (draftMap.has(cloudId)) continue;
+
+        const localChannelId = channelMap.get(chCloudId);
+        if (!localChannelId) continue;
+
+        const stagedUrl = String(d.stagedVideoUrl ?? d.staged_video_url ?? '').slice(0, 1500);
+        const rawStatus = String(d.status || 'draft');
+        const restoredStatus =
+          rawStatus === 'rendering'
+            ? stagedUrl
+              ? 'ready'
+              : 'draft'
+            : ['queued', 'draft', 'rendering', 'ready', 'published', 'failed', 'canceled'].includes(rawStatus)
+              ? rawStatus
+              : 'draft';
+        const approvalStatus = ['pending_review', 'approved', 'rejected'].includes(
+          String(d.approvalStatus ?? d.approval_status),
+        )
+          ? String(d.approvalStatus ?? d.approval_status)
+          : 'pending_review';
+        const hashtags = Array.isArray(d.hashtags)
+          ? d.hashtags.filter((x) => typeof x === 'string').slice(0, 20)
+          : [];
+        const createdAt = typeof d.createdAt === 'string' ? d.createdAt : now;
+        const updatedAt = typeof d.updatedAt === 'string' ? d.updatedAt : createdAt;
+
+        const ins = db
+          .prepare(
+            `INSERT INTO content_projects (
+               owner_uid, cloud_id, channel_id, title, hook, topic, language, duration_seconds, tone,
+               script, description, hashtags_json, subtitle_style, caption_text,
+               approval_status, approved_at, status, staged_video_url, staged_storage_path,
+               batch_id, wave_index, auto_render, include_narration, auto_publish,
+               scheduled_publish_at, provider_name, model_id, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            uid,
+            cloudId,
+            localChannelId,
+            title,
+            String(d.hook || '').slice(0, 500),
+            topic,
+            String(d.language || 'English').slice(0, 40),
+            Math.min(180, Math.max(5, Math.round(Number(d.durationSeconds ?? d.duration_seconds) || 35))),
+            String(d.tone || 'Educational').slice(0, 80),
+            String(d.script || '').slice(0, 8000),
+            String(d.description || '').slice(0, 5000),
+            JSON.stringify(hashtags),
+            ['Bold', 'Minimal', 'High Contrast', 'None'].includes(String(d.subtitleStyle ?? d.subtitle_style))
+              ? String(d.subtitleStyle ?? d.subtitle_style)
+              : 'Bold',
+            String(d.captionText ?? d.caption_text ?? '').slice(0, 5000),
+            approvalStatus,
+            approvalStatus === 'approved' ? updatedAt : null,
+            restoredStatus,
+            stagedUrl || null,
+            String(d.stagedStoragePath ?? d.staged_storage_path ?? '').slice(0, 500) || null,
+            String(d.batchId ?? d.batch_id ?? '').slice(0, 128) || null,
+            Math.max(0, Math.min(1000, Math.round(Number(d.waveIndex ?? d.wave_index) || 0))),
+            d.autoRender ? 1 : 0,
+            d.includeNarration ? 1 : 0,
+            d.autoPublish ? 1 : 0,
+            String(d.scheduledPublishAt ?? d.scheduled_publish_at ?? '').slice(0, 64) || null,
+            String(d.providerName ?? d.provider_name ?? '').slice(0, 40),
+            String(d.modelId ?? d.model_id ?? '').slice(0, 120),
+            createdAt,
+            updatedAt,
+          );
+        draftMap.set(cloudId, Number(ins.lastInsertRowid));
+        restoredDrafts++;
+      }
+
+      // 4. Restore Published Posts
+      for (const raw of cloudPublished) {
+        if (!raw || typeof raw !== 'object') continue;
+        const p = raw as Record<string, unknown>;
+        const cloudId = String(p.id || p.cloud_id || '').trim();
+        const chCloudId = String(p.channelId ?? p.channel_cloud_id ?? '').trim();
+        const drCloudId = String(p.contentId ?? p.content_cloud_id ?? '').trim();
+        const platform = p.platform === 'instagram' ? 'instagram' : p.platform === 'youtube' ? 'youtube' : '';
+        const platformPostId = String(p.platformPostId ?? p.platform_post_id ?? '').trim().slice(0, 200);
+        if (!idRe.test(cloudId) || !platform || !platformPostId) continue;
+
+        const localChannelId = channelMap.get(chCloudId);
+        const localContentId = draftMap.get(drCloudId);
+        if (!localChannelId || !localContentId) continue;
+
+        const ins = db
+          .prepare(
+            `INSERT OR IGNORE INTO published_posts (
+               owner_uid, cloud_id, channel_id, content_id, platform, platform_post_id, platform_url, privacy_status, published_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            uid,
+            cloudId,
+            localChannelId,
+            localContentId,
+            platform,
+            platformPostId,
+            String(p.platformUrl ?? p.platform_url ?? '').slice(0, 500),
+            String(p.privacyStatus ?? p.privacy_status ?? 'private').slice(0, 40),
+            String(p.publishedAt ?? p.published_at ?? now).slice(0, 64),
+          );
+        if (ins.changes > 0) restoredPublished++;
+      }
+    });
+
+    tx();
+
+    if (restoredChannels > 0 || restoredDrafts > 0 || restoredTrends > 0 || settingsRestored) {
+      addOwnerLog(
+        db,
+        uid,
+        'cloud-sync',
+        `Restored workspace from Cloud Firestore (${restoredChannels} channel(s), ${restoredDrafts} draft(s), ${restoredTrends} source(s)).`,
+      );
+    }
+
+    res.json({
+      restored_channels: restoredChannels,
+      restored_trends: restoredTrends,
+      restored_drafts: restoredDrafts,
+      restored_published: restoredPublished,
+      settings_restored: settingsRestored,
+    });
   });
 
   return app;

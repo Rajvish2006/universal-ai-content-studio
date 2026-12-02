@@ -7,6 +7,7 @@ import { config } from './server/config.ts';
 import { db } from './server/db.ts';
 import { createStudioApp } from './server/app.ts';
 import { processNextPendingJob, recoverInterruptedJobs } from './server/services/scheduler.ts';
+import { runDueChannelAgents } from './server/services/agent.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -40,6 +41,10 @@ async function startServer() {
   setInterval(() => {
     void processNextPendingJob(db);
   }, 5000);
+
+  setInterval(() => {
+    void runDueChannelAgents(db);
+  }, 60000);
 
   app.listen(config.port, '0.0.0.0', () => {
     console.log(`Universal AI Content Studio listening on http://0.0.0.0:${config.port}`);

@@ -28,7 +28,10 @@ service cloud.firestore {
     }
 
     function isBootstrappedAdmin() {
-      return isVerified() && request.auth.token.email.lower() == 'vraj56630@gmail.com';
+      return isVerified()
+        && ('email' in request.auth.token)
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == 'vraj56630@gmail.com';
     }
 
     function isAdmin() {
@@ -74,35 +77,163 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidUserSettings(data) {
+      return data.keys().hasAll([
+          'ownerId', 'simulationMode', 'automationEnabled', 'freeTierOnly',
+          'llmProvider', 'geminiModel', 'ollamaUrl', 'ollamaModel', 'ttsProvider',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'simulationMode', 'automationEnabled', 'freeTierOnly',
+          'llmProvider', 'geminiModel', 'ollamaUrl', 'ollamaModel', 'ttsProvider', 'ttsVoice',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.simulationMode is bool
+        && data.automationEnabled is bool
+        && data.freeTierOnly is bool
+        && data.llmProvider in ['gemini', 'ollama']
+        && data.geminiModel is string && data.geminiModel.size() <= 120
+        && data.ollamaUrl is string && data.ollamaUrl.size() <= 300
+        && data.ollamaModel is string && data.ollamaModel.size() <= 120
+        && data.ttsProvider in ['none', 'gemini', 'elevenlabs']
+        && (!('ttsVoice' in data) || (data.ttsVoice is string && data.ttsVoice.size() <= 32 && data.ttsVoice in ['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr']))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidChannel(data) {
-      return data.keys().hasAll(['ownerId', 'name', 'platform', 'nicheName', 'language', 'postsPerDay', 'timezone', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'name', 'platform', 'nicheName', 'language', 'postsPerDay', 'timezone', 'createdAt', 'updatedAt'])
+      return data.keys().hasAll([
+          'ownerId', 'name', 'platform', 'nicheName', 'language', 'audience',
+          'contentKind', 'contentBrief', 'preferredFeedUrl', 'tone',
+          'durationSeconds', 'subtitleStyle', 'postsPerDay',
+          'publishWindowStart', 'publishWindowEnd', 'timezone', 'active',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'platform', 'nicheName', 'language', 'audience',
+          'contentKind', 'contentBrief', 'preferredFeedUrl', 'tone',
+          'durationSeconds', 'subtitleStyle', 'postsPerDay',
+          'publishWindowStart', 'publishWindowEnd', 'timezone',
+          'agentEnabled', 'agentGoal', 'agentAutoApprove', 'active',
+          'createdAt', 'updatedAt'
+        ])
         && isValidId(data.ownerId)
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
         && data.platform in ['youtube', 'instagram']
         && data.nicheName is string && data.nicheName.size() >= 1 && data.nicheName.size() <= 100
         && data.language is string && data.language.size() >= 1 && data.language.size() <= 40
+        && data.audience is string && data.audience.size() <= 200
+        && data.contentKind is string && data.contentKind.size() <= 80
+        && data.contentBrief is string && data.contentBrief.size() <= 300
+        && data.preferredFeedUrl is string && data.preferredFeedUrl.size() <= 300
+        && data.tone is string && data.tone.size() <= 80
+        && data.durationSeconds is int && data.durationSeconds >= 10 && data.durationSeconds <= 180
+        && data.subtitleStyle in ['Bold', 'Minimal', 'High Contrast', 'None']
         && data.postsPerDay is int && data.postsPerDay >= 1 && data.postsPerDay <= 20
+        && data.publishWindowStart is string && data.publishWindowStart.size() <= 5
+        && data.publishWindowEnd is string && data.publishWindowEnd.size() <= 5
         && data.timezone is string && data.timezone.size() >= 1 && data.timezone.size() <= 80
+        && (!('agentEnabled' in data) || data.agentEnabled is bool)
+        && (!('agentGoal' in data) || (data.agentGoal is string && data.agentGoal.size() <= 400))
+        && (!('agentAutoApprove' in data) || data.agentAutoApprove is bool)
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidResearchTrend(data) {
+      return data.keys().hasAll([
+          'ownerId', 'channelId', 'nicheName', 'topic', 'sourceTitle', 'sourceUrl',
+          'publisher', 'publishedAt', 'verified', 'reviewStatus', 'summary',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'channelId', 'nicheName', 'topic', 'sourceTitle', 'sourceUrl',
+          'publisher', 'publishedAt', 'verified', 'reviewStatus', 'summary',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.channelId is string && data.channelId.size() <= 128
+        && (data.channelId == '' || isValidId(data.channelId))
+        && data.nicheName is string && data.nicheName.size() >= 1 && data.nicheName.size() <= 100
+        && data.topic is string && data.topic.size() >= 1 && data.topic.size() <= 300
+        && data.sourceTitle is string && data.sourceTitle.size() >= 1 && data.sourceTitle.size() <= 300
+        && data.sourceUrl is string && data.sourceUrl.size() >= 1 && data.sourceUrl.size() <= 500
+        && data.publisher is string && data.publisher.size() <= 160
+        && data.publishedAt is string && data.publishedAt.size() <= 64
+        && data.verified is bool
+        && data.reviewStatus in ['pending', 'approved', 'rejected']
+        && data.summary is string && data.summary.size() <= 2000
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidContentDraft(data) {
-      return data.keys().hasAll(['ownerId', 'channelId', 'title', 'topic', 'language', 'script', 'description', 'hashtags', 'status', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'channelId', 'title', 'topic', 'language', 'script', 'description', 'hashtags', 'status', 'createdAt', 'updatedAt'])
+      return data.keys().hasAll([
+          'ownerId', 'channelId', 'title', 'hook', 'topic', 'language',
+          'durationSeconds', 'tone', 'script', 'description', 'hashtags',
+          'subtitleStyle', 'captionText', 'approvalStatus', 'status',
+          'stagedVideoUrl', 'stagedStoragePath', 'batchId', 'waveIndex',
+          'autoRender', 'includeNarration', 'autoPublish', 'scheduledPublishAt',
+          'providerName', 'modelId', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'channelId', 'title', 'hook', 'topic', 'language',
+          'durationSeconds', 'tone', 'script', 'description', 'hashtags',
+          'subtitleStyle', 'captionText', 'approvalStatus', 'status',
+          'stagedVideoUrl', 'stagedStoragePath', 'batchId', 'waveIndex',
+          'autoRender', 'includeNarration', 'autoPublish', 'scheduledPublishAt',
+          'providerName', 'modelId', 'createdAt', 'updatedAt'
+        ])
         && isValidId(data.ownerId)
         && isValidId(data.channelId)
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 300
-        && data.topic is string && data.topic.size() >= 3 && data.topic.size() <= 300
+        && data.hook is string && data.hook.size() <= 500
+        && data.topic is string && data.topic.size() >= 1 && data.topic.size() <= 300
         && data.language is string && data.language.size() >= 1 && data.language.size() <= 40
+        && data.durationSeconds is int && data.durationSeconds >= 5 && data.durationSeconds <= 180
+        && data.tone is string && data.tone.size() <= 80
         && data.script is string && data.script.size() <= 8000
         && data.description is string && data.description.size() <= 5000
         && data.hashtags is list && data.hashtags.size() <= 20
         && (data.hashtags.size() == 0 || data.hashtags[0] is string)
-        && data.status in ['queued', 'draft', 'ready', 'published', 'failed']
+        && data.subtitleStyle in ['Bold', 'Minimal', 'High Contrast', 'None']
+        && data.captionText is string && data.captionText.size() <= 5000
+        && data.approvalStatus in ['pending_review', 'approved', 'rejected']
+        && data.status in ['queued', 'draft', 'rendering', 'ready', 'published', 'failed', 'canceled']
+        && data.stagedVideoUrl is string && data.stagedVideoUrl.size() <= 1500
+        && data.stagedStoragePath is string && data.stagedStoragePath.size() <= 500
+        && data.batchId is string && data.batchId.size() <= 128
+        && data.waveIndex is int && data.waveIndex >= 0 && data.waveIndex <= 1000
+        && data.autoRender is bool
+        && data.includeNarration is bool
+        && data.autoPublish is bool
+        && data.scheduledPublishAt is string && data.scheduledPublishAt.size() <= 64
+        && data.providerName is string && data.providerName.size() <= 40
+        && data.modelId is string && data.modelId.size() <= 120
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidPublishedPost(data) {
+      return data.keys().hasAll([
+          'ownerId', 'channelId', 'contentId', 'platform', 'platformPostId',
+          'platformUrl', 'privacyStatus', 'publishedAt', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'channelId', 'contentId', 'platform', 'platformPostId',
+          'platformUrl', 'privacyStatus', 'publishedAt', 'createdAt'
+        ])
+        && isValidId(data.ownerId)
+        && isValidId(data.channelId)
+        && isValidId(data.contentId)
+        && data.platform in ['youtube', 'instagram']
+        && data.platformPostId is string && data.platformPostId.size() >= 1 && data.platformPostId.size() <= 200
+        && data.platformUrl is string && data.platformUrl.size() <= 500
+        && data.privacyStatus is string && data.privacyStatus.size() <= 40
+        && data.publishedAt is string && data.publishedAt.size() >= 1 && data.publishedAt.size() <= 64
+        && data.createdAt is timestamp;
     }
 
     // /admins/{adminId}
@@ -151,7 +282,7 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
           )
         );
-      allow delete: if isValidId(userId) && isAdmin();
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
     }
 
     // /studioUsers/{studioUserId} - Admin-only directory
@@ -174,6 +305,35 @@ service cloud.firestore {
       allow delete: if isValidId(studioUserId) && isAdmin();
     }
 
+    // /userSettings/{userId}
+    match /userSettings/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow create: if isValidId(userId)
+        && isValidUserSettings(incoming())
+        && isOwner(userId)
+        && incoming().ownerId == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isValidUserSettings(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isOwner(userId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'simulationMode', 'automationEnabled', 'freeTierOnly',
+              'llmProvider', 'geminiModel', 'ollamaUrl', 'ollamaModel', 'ttsProvider', 'ttsVoice',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
+    }
+
     // /channels/{channelId}
     match /channels/{channelId} {
       allow get: if isValidId(channelId) && (isOwner(existing().ownerId) || isAdmin());
@@ -187,16 +347,59 @@ service cloud.firestore {
       allow update: if isValidId(channelId)
         && isValidChannel(incoming())
         && incoming().ownerId == existing().ownerId
+        && incoming().platform == existing().platform
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
           isAdmin()
           || (
             isOwner(existing().ownerId)
-            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'nicheName', 'language', 'postsPerDay', 'timezone', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'nicheName', 'language', 'audience',
+              'contentKind', 'contentBrief', 'preferredFeedUrl', 'tone',
+              'durationSeconds', 'subtitleStyle', 'postsPerDay',
+              'publishWindowStart', 'publishWindowEnd', 'timezone',
+              'agentEnabled', 'agentGoal', 'agentAutoApprove', 'active',
+              'updatedAt'
+            ])
           )
         );
       allow delete: if isValidId(channelId) && (isOwner(existing().ownerId) || isAdmin());
+    }
+
+    // /trends/{trendId}
+    match /trends/{trendId} {
+      allow get: if isValidId(trendId) && (isOwner(existing().ownerId) || isAdmin());
+      allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow create: if isValidId(trendId)
+        && isValidResearchTrend(incoming())
+        && isVerified()
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          incoming().channelId == ''
+          || (
+            exists(/databases/$(database)/documents/channels/$(incoming().channelId))
+            && get(/databases/$(database)/documents/channels/$(incoming().channelId)).data.ownerId == request.auth.uid
+          )
+        );
+      allow update: if isValidId(trendId)
+        && isValidResearchTrend(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().sourceUrl == existing().sourceUrl
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isOwner(existing().ownerId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'reviewStatus', 'topic', 'verified', 'summary', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(trendId) && (isOwner(existing().ownerId) || isAdmin());
     }
 
     // /contentDrafts/{draftId}
@@ -222,10 +425,37 @@ service cloud.firestore {
           || (
             isOwner(existing().ownerId)
             && existing().status != 'published'
-            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'topic', 'language', 'script', 'description', 'hashtags', 'status', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'hook', 'topic', 'language', 'durationSeconds', 'tone',
+              'script', 'description', 'hashtags', 'subtitleStyle', 'captionText',
+              'approvalStatus', 'status', 'stagedVideoUrl', 'stagedStoragePath',
+              'batchId', 'waveIndex', 'autoRender', 'includeNarration', 'autoPublish',
+              'scheduledPublishAt', 'providerName', 'modelId', 'updatedAt'
+            ])
           )
         );
       allow delete: if isValidId(draftId) && (isOwner(existing().ownerId) || isAdmin());
+    }
+
+    // /publishedPosts/{postId}
+    match /publishedPosts/{postId} {
+      allow get: if isValidId(postId) && (isOwner(existing().ownerId) || isAdmin());
+      allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow create: if isValidId(postId)
+        && isValidPublishedPost(incoming())
+        && isVerified()
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/channels/$(incoming().channelId))
+        && get(/databases/$(database)/documents/channels/$(incoming().channelId)).data.ownerId == request.auth.uid
+        && exists(/databases/$(database)/documents/contentDrafts/$(incoming().contentId))
+        && get(/databases/$(database)/documents/contentDrafts/$(incoming().contentId)).data.ownerId == request.auth.uid;
+      allow update: if isValidId(postId)
+        && isValidPublishedPost(incoming())
+        && isAdmin()
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(postId) && (isOwner(existing().ownerId) || isAdmin());
     }
   }
 }

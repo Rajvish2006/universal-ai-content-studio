@@ -101,11 +101,15 @@ export const config = {
   geminiModel: (process.env.GEMINI_MODEL || '').trim(),
   ollamaUrl: (process.env.OLLAMA_URL || '').replace(/\/+$/, ''),
   ollamaModel: (process.env.OLLAMA_MODEL || '').trim(),
-  // Optional Free Narration Provider (Gemini Flash-Lite TTS or disabled)
-  ttsProvider: (process.env.TTS_PROVIDER || 'none').toLowerCase() as 'none' | 'gemini' | 'elevenlabs',
+  // Free Narration Provider (defaults to Gemini Flash-Lite TTS when GEMINI_API_KEY is present)
+  ttsProvider: (
+    process.env.TTS_PROVIDER || (process.env.GEMINI_API_KEY ? 'gemini' : 'none')
+  ).toLowerCase() as 'none' | 'gemini' | 'elevenlabs',
   elevenLabsApiKey: process.env.ELEVENLABS_API_KEY || '',
   elevenLabsVoiceId: process.env.ELEVENLABS_VOICE_ID || '',
   geminiTtsModel: (process.env.GEMINI_TTS_MODEL || 'gemini-3.8-flash-lite-tts').trim(),
+  geminiTtsVoice: (process.env.GEMINI_TTS_VOICE || 'Kore').trim(),
+  geminiAgentModel: (process.env.GEMINI_AGENT_MODEL || 'gemini-4-hydrogen').trim(),
   // YouTube OAuth
   googleClientId: process.env.GOOGLE_CLIENT_ID || '',
   googleClientSecret: process.env.GOOGLE_CLIENT_SECRET || '',

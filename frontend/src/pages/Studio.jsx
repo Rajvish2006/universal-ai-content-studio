@@ -1,9 +1,10 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
   ArrowUpRight,
   BarChart3,
+  Bot,
   CheckCircle2,
   Clapperboard,
   Copy,
@@ -33,9 +34,12 @@ import { api, fetchAuthenticatedBlobUrl, getFreshIdToken, setSessionExpiredHandl
 import {
   auth,
   defaultStorageBucket,
+  deleteChannelFromFirestore,
   deleteCurrentFirebaseAccount,
   deleteFromDefaultBucket,
+  fetchWorkspaceFromFirestore,
   mapFirebaseAuthError,
+  purgeUserWorkspaceFromFirestore,
   reloadFirebaseUser,
   resendVerificationEmail,
   sendPasswordReset,
@@ -45,6 +49,7 @@ import {
   signUpWithEmail,
   subscribeAuth,
   syncUserProfile,
+  syncWorkspaceToFirestore,
   uploadVideoBlobToDefaultBucket,
 } from '../lib/firebase';
 
@@ -161,6 +166,7 @@ function StudioRoot() {
 
   return (
     <StudioWorkspace
+      key={firebaseUser.uid}
       firebaseUser={firebaseUser}
       verifiedMe={verifiedMe}
       sessionBanner={sessionBanner}
@@ -419,6 +425,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
   const nav = [
     ['Dashboard', LayoutDashboard],
     ['Channel Manager', Radio],
+    ['AI Channel Agent', Bot],
     ['Research & Review', FlaskConical],
     ['Content & Media', Clapperboard],
     ['Publishing & Queue', Send],
@@ -435,6 +442,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
   const [assets, setAssets] = useState([]);
   const [jobs, setJobs] = useState([]);
   const [batches, setBatches] = useState([]);
+  const [agentRuns, setAgentRuns] = useState([]);
   const [published, setPublished] = useState([]);
   const [logs, setLogs] = useState([]);
   const [dashboard, setDashboard] = useState(null);
@@ -444,10 +452,80 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
   const [busy, setBusy] = useState(false);
   const [preselectedTrend, setPreselectedTrend] = useState(null);
   const [focusedBatchId, setFocusedBatchId] = useState('');
+  const [focusedDraftId, setFocusedDraftId] = useState('');
+
+  const cloudHydratedUidRef = useRef('');
+  const syncStateRef = useRef({ knownDocs: new Map(), hashes: new Map() });
+  const syncInFlightRef = useRef(false);
+  const lastBgSyncAtRef = useRef(0);
+  const prevActiveWorkRef = useRef(false);
+  const autoStagedIdsRef = useRef(new Set());
+
+  const emailVerified = Boolean(verifiedMe?.email_verified ?? firebaseUser?.emailVerified);
+
+  function formatCloudErrorMessage(err) {
+    const raw = err?.message || String(err || 'Cloud sync failed');
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.error === 'string') return `Cloud sync error: ${parsed.error}`;
+    } catch {
+      // plain string
+    }
+    return raw;
+  }
+
+  async function syncWorkspaceNow() {
+    const uid = firebaseUser?.uid;
+    if (
+      !uid ||
+      !auth.currentUser?.emailVerified ||
+      cloudHydratedUidRef.current !== uid ||
+      syncInFlightRef.current
+    ) {
+      return;
+    }
+    syncInFlightRef.current = true;
+    try {
+      const exported = await api('/workspace/export');
+      await syncWorkspaceToFirestore(uid, exported, syncStateRef.current);
+      lastBgSyncAtRef.current = Date.now();
+    } catch (e) {
+      setError((prev) => prev || formatCloudErrorMessage(e));
+    } finally {
+      syncInFlightRef.current = false;
+    }
+  }
+
+  async function backgroundStageReadyDrafts(currentDrafts) {
+    const uid = firebaseUser?.uid;
+    if (!uid || !auth.currentUser?.emailVerified || !defaultStorageBucket) return;
+    for (const d of currentDrafts) {
+      if (d.status !== 'ready' || !d.rendered_url || d.staged_video_url || autoStagedIdsRef.current.has(d.id)) {
+        continue;
+      }
+      autoStagedIdsRef.current.add(d.id);
+      try {
+        const token = await getFreshIdToken(false);
+        const resp = await fetch(d.rendered_url, {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        });
+        if (!resp.ok) continue;
+        const blob = await resp.blob();
+        const { objectPath, downloadUrl } = await uploadVideoBlobToDefaultBucket(uid, d.channel_id, d.id, blob);
+        await api(`/content/${d.id}/stage`, {
+          method: 'POST',
+          body: JSON.stringify({ staged_video_url: downloadUrl, staged_storage_path: objectPath }),
+        });
+        await syncWorkspaceNow();
+      } catch {
+        // Storage bucket staging is best-effort in background; user can still click Stage manually
+      }
+    }
+  }
 
   async function load() {
     try {
-      const [d, c, n, t, p, a, j, b, pub, l, s] = await Promise.all([
+      const [d, c, n, t, p, a, j, b, runs, pub, l, s] = await Promise.all([
         api('/dashboard'),
         api('/channels'),
         api('/niches'),
@@ -456,6 +534,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
         api('/assets'),
         api('/jobs'),
         api('/batches'),
+        api('/agent/runs'),
         api('/published'),
         api('/logs'),
         api(`/settings?origin=${encodeURIComponent(window.location.origin)}`),
@@ -468,10 +547,29 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
       setAssets(a);
       setJobs(j);
       setBatches(b);
+      setAgentRuns(runs);
       setPublished(pub);
       setLogs(l);
       setSettings(s);
       setError('');
+
+      if (cloudHydratedUidRef.current === firebaseUser?.uid && emailVerified) {
+        void backgroundStageReadyDrafts(p);
+        const activeNow =
+          j.some((job) => job.status === 'pending' || job.status === 'running') ||
+          runs.some((run) => run.status === 'running') ||
+          b.some(
+            (batch) =>
+              batch.current_phase === 'generating_scripts' ||
+              batch.current_phase === 'rendering_videos' ||
+              batch.items?.some((it) => it.job_status === 'running' || it.job_status === 'pending'),
+          );
+        const finishedWork = prevActiveWorkRef.current && !activeNow;
+        prevActiveWorkRef.current = activeNow;
+        if (finishedWork || (!activeNow && Date.now() - lastBgSyncAtRef.current > 12000)) {
+          void syncWorkspaceNow();
+        }
+      }
     } catch (e) {
       setError(e.message);
     }
@@ -480,8 +578,14 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
   const hasActiveWork = useMemo(
     () =>
       jobs.some((j) => j.status === 'pending' || j.status === 'running') ||
-      batches.some((b) => b.current_phase === 'generating_scripts' || b.current_phase === 'rendering_videos'),
-    [jobs, batches],
+      agentRuns.some((r) => r.status === 'running') ||
+      batches.some(
+        (b) =>
+          b.current_phase === 'generating_scripts' ||
+          b.current_phase === 'rendering_videos' ||
+          b.items?.some((it) => it.job_status === 'running' || it.job_status === 'pending'),
+      ),
+    [jobs, batches, agentRuns],
   );
 
   useEffect(() => {
@@ -489,7 +593,60 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
   }, []);
 
   useEffect(() => {
-    const timer = setInterval(load, hasActiveWork ? 2500 : 15000);
+    const uid = firebaseUser?.uid;
+    if (!uid || !emailVerified || !auth.currentUser?.emailVerified) return;
+    if (cloudHydratedUidRef.current === uid) return;
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const cloud = await fetchWorkspaceFromFirestore(uid);
+        if (cancelled) return;
+        syncStateRef.current = { knownDocs: cloud.knownDocs, hashes: new Map() };
+
+        const restored = await api('/workspace/restore', {
+          method: 'POST',
+          body: JSON.stringify({
+            settings: cloud.settings,
+            channels: cloud.channels,
+            trends: cloud.trends,
+            drafts: cloud.drafts,
+            published: cloud.published,
+          }),
+        });
+        if (cancelled) return;
+
+        cloudHydratedUidRef.current = uid;
+        lastBgSyncAtRef.current = Date.now();
+        await load();
+        if (cancelled) return;
+        if (
+          restored?.restored_channels > 0 ||
+          restored?.restored_drafts > 0 ||
+          restored?.restored_trends > 0 ||
+          restored?.restored_published > 0 ||
+          restored?.settings_restored
+        ) {
+          setNotice(
+            `Restored saved workspace from Cloud Firestore (${restored.restored_channels} channel(s), ${restored.restored_drafts} draft(s), ${restored.restored_trends} source(s)).`,
+          );
+          setTimeout(() => setNotice(''), 5000);
+        }
+        await syncWorkspaceNow();
+      } catch (e) {
+        if (!cancelled) {
+          setError(formatCloudErrorMessage(e));
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [firebaseUser?.uid, emailVerified]);
+
+  useEffect(() => {
+    const timer = setInterval(load, hasActiveWork ? 1200 : 15000);
     return () => clearInterval(timer);
   }, [hasActiveWork]);
 
@@ -501,6 +658,11 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
     } catch {
       // ignore
     }
+  }
+
+  function navigateToPublishDraft(draftId) {
+    if (draftId) setFocusedDraftId(String(draftId));
+    setPage('Publishing & Queue');
   }
 
   async function downloadSrtFile(subtitleUrl, contentId) {
@@ -534,6 +696,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
         setTimeout(() => setNotice(''), 3500);
       }
       await load();
+      void syncWorkspaceNow();
       return result;
     } catch (e) {
       setError(e.message);
@@ -543,7 +706,6 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
     }
   }
 
-  const emailVerified = Boolean(verifiedMe?.email_verified ?? firebaseUser?.emailVerified);
   const avatarLetter = (firebaseUser?.displayName || firebaseUser?.email || 'U').charAt(0).toUpperCase();
 
   return (
@@ -689,7 +851,27 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
             />
           )}
           {page === 'Channel Manager' && (
-            <ChannelManager channels={channels} niches={niches} settings={settings} act={act} busy={busy} setError={setError} setNotice={setNotice} load={load} />
+            <ChannelManager
+              channels={channels}
+              niches={niches}
+              settings={settings}
+              act={act}
+              busy={busy}
+              setError={setError}
+              setNotice={setNotice}
+              load={load}
+              syncStateRef={syncStateRef}
+            />
+          )}
+          {page === 'AI Channel Agent' && (
+            <AiChannelAgentManager
+              channels={channels}
+              agentRuns={agentRuns}
+              settings={settings}
+              act={act}
+              busy={busy}
+              onNavigatePage={setPage}
+            />
           )}
           {page === 'Research & Review' && (
             <TrendManager
@@ -717,6 +899,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
               preselectedTrend={preselectedTrend}
               onClearPreselectedTrend={() => setPreselectedTrend(null)}
               onNavigateToQueue={(batchId) => navigateToBatchQueue(batchId)}
+              onOpenPublishForDraft={(draftId) => navigateToPublishDraft(draftId)}
               onDownloadSrt={downloadSrtFile}
               act={act}
               busy={busy}
@@ -731,6 +914,9 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
               jobs={jobs}
               batches={batches}
               focusedBatchId={focusedBatchId}
+              focusedDraftId={focusedDraftId}
+              onClearFocusedDraft={() => setFocusedDraftId('')}
+              onNavigatePage={setPage}
               published={published}
               logs={logs}
               dashboard={dashboard}
@@ -749,6 +935,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
               onRefreshAuth={onRefreshAuth}
               onLogout={onLogout}
               act={act}
+              syncStateRef={syncStateRef}
             />
           )}
           {page === 'Settings' && <SettingsPage settings={settings} act={act} busy={busy} />}
@@ -934,7 +1121,7 @@ function Empty({ icon: Icon, title, body, action }) {
   );
 }
 
-function ChannelManager({ channels, niches, settings, act, busy, setError, setNotice, load }) {
+function ChannelManager({ channels, niches, settings, act, busy, setError, setNotice, load, syncStateRef }) {
   const [name, setName] = useState('');
   const [platform, setPlatform] = useState('youtube');
   const [niche, setNiche] = useState('');
@@ -1239,7 +1426,15 @@ function ChannelManager({ channels, niches, settings, act, busy, setError, setNo
                   type="button"
                   className="delete-link"
                   disabled={busy}
-                  onClick={() => act(() => api(`/channels/${c.id}`, { method: 'DELETE' }), 'Channel deleted')}
+                  onClick={() =>
+                    act(async () => {
+                      const res = await api(`/channels/${c.id}`, { method: 'DELETE' });
+                      if (res?.cloud_id) {
+                        await deleteChannelFromFirestore(res.cloud_id, res.cascade_cloud_ids, syncStateRef?.current);
+                      }
+                      return res;
+                    }, 'Channel deleted')
+                  }
                 >
                   Delete
                 </button>
@@ -1647,6 +1842,7 @@ function ContentAndMediaManager({
   preselectedTrend,
   onClearPreselectedTrend,
   onNavigateToQueue,
+  onOpenPublishForDraft,
   onDownloadSrt,
   act,
   busy,
@@ -1665,7 +1861,7 @@ function ContentAndMediaManager({
   const [modelError, setModelError] = useState('');
   const [ollamaUrlInput, setOllamaUrlInput] = useState(settings.ollama_url || '');
   const [rights, setRights] = useState('user_owned');
-  const [includeNarration, setIncludeNarration] = useState(false);
+  const [includeNarration, setIncludeNarration] = useState(true);
   const [subtitleStyle, setSubtitleStyle] = useState('Bold');
   const [previewUrls, setPreviewUrls] = useState({});
 
@@ -1848,14 +2044,27 @@ function ContentAndMediaManager({
   async function loadVideoPreview(draft) {
     try {
       setError('');
-      const blobUrl = await fetchAuthenticatedBlobUrl(draft.rendered_url);
-      setPreviewUrls((prev) => ({ ...prev, [draft.id]: blobUrl }));
+      if (draft.rendered_url) {
+        try {
+          const blobUrl = await fetchAuthenticatedBlobUrl(draft.rendered_url);
+          setPreviewUrls((prev) => ({ ...prev, [draft.id]: blobUrl }));
+          return;
+        } catch (localErr) {
+          if (!draft.staged_video_url) throw localErr;
+        }
+      }
+      if (draft.staged_video_url) {
+        setPreviewUrls((prev) => ({ ...prev, [draft.id]: draft.staged_video_url }));
+      }
     } catch (err) {
       setError(err.message);
     }
   }
 
   async function stageDraftToDefaultBucket(draft) {
+    if (!draft?.rendered_url) {
+      throw new Error('Local rendered MP4 is missing on disk. Re-render this video before staging.');
+    }
     const token = await getFreshIdToken(false);
     const resp = await fetch(draft.rendered_url, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
@@ -2168,9 +2377,9 @@ function ContentAndMediaManager({
         </form>
 
         <div className="asset-upload">
-          <b>Channel Background Footage (Optional · {assets.length} uploaded)</b>
+          <b>Voiceover, Relatable Scene Visuals &amp; Footage (Optional Clips · {assets.length} uploaded)</b>
           <p className="muted" style={{ fontSize: 11, margin: '4px 0' }}>
-            Optional: upload your own clips below, or leave empty to let FFmpeg synthesize animated 1080×1920 vertical scene cards automatically.
+            Upload your own clips below, or leave empty to automatically synthesize synchronous 1080×1920 relatable scene photos &amp; topic visuals synced to spoken narration.
           </p>
           <div className="meta-chips">
             <span className={`meta-chip ${settings.toolchain?.ffmpegAvailable ? 'ok' : 'err'}`}>
@@ -2181,14 +2390,41 @@ function ContentAndMediaManager({
             <span className="meta-chip ok">
               Default Bucket: {settings.storage?.defaultBucket || defaultStorageBucket || 'None'}
             </span>
-            <span className="meta-chip warn">Captions: estimated (not transcript-aligned)</span>
+            <span className={`meta-chip ${includeNarration ? 'ok' : 'warn'}`}>
+              {includeNarration
+                ? `Voice + Visuals: Synced (${settings.tts_voice || 'Kore'})`
+                : 'Captions: estimated from script pacing'}
+            </span>
           </div>
-          {settings.tts_provider === 'gemini' && (
-            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11, margin: '6px 0' }}>
+          <div className="two-col" style={{ marginTop: 8, marginBottom: 6 }}>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11 }}>
               <input type="checkbox" checked={includeNarration} onChange={(e) => setIncludeNarration(e.target.checked)} />
               <span>Include free Gemini 3.8 Flash-Lite TTS voiceover during render</span>
             </label>
-          )}
+            <label>
+              Voiceover Speaker (Free Tier)
+              <select
+                value={settings.tts_voice || 'Kore'}
+                disabled={busy || !includeNarration}
+                onChange={(e) =>
+                  act(
+                    () =>
+                      api('/settings', {
+                        method: 'PATCH',
+                        body: JSON.stringify({ tts_provider: 'gemini', tts_voice: e.target.value }),
+                      }),
+                    `Voiceover speaker set to ${e.target.value}`,
+                  )
+                }
+              >
+                {['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr'].map((v) => (
+                  <option key={v} value={v}>
+                    {v}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
           <div className="two-col" style={{ marginTop: 6 }}>
             <label>
               Rights declaration
@@ -2378,30 +2614,43 @@ function ContentAndMediaManager({
                     <Download size={13} /> .srt Subtitles
                   </button>
                 )}
-                {d.rendered_url && (
+                {(d.rendered_url || d.staged_video_url) && (
                   <>
+                    <button
+                      type="button"
+                      className="button primary"
+                      onClick={() => onOpenPublishForDraft?.(d.id)}
+                    >
+                      <Send size={13} /> Upload / Publish
+                    </button>
                     <button className="button secondary" onClick={() => loadVideoPreview(d)}>
                       Preview Video
                     </button>
-                    {!d.staged_video_url ? (
-                      <button
-                        className="button secondary"
-                        disabled={busy}
-                        onClick={() =>
-                          act(() => stageDraftToDefaultBucket(d), `Staged MP4 to default bucket (${defaultStorageBucket})`)
-                        }
-                      >
-                        Stage to Default Bucket
-                      </button>
-                    ) : (
-                      <button
-                        className="button secondary"
-                        disabled={busy}
-                        onClick={() => act(() => unstageDraftFromDefaultBucket(d), 'Removed staged MP4 from default bucket')}
-                      >
-                        Unstage Bucket File
-                      </button>
-                    )}
+                  </>
+                )}
+                {d.staged_video_url ? (
+                  <button
+                    className="button secondary"
+                    disabled={busy}
+                    onClick={() => act(() => unstageDraftFromDefaultBucket(d), 'Removed staged MP4 from default bucket')}
+                  >
+                    Unstage Bucket File
+                  </button>
+                ) : (
+                  d.rendered_url && (
+                    <button
+                      className="button secondary"
+                      disabled={busy}
+                      onClick={() =>
+                        act(() => stageDraftToDefaultBucket(d), `Staged MP4 to default bucket (${defaultStorageBucket})`)
+                      }
+                    >
+                      Stage to Default Bucket
+                    </button>
+                  )
+                )}
+                {d.rendered_url && (
+                  <>
                     {settings.gemini_configured && (
                       <button
                         className="button secondary"
@@ -2455,6 +2704,9 @@ function PublishingAndQueue({
   jobs,
   batches,
   focusedBatchId,
+  focusedDraftId,
+  onClearFocusedDraft,
+  onNavigatePage,
   published,
   dashboard,
   settings,
@@ -2467,6 +2719,9 @@ function PublishingAndQueue({
   const [privacyStatus, setPrivacyStatus] = useState('private');
   const [publishAt, setPublishAt] = useState('');
   const [confirmLive, setConfirmLive] = useState(false);
+  const [publishError, setPublishError] = useState('');
+  const [publishNotice, setPublishNotice] = useState('');
+  const publishControlsRef = useRef(null);
 
   // Subtitle & Caption controls for Video / Shorts / Reels upload
   const [uploadTitle, setUploadTitle] = useState('');
@@ -2479,7 +2734,28 @@ function PublishingAndQueue({
   const selectedDraft = drafts.find((d) => String(d.id) === selectedDraftId);
   const selectedChannel = selectedDraft ? channels.find((c) => c.id === selectedDraft.channel_id) : null;
 
+  function focusDraftForUpload(draftId) {
+    setSelectedDraftId(String(draftId));
+    setPublishError('');
+    setPublishNotice('');
+    setTimeout(() => {
+      try {
+        publishControlsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      } catch {
+        // ignore
+      }
+    }, 60);
+  }
+
   useEffect(() => {
+    if (!focusedDraftId) return;
+    focusDraftForUpload(focusedDraftId);
+    onClearFocusedDraft?.();
+  }, [focusedDraftId]);
+
+  useEffect(() => {
+    setPublishError('');
+    setPublishNotice('');
     if (!selectedDraft) {
       setUploadTitle('');
       setUploadCaption('');
@@ -2514,6 +2790,7 @@ function PublishingAndQueue({
 
   async function saveUploadMetadata() {
     if (!selectedDraft) return;
+    setPublishError('');
     await act(
       () =>
         api(`/content/${selectedDraft.id}`, {
@@ -2528,6 +2805,9 @@ function PublishingAndQueue({
   }
 
   async function publishInstagramWithDefaultBucket(draft) {
+    if (!draft.rendered_url && !draft.staged_video_url) {
+      throw new Error('Render an MP4 video for this draft before uploading to Instagram.');
+    }
     if (
       !settings.simulation_mode &&
       (settings.storage?.provider === 'firebase_default' || settings.storage?.provider === 'gemini_files') &&
@@ -2537,7 +2817,9 @@ function PublishingAndQueue({
       const resp = await fetch(draft.rendered_url, {
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
-      if (!resp.ok) throw new Error('Could not read rendered MP4 before staging.');
+      if (!resp.ok) {
+        throw new Error('Could not read rendered MP4 before staging. Re-render the video and retry.');
+      }
       const blob = await resp.blob();
       const { objectPath, downloadUrl } = await uploadVideoBlobToDefaultBucket(
         firebaseUser.uid,
@@ -2560,6 +2842,65 @@ function PublishingAndQueue({
     });
   }
 
+  async function handlePublishSubmit() {
+    if (!selectedDraft || !selectedChannel) return;
+    setPublishError('');
+    setPublishNotice('');
+
+    const hasVideoReady = Boolean(selectedDraft.rendered_url || selectedDraft.staged_video_url);
+    if (!hasVideoReady) {
+      setPublishError('Render a vertical MP4 video first before uploading (click "Queue Render MP4" in the checklist above).');
+      return;
+    }
+    if (!selectedChannel.connected) {
+      setPublishError(`Connect your ${selectedChannel.platform} channel via OAuth in Channel Manager before uploading.`);
+      return;
+    }
+    if (selectedDraft.approval_status !== 'approved') {
+      setPublishError('This draft is not approved yet. Click "Approve Draft Now" in the checklist above first.');
+      return;
+    }
+    if (!settings.simulation_mode && !confirmLive) {
+      setPublishError('Tick the confirmation checkbox above before publishing live.');
+      return;
+    }
+
+    const res = await act(async () => {
+      try {
+        if (selectedChannel.platform === 'youtube') {
+          return await api(`/publish/youtube/${selectedDraft.id}`, {
+            method: 'POST',
+            body: JSON.stringify({
+              privacy_status: privacyStatus,
+              publish_at: publishAt ? new Date(publishAt).toISOString() : null,
+              confirm_live: confirmLive,
+              title: uploadTitle || undefined,
+              caption_text: uploadCaption || undefined,
+              upload_subtitles: uploadSubtitles,
+              subtitle_language: subtitleLanguage,
+              srt_content: showSrtEditor && srtDraftText.trim() ? srtDraftText : undefined,
+            }),
+          });
+        }
+        return await publishInstagramWithDefaultBucket(selectedDraft);
+      } catch (err) {
+        setPublishError(err?.message || 'Upload failed.');
+        throw err;
+      }
+    }, settings.simulation_mode ? 'Simulation completed (not sent to platform)' : 'Video upload completed');
+
+    if (res) {
+      setPublishNotice(
+        res.message ||
+          (res.platform_url
+            ? `Uploaded successfully: ${res.platform_url}`
+            : settings.simulation_mode
+              ? 'Simulation succeeded. Switch off Simulation Mode in the checklist above to upload live.'
+              : 'Video uploaded successfully.'),
+      );
+    }
+  }
+
   const orderedBatches = useMemo(() => {
     if (!focusedBatchId) return batches;
     return [...batches].sort((a, b) => (a.batch_id === focusedBatchId ? -1 : b.batch_id === focusedBatchId ? 1 : 0));
@@ -2569,6 +2910,9 @@ function PublishingAndQueue({
     selectedChannel?.granted_scopes?.includes('youtube.force-ssl') ||
       selectedChannel?.granted_scopes?.includes('youtubepartner'),
   );
+  const ytHasUploadScope = Boolean(selectedChannel?.granted_scopes?.includes('youtube.upload'));
+  const igHasPublishScope = Boolean(selectedChannel?.granted_scopes?.includes('instagram_business_content_publishing'));
+  const draftHasMp4 = Boolean(selectedDraft?.rendered_url || selectedDraft?.staged_video_url);
 
   return (
     <>
@@ -2690,13 +3034,24 @@ function PublishingAndQueue({
                           </b>
                           <div className="muted">
                             Script: {it.has_script ? 'Done' : it.status === 'canceled' ? 'Canceled' : 'Pending'} · Video:{' '}
-                            {it.rendered_url
-                              ? `Rendered (${it.subtitle_style} captions)`
+                            {it.rendered_url || it.staged_video_url
+                              ? `${it.rendered_url ? 'Rendered' : 'Cloud Staged'} (${it.subtitle_style} captions)`
                               : it.job_type === 'render' && it.job_status === 'running'
                                 ? `Rendering ${it.job_progress}%`
-                                : it.status}
+                                : it.job_type === 'render' && it.job_status === 'pending'
+                                  ? it.job_error
+                                    ? `Retry queued (${it.job_progress}%)`
+                                    : 'Queued for render'
+                                  : it.job_type === 'render' && it.job_status === 'failed'
+                                    ? 'Failed'
+                                    : it.status}
                             {it.job_error ? ` · ${it.job_error}` : ''}
                           </div>
+                          {!it.rendered_url && !it.staged_video_url && it.job_type === 'render' && it.job_status === 'running' && (
+                            <div className="progress-track" style={{ marginTop: 4, height: 5 }}>
+                              <div className="progress-fill" style={{ width: `${Math.max(4, it.job_progress || 0)}%` }} />
+                            </div>
+                          )}
                         </div>
                         <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                           {it.subtitle_url && (
@@ -2708,11 +3063,11 @@ function PublishingAndQueue({
                               <Download size={12} /> .srt
                             </button>
                           )}
-                          {it.rendered_url && (
+                          {(it.rendered_url || it.staged_video_url) && (
                             <button
                               type="button"
-                              className="button secondary"
-                              onClick={() => setSelectedDraftId(String(it.id))}
+                              className="button primary"
+                              onClick={() => focusDraftForUpload(it.id)}
                             >
                               Upload / Captions
                             </button>
@@ -2744,7 +3099,7 @@ function PublishingAndQueue({
         )}
       </section>
 
-      <div className="two-col">
+      <div className="two-col" ref={publishControlsRef}>
         <section className="panel">
           <div className="panel-header">
             <div>
@@ -2760,7 +3115,7 @@ function PublishingAndQueue({
                 <option value="">Choose a draft…</option>
                 {drafts.map((d) => (
                   <option key={d.id} value={d.id}>
-                    #{d.id} · {d.title} [{d.approval_status}] {d.rendered_url ? '· MP4 ready' : '· Not rendered'}
+                    #{d.id} · {d.title} [{d.approval_status}] {d.rendered_url || d.staged_video_url ? '· MP4 ready' : '· Not rendered'}
                   </option>
                 ))}
               </select>
@@ -2903,41 +3258,129 @@ function PublishingAndQueue({
               </div>
             )}
 
+            {selectedDraft && selectedChannel && (
+              <div className="checklist">
+                <b>Upload Pre-Flight Checklist</b>
+                <div className="checklist-item">
+                  <span>1. Rendered MP4 Video</span>
+                  {draftHasMp4 ? (
+                    <span className="meta-chip ok">
+                      {selectedDraft.rendered_url ? 'Rendered Ready' : 'Cloud Bucket Ready'}
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="button secondary"
+                      disabled={busy}
+                      onClick={() =>
+                        act(
+                          () =>
+                            api(`/content/${selectedDraft.id}/render`, {
+                              method: 'POST',
+                              body: JSON.stringify({ async: true }),
+                            }),
+                          'Video render queued',
+                        )
+                      }
+                    >
+                      Queue Render MP4
+                    </button>
+                  )}
+                </div>
+
+                <div className="checklist-item">
+                  <span>2. Draft Review Approval</span>
+                  {selectedDraft.approval_status === 'approved' ? (
+                    <span className="meta-chip ok">Approved</span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="button primary"
+                      disabled={busy}
+                      onClick={() =>
+                        act(
+                          () =>
+                            api(`/content/${selectedDraft.id}/approve`, {
+                              method: 'POST',
+                              body: JSON.stringify({ approval_status: 'approved' }),
+                            }),
+                          'Draft approved for upload',
+                        )
+                      }
+                    >
+                      <CheckCircle2 size={13} /> Approve Draft Now
+                    </button>
+                  )}
+                </div>
+
+                <div className="checklist-item">
+                  <span>3. {selectedChannel.platform === 'youtube' ? 'YouTube' : 'Instagram'} OAuth</span>
+                  {selectedChannel.connected &&
+                  ((selectedChannel.platform === 'youtube' && ytHasUploadScope) ||
+                    (selectedChannel.platform === 'instagram' && igHasPublishScope)) ? (
+                    <span className="meta-chip ok">Connected ({selectedChannel.account_label || 'OAuth'})</span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="button secondary"
+                      onClick={() => onNavigatePage?.('Channel Manager')}
+                    >
+                      {selectedChannel.connected ? 'Reconnect OAuth Scopes' : 'Connect in Channel Manager'}
+                    </button>
+                  )}
+                </div>
+
+                <div className="checklist-item">
+                  <span>4. Upload Mode</span>
+                  <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <span className={`meta-chip ${settings.simulation_mode ? 'warn' : 'ok'}`}>
+                      {settings.simulation_mode ? 'Simulation ON (Test Only)' : 'Live Upload Mode'}
+                    </span>
+                    <button
+                      type="button"
+                      className="button secondary"
+                      disabled={busy}
+                      onClick={() =>
+                        act(
+                          () =>
+                            api('/settings', {
+                              method: 'PATCH',
+                              body: JSON.stringify({ simulation_mode: !settings.simulation_mode }),
+                            }),
+                          settings.simulation_mode ? 'Live upload mode enabled' : 'Simulation mode enabled',
+                        )
+                      }
+                    >
+                      {settings.simulation_mode ? 'Switch to Live Upload' : 'Switch to Simulation'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
             <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11 }}>
               <input type="checkbox" checked={confirmLive} onChange={(e) => setConfirmLive(e.target.checked)} />
               <span>I confirm publishing this approved video asset with captions/subtitles to the connected platform.</span>
             </label>
 
+            {publishError && (
+              <div className="error-banner" style={{ margin: 0 }}>
+                <AlertTriangle size={15} />
+                <span>{publishError}</span>
+              </div>
+            )}
+            {publishNotice && (
+              <div className="toast" style={{ margin: 0 }}>
+                {publishNotice}
+              </div>
+            )}
+
             {selectedDraft && selectedChannel && (
               <button
+                type="button"
                 className="button primary"
-                disabled={busy || (!settings.simulation_mode && !confirmLive)}
-                onClick={() => {
-                  if (selectedChannel.platform === 'youtube') {
-                    act(
-                      () =>
-                        api(`/publish/youtube/${selectedDraft.id}`, {
-                          method: 'POST',
-                          body: JSON.stringify({
-                            privacy_status: privacyStatus,
-                            publish_at: publishAt ? new Date(publishAt).toISOString() : null,
-                            confirm_live: confirmLive,
-                            title: uploadTitle || undefined,
-                            caption_text: uploadCaption || undefined,
-                            upload_subtitles: uploadSubtitles,
-                            subtitle_language: subtitleLanguage,
-                            srt_content: showSrtEditor && srtDraftText.trim() ? srtDraftText : undefined,
-                          }),
-                        }),
-                      settings.simulation_mode ? 'Simulation completed (not sent to YouTube)' : 'YouTube upload + captions completed',
-                    );
-                  } else {
-                    act(
-                      () => publishInstagramWithDefaultBucket(selectedDraft),
-                      settings.simulation_mode ? 'Simulation completed (not sent to Meta)' : 'Instagram Reel published',
-                    );
-                  }
-                }}
+                disabled={busy}
+                onClick={handlePublishSubmit}
               >
                 <Send size={14} />{' '}
                 {settings.simulation_mode
@@ -3173,7 +3616,7 @@ function AnalyticsPage({ channels }) {
   );
 }
 
-function ProfilePage({ firebaseUser, verifiedMe, onRefreshAuth, onLogout, act }) {
+function ProfilePage({ firebaseUser, verifiedMe, onRefreshAuth, onLogout, act, syncStateRef }) {
   const [confirmText, setConfirmText] = useState('');
   const [delError, setDelError] = useState('');
   const emailVerified = Boolean(verifiedMe?.email_verified ?? firebaseUser?.emailVerified);
@@ -3181,6 +3624,11 @@ function ProfilePage({ firebaseUser, verifiedMe, onRefreshAuth, onLogout, act })
   async function handleDeleteAccount() {
     setDelError('');
     try {
+      await purgeUserWorkspaceFromFirestore(firebaseUser?.uid);
+      if (syncStateRef?.current) {
+        syncStateRef.current.knownDocs.clear();
+        syncStateRef.current.hashes.clear();
+      }
       await api('/account', {
         method: 'DELETE',
         body: JSON.stringify({ confirm: confirmText }),
@@ -3276,6 +3724,269 @@ function ProfilePage({ firebaseUser, verifiedMe, onRefreshAuth, onLogout, act })
   );
 }
 
+function AiChannelAgentManager({ channels, agentRuns, settings, act, busy, onNavigatePage }) {
+  const [selectedChannelId, setSelectedChannelId] = useState('');
+  const [agentEnabled, setAgentEnabled] = useState(false);
+  const [agentAutoApprove, setAgentAutoApprove] = useState(false);
+  const [agentGoal, setAgentGoal] = useState('');
+  const [runGoal, setRunGoal] = useState('');
+  const [allowAutoApproveRun, setAllowAutoApproveRun] = useState(false);
+  const [lastRun, setLastRun] = useState(null);
+
+  useEffect(() => {
+    if (channels.length && !selectedChannelId) {
+      setSelectedChannelId(String(channels[0].id));
+    }
+  }, [channels, selectedChannelId]);
+
+  const selectedChannel = channels.find((c) => String(c.id) === selectedChannelId) || null;
+
+  useEffect(() => {
+    if (!selectedChannel) return;
+    setAgentEnabled(Boolean(selectedChannel.agent_enabled));
+    setAgentAutoApprove(Boolean(selectedChannel.agent_auto_approve));
+    setAgentGoal(selectedChannel.agent_goal || '');
+    setAllowAutoApproveRun(Boolean(selectedChannel.agent_auto_approve));
+  }, [
+    selectedChannel?.id,
+    selectedChannel?.agent_enabled,
+    selectedChannel?.agent_auto_approve,
+    selectedChannel?.agent_goal,
+  ]);
+
+  async function savePolicy(e) {
+    e.preventDefault();
+    if (!selectedChannelId) return;
+    await act(
+      () =>
+        api(`/channels/${selectedChannelId}/agent-policy`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            agent_enabled: agentEnabled,
+            agent_auto_approve: agentAutoApprove,
+            agent_goal: agentGoal.trim(),
+          }),
+        }),
+      'AI Channel Agent policy saved',
+    );
+  }
+
+  async function runAgentNow(e) {
+    e.preventDefault();
+    if (!selectedChannelId) return;
+    const res = await act(async () => {
+      const result = await api('/agent/run', {
+        method: 'POST',
+        body: JSON.stringify({
+          channel_id: Number(selectedChannelId),
+          goal: runGoal.trim() || agentGoal.trim() || undefined,
+          allow_auto_approve: allowAutoApproveRun,
+        }),
+      });
+      setLastRun(result);
+      return result;
+    }, 'AI Channel Agent run completed');
+    if (res?.run_id) {
+      setRunGoal('');
+    }
+  }
+
+  const visibleRuns = useMemo(() => {
+    if (!selectedChannelId) return agentRuns;
+    const matching = agentRuns.filter((r) => String(r.channel_id) === selectedChannelId);
+    return matching.length > 0 ? matching : agentRuns;
+  }, [agentRuns, selectedChannelId]);
+
+  return (
+    <>
+      <section className="panel" style={{ marginBottom: 14 }}>
+        <div className="panel-header" style={{ flexWrap: 'wrap', gap: 12 }}>
+          <div>
+            <h2>Autonomous AI Channel Manager (Free-Tier Agent)</h2>
+            <p>
+              Uses free-tier Gemini 4-Hydrogen reasoning + Search grounding + tool calling (or local Ollama fallback) to audit channels, discover trending topics, tune strategy, draft voiceover scripts, and queue synchronous visual MP4 renders.
+            </p>
+          </div>
+          <div style={{ minWidth: 220 }}>
+            <select value={selectedChannelId} onChange={(e) => setSelectedChannelId(e.target.value)} style={{ width: '100%' }}>
+              <option value="">Select channel to manage</option>
+              {channels.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name} · {c.platform}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+        <div className="meta-chips" style={{ marginTop: 10 }}>
+          <span className={`meta-chip ${settings.gemini_configured ? 'ok' : 'warn'}`}>
+            Agent Brain: {settings.gemini_configured ? 'Gemini 4-Hydrogen (Free Tier)' : `Ollama (${settings.ollama_model || 'fallback'})`}
+          </span>
+          <span className={`meta-chip ${settings.tts_provider === 'gemini' ? 'ok' : 'warn'}`}>
+            Voiceover: {settings.tts_provider === 'gemini' ? `Gemini 3.8 Flash-Lite TTS (${settings.tts_voice || 'Kore'})` : 'TTS Disabled'}
+          </span>
+          <span className="meta-chip ok">Visuals: Synced Scene Photos + Vector Cards (1080×1920)</span>
+          <span className={`meta-chip ${settings.automation_enabled ? 'ok' : 'warn'}`}>
+            Background Auto-Pilot: {settings.automation_enabled ? 'ON' : 'OFF (enable in Settings)'}
+          </span>
+        </div>
+      </section>
+
+      {!channels.length ? (
+        <section className="panel">
+          <Empty
+            icon={Bot}
+            title="Create a channel first"
+            body="Set up at least one YouTube or Instagram channel in Channel Manager before launching the AI Channel Agent."
+            action={() => onNavigatePage('Channel Manager')}
+          />
+        </section>
+      ) : (
+        <div className="two-col">
+          <section className="panel">
+            <div className="panel-header">
+              <div>
+                <h2>Channel Autonomy Policy</h2>
+                <p>Configure autonomous maintenance cadence and approval boundaries for {selectedChannel?.name}.</p>
+              </div>
+            </div>
+            <form className="checklist" style={{ marginTop: 12 }} onSubmit={savePolicy}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
+                <input type="checkbox" checked={agentEnabled} onChange={(e) => setAgentEnabled(e.target.checked)} />
+                <span>Enable autonomous background agent when pipeline has &lt; 3 ready videos</span>
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
+                <input type="checkbox" checked={agentAutoApprove} onChange={(e) => setAgentAutoApprove(e.target.checked)} />
+                <span>Allow agent to auto-approve rendered drafts that cite verified research sources</span>
+              </label>
+              <label>
+                Persistent Channel Goal / Strategy Focus
+                <input
+                  value={agentGoal}
+                  maxLength={400}
+                  onChange={(e) => setAgentGoal(e.target.value)}
+                  placeholder="e.g. Research daily trending tech breakthroughs and keep 3 days of voiceover Shorts ready"
+                />
+              </label>
+              <button type="submit" className="button secondary" disabled={busy || !selectedChannelId}>
+                <ShieldCheck size={14} /> Save Channel Agent Policy
+              </button>
+            </form>
+
+            <form className="checklist" style={{ marginTop: 14 }} onSubmit={runAgentNow}>
+              <b>Run AI Channel Agent Now</b>
+              <label>
+                Custom Mission for This Run (Optional)
+                <input
+                  value={runGoal}
+                  maxLength={400}
+                  onChange={(e) => setRunGoal(e.target.value)}
+                  placeholder="e.g. Find 2 high-retention stories today, draft voiceover scripts, and queue MP4 renders"
+                />
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11 }}>
+                <input
+                  type="checkbox"
+                  checked={allowAutoApproveRun}
+                  onChange={(e) => setAllowAutoApproveRun(e.target.checked)}
+                />
+                <span>Allow auto-approval of verified drafts generated during this run</span>
+              </label>
+              <button type="submit" className="button primary wide" disabled={busy || !selectedChannelId}>
+                <Bot size={15} /> {busy ? 'Agent Reasoning & Executing…' : 'Launch Free-Tier AI Channel Agent'}
+              </button>
+            </form>
+
+            {lastRun && (
+              <div className="draft-detail-box" style={{ marginTop: 14 }}>
+                <div>
+                  <h4>
+                    Latest Run #{lastRun.run_id} · {lastRun.provider}:{lastRun.model} ({lastRun.status})
+                  </h4>
+                  <p style={{ margin: '6px 0' }}>{lastRun.summary}</p>
+                </div>
+                {lastRun.actions?.length > 0 && (
+                  <div>
+                    <h4>Actions Taken</h4>
+                    <ul>
+                      {lastRun.actions.map((a, idx) => (
+                        <li key={idx}>{a}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                <div className="draft-actions">
+                  <button type="button" className="button secondary" onClick={() => onNavigatePage('Content & Media')}>
+                    <Clapperboard size={13} /> Inspect Drafts &amp; Videos
+                  </button>
+                  <button type="button" className="button primary" onClick={() => onNavigatePage('Publishing & Queue')}>
+                    <Send size={13} /> Open Render Queue
+                  </button>
+                </div>
+              </div>
+            )}
+          </section>
+
+          <section className="panel">
+            <div className="panel-header">
+              <div>
+                <h2>Agent Execution History ({visibleRuns.length})</h2>
+                <p>Tool calls, research lookups, strategy updates, and render jobs dispatched by the agent.</p>
+              </div>
+            </div>
+            {visibleRuns.length ? (
+              visibleRuns.map((run) => (
+                <div className="job-row" key={run.id} style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <b>
+                      #{run.id} · {run.channel_name || `Channel #${run.channel_id}`} ({run.trigger_type})
+                    </b>
+                    <span className={`job-status ${run.status === 'completed' ? 'ready' : run.status === 'failed' ? 'failed' : 'running'}`}>
+                      {run.status}
+                    </span>
+                  </div>
+                  <small style={{ color: '#9ea4b8' }}>
+                    {run.provider}:{run.model} · {new Date(run.created_at).toLocaleString()}
+                  </small>
+                  {run.summary && <div style={{ fontSize: 12, lineHeight: 1.45 }}>{run.summary}</div>}
+                  {run.error && <small style={{ color: '#ff9da3' }}>{run.error}</small>}
+                  {run.actions?.length > 0 && (
+                    <div className="meta-chips">
+                      {run.actions.map((actItem, idx) => (
+                        <span className="meta-chip ok" key={idx}>
+                          {actItem}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  {run.steps?.length > 0 && (
+                    <details style={{ fontSize: 11, color: '#9ea4b8' }}>
+                      <summary style={{ cursor: 'pointer' }}>{run.steps.length} agent tool step(s)</summary>
+                      <ul style={{ margin: '6px 0 0 16px' }}>
+                        {run.steps.map((s, idx) => (
+                          <li key={idx}>
+                            <code>{s.tool}</code> — {s.resultSummary || s.resultPreview}
+                          </li>
+                        ))}
+                      </ul>
+                    </details>
+                  )}
+                </div>
+              ))
+            ) : (
+              <Empty
+                icon={Bot}
+                title="No agent runs yet"
+                body="Click Launch Free-Tier AI Channel Agent to let the agent audit, research trends, write voice+visual scripts, and queue renders."
+              />
+            )}
+          </section>
+        </div>
+      )}
+    </>
+  );
+}
+
 function SettingsPage({ settings, act, busy }) {
   const [confirmAuto, setConfirmAuto] = useState(false);
   const [llmProvider, setLlmProvider] = useState(settings.llm_provider || 'gemini');
@@ -3357,7 +4068,7 @@ function SettingsPage({ settings, act, busy }) {
           <div className="checklist-item">
             <span>Free Narration Voiceover (Gemini 3.8 Flash-Lite TTS)</span>
             <select
-              value={settings.tts_provider || 'none'}
+              value={settings.tts_provider || 'gemini'}
               disabled={busy}
               onChange={(e) =>
                 act(
@@ -3366,8 +4077,27 @@ function SettingsPage({ settings, act, busy }) {
                 )
               }
             >
-              <option value="none">Disabled (Free / Use Video Audio)</option>
-              <option value="gemini">Gemini 3.8 Flash-Lite TTS (Free Tier)</option>
+              <option value="gemini">Gemini 3.8 Flash-Lite TTS (Free Tier · Default)</option>
+              <option value="none">Disabled (Video Audio Only)</option>
+            </select>
+          </div>
+          <div className="checklist-item">
+            <span>Voiceover Speaker Voice</span>
+            <select
+              value={settings.tts_voice || 'Kore'}
+              disabled={busy || settings.tts_provider === 'none'}
+              onChange={(e) =>
+                act(
+                  () => api('/settings', { method: 'PATCH', body: JSON.stringify({ tts_voice: e.target.value }) }),
+                  `Voiceover speaker set to ${e.target.value}`,
+                )
+              }
+            >
+              {['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr'].map((v) => (
+                <option key={v} value={v}>
+                  {v}
+                </option>
+              ))}
             </select>
           </div>
           <div className="checklist-item">

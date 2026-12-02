@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import Database from 'better-sqlite3';
 import { DB_PATH, config } from './config.ts';
 
@@ -306,7 +307,76 @@ const MIGRATIONS: Migration[] = [
       ALTER TABLE content_projects ADD COLUMN caption_text TEXT NOT NULL DEFAULT '';
     `,
   },
+  {
+    version: 7,
+    name: 'cloud_sync_ids',
+    sql: `
+      ALTER TABLE channels ADD COLUMN cloud_id TEXT;
+      ALTER TABLE trends ADD COLUMN cloud_id TEXT;
+      ALTER TABLE content_projects ADD COLUMN cloud_id TEXT;
+      ALTER TABLE published_posts ADD COLUMN cloud_id TEXT;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_channels_owner_cloud ON channels(owner_uid, cloud_id) WHERE cloud_id IS NOT NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_trends_owner_cloud ON trends(owner_uid, cloud_id) WHERE cloud_id IS NOT NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_owner_cloud ON content_projects(owner_uid, cloud_id) WHERE cloud_id IS NOT NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_posts_owner_cloud ON published_posts(owner_uid, cloud_id) WHERE cloud_id IS NOT NULL;
+    `,
+  },
+  {
+    version: 8,
+    name: 'voiceover_visuals_and_ai_channel_agent',
+    sql: `
+      ALTER TABLE user_settings ADD COLUMN tts_voice TEXT NOT NULL DEFAULT 'Kore';
+      ALTER TABLE channels ADD COLUMN agent_enabled INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE channels ADD COLUMN agent_goal TEXT NOT NULL DEFAULT '';
+      ALTER TABLE channels ADD COLUMN agent_auto_approve INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE channels ADD COLUMN agent_last_run_at TEXT;
+
+      CREATE TABLE IF NOT EXISTS agent_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        owner_uid TEXT NOT NULL,
+        channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+        trigger_type TEXT NOT NULL DEFAULT 'manual',
+        provider TEXT NOT NULL DEFAULT 'gemini',
+        model TEXT NOT NULL DEFAULT '',
+        goal TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'running' CHECK(status IN ('running', 'completed', 'failed')),
+        summary TEXT NOT NULL DEFAULT '',
+        steps_json TEXT NOT NULL DEFAULT '[]',
+        actions_json TEXT NOT NULL DEFAULT '[]',
+        error TEXT,
+        created_at TEXT NOT NULL,
+        completed_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_runs_owner ON agent_runs(owner_uid, channel_id, created_at DESC);
+    `,
+  },
 ];
+
+export function createCloudId(prefix: 'ch' | 'tr' | 'dr' | 'pub'): string {
+  return `${prefix}_${crypto.randomBytes(12).toString('hex')}`;
+}
+
+export function ensureOwnerCloudIds(db: Database.Database, ownerUid: string): void {
+  const tables: Array<{ table: 'channels' | 'trends' | 'content_projects' | 'published_posts'; prefix: 'ch' | 'tr' | 'dr' | 'pub' }> = [
+    { table: 'channels', prefix: 'ch' },
+    { table: 'trends', prefix: 'tr' },
+    { table: 'content_projects', prefix: 'dr' },
+    { table: 'published_posts', prefix: 'pub' },
+  ];
+  const tx = db.transaction(() => {
+    for (const { table, prefix } of tables) {
+      const missing = db
+        .prepare(`SELECT id FROM ${table} WHERE owner_uid = ? AND (cloud_id IS NULL OR cloud_id = '')`)
+        .all(ownerUid) as Array<{ id: number }>;
+      if (missing.length === 0) continue;
+      const upd = db.prepare(`UPDATE ${table} SET cloud_id = ? WHERE id = ? AND owner_uid = ?`);
+      for (const row of missing) {
+        upd.run(createCloudId(prefix), row.id, ownerUid);
+      }
+    }
+  });
+  tx();
+}
 
 export function runMigrations(db: Database.Database): void {
   db.exec(`
@@ -379,6 +449,7 @@ export function getOrInitUserSettings(db: Database.Database, ownerUid: string) {
         ollama_url: string;
         ollama_model: string;
         tts_provider: string;
+        tts_voice: string;
         updated_at: string;
       }
     | undefined;
@@ -386,8 +457,8 @@ export function getOrInitUserSettings(db: Database.Database, ownerUid: string) {
   if (!row) {
     const now = nowIso();
     db.prepare(
-      `INSERT INTO user_settings (owner_uid, simulation_mode, automation_enabled, free_tier_only, llm_provider, gemini_model, ollama_url, ollama_model, tts_provider, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO user_settings (owner_uid, simulation_mode, automation_enabled, free_tier_only, llm_provider, gemini_model, ollama_url, ollama_model, tts_provider, tts_voice, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       ownerUid,
       config.simulationMode ? 1 : 0,
@@ -398,6 +469,7 @@ export function getOrInitUserSettings(db: Database.Database, ownerUid: string) {
       config.ollamaUrl,
       config.ollamaModel,
       config.ttsProvider,
+      config.geminiTtsVoice || 'Kore',
       now,
     );
     row = db.prepare('SELECT * FROM user_settings WHERE owner_uid = ?').get(ownerUid) as typeof row;

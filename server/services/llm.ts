@@ -26,6 +26,8 @@ export interface SuggestedScene {
   timestamp_range: string;
   visual_cue: string;
   narration_line: string;
+  image_search_query?: string;
+  visual_motif?: string;
 }
 
 export interface SourcedFact {
@@ -126,6 +128,8 @@ function buildDraftPrompt(input: DraftGenerationInput): string {
     '',
     'Strict output rules:',
     '- Return valid JSON matching the requested schema.',
+    '- Create 4 to 7 suggested_scenes evenly covering the full target duration, each with a punchy narration_line, descriptive visual_cue, a concrete 2-5 word English image_search_query for sourcing a real scene photo (e.g. "smartphone circuit board macro", "cricket stadium floodlights night", "stock chart laptop screen"), and a short visual_motif label.',
+    '- Write script as natural spoken voiceover sentences (no stage directions, brackets, or timestamps inside script) so TTS narration flows cleanly.',
     '- Strictly separate sourced_facts (ONLY facts directly supported by the provided source material with its exact source_url) from creative_suggestions (hooks, framing, visuals, pacing ideas).',
     '- List every factual claim or statistic that a creator should independently verify in claims_to_check.',
     '- Include cited_source_urls containing ONLY URLs actually present in the source material (empty array if none were provided). Never invent URLs.',
@@ -172,6 +176,8 @@ export function validateStructuredDraftPayload(
           timestamp_range: String(s.timestamp_range || '0-5s').slice(0, 40),
           visual_cue: String(s.visual_cue || '').slice(0, 300),
           narration_line: String(s.narration_line || '').slice(0, 500),
+          image_search_query: typeof s.image_search_query === 'string' ? s.image_search_query.trim().slice(0, 120) : undefined,
+          visual_motif: typeof s.visual_motif === 'string' ? s.visual_motif.trim().slice(0, 60) : undefined,
         }))
     : [];
 
@@ -347,8 +353,10 @@ export class GeminiProvider implements LLMProvider {
                         timestamp_range: { type: Type.STRING },
                         visual_cue: { type: Type.STRING },
                         narration_line: { type: Type.STRING },
+                        image_search_query: { type: Type.STRING },
+                        visual_motif: { type: Type.STRING },
                       },
-                      required: ['timestamp_range', 'visual_cue', 'narration_line'],
+                      required: ['timestamp_range', 'visual_cue', 'narration_line', 'image_search_query'],
                     },
                   },
                   sourced_facts: {

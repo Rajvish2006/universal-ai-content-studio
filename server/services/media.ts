@@ -8,8 +8,15 @@ import type Database from 'better-sqlite3';
 import { ASSETS_DIR, EXPORTS_DIR, config, redactSecrets } from '../config.ts';
 import { addOwnerLog, nowIso } from '../db.ts';
 import { resolveSafePath } from '../security.ts';
+import {
+  generateSynchronizedSceneVisuals,
+  type RenderedSceneVisual,
+  type SceneTimingSegment,
+} from './visuals.ts';
 
 const execFileAsync = promisify(execFile);
+
+export const VALID_GEMINI_TTS_VOICES = ['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr'] as const;
 
 export function resolveFfmpegBinary(): { bin: string; source: 'env' | 'bundled' | 'path' } {
   const envPath = (process.env.FFMPEG_PATH || '').trim();
@@ -45,7 +52,8 @@ export interface MediaToolchainStatus {
   recommendedEncoder: 'h264_nvenc' | 'libx264' | null;
   ttsConfigured: boolean;
   ttsProvider: string;
-  captionAlignment: 'estimated_from_script';
+  captionAlignment: 'audio_duration_synced' | 'estimated_from_script';
+  visualEngine: string;
   error: string | null;
 }
 
@@ -84,9 +92,11 @@ export async function detectMediaToolchain(): Promise<MediaToolchainStatus> {
     }
   }
 
+  const effectiveTtsProvider =
+    config.ttsProvider === 'none' && config.geminiApiKey ? 'gemini' : config.ttsProvider;
   const ttsConfigured =
-    (config.ttsProvider === 'elevenlabs' && Boolean(config.elevenLabsApiKey && config.elevenLabsVoiceId)) ||
-    (config.ttsProvider === 'gemini' && Boolean(config.geminiApiKey && config.geminiTtsModel));
+    (effectiveTtsProvider === 'elevenlabs' && Boolean(config.elevenLabsApiKey && config.elevenLabsVoiceId)) ||
+    (effectiveTtsProvider === 'gemini' && Boolean(config.geminiApiKey && config.geminiTtsModel));
 
   return {
     ffmpegAvailable,
@@ -96,8 +106,9 @@ export async function detectMediaToolchain(): Promise<MediaToolchainStatus> {
     nvencAvailable,
     recommendedEncoder: ffmpegAvailable ? (nvencAvailable ? 'h264_nvenc' : 'libx264') : null,
     ttsConfigured,
-    ttsProvider: config.ttsProvider,
-    captionAlignment: 'estimated_from_script',
+    ttsProvider: effectiveTtsProvider,
+    captionAlignment: ttsConfigured ? 'audio_duration_synced' : 'estimated_from_script',
+    visualEngine: 'synchronous_relatable_scenes',
     error,
   };
 }
@@ -166,20 +177,81 @@ export function cancelRenderJobProcess(jobId: number): boolean {
   return true;
 }
 
+/**
+ * Ensures raw PCM audio bytes (e.g. 24kHz 16-bit mono from Gemini TTS) have a valid RIFF WAVE header
+ * so FFmpeg always decodes narration reliably.
+ */
+export function ensureValidWavBuffer(rawBuf: Buffer, sampleRate = 24000, channels = 1, bitsPerSample = 16): Buffer {
+  if (
+    rawBuf.length >= 44 &&
+    rawBuf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    rawBuf.subarray(8, 12).toString('ascii') === 'WAVE'
+  ) {
+    return rawBuf;
+  }
+  const byteRate = (sampleRate * channels * bitsPerSample) / 8;
+  const blockAlign = (channels * bitsPerSample) / 8;
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(36 + rawBuf.length, 4);
+  header.write('WAVE', 8, 'ascii');
+  header.write('fmt ', 12, 'ascii');
+  header.writeUInt32LE(16, 16); // PCM fmt chunk size
+  header.writeUInt16LE(1, 20); // PCM format
+  header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write('data', 36, 'ascii');
+  header.writeUInt32LE(rawBuf.length, 40);
+  return Buffer.concat([header, rawBuf]);
+}
+
+export function buildSpokenNarrationScript(params: {
+  hook?: string;
+  scriptText?: string;
+  suggestedScenes?: Array<{ narration_line?: string }>;
+}): string {
+  const sceneNarration = (params.suggestedScenes || [])
+    .map((s) => String(s.narration_line || '').trim())
+    .filter(Boolean)
+    .join(' ');
+  const raw = sceneNarration.length >= 25
+    ? sceneNarration
+    : [params.hook || '', params.scriptText || ''].filter(Boolean).join(' ');
+  return raw
+    .replace(/\[[^\]]{1,80}\]/g, ' ')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 2600);
+}
+
 export async function generateOptionalNarration(
   text: string,
   outAudioPath: string,
   providerOverride?: string,
+  options?: { voiceName?: string; styleTone?: string },
 ): Promise<void> {
   const provider = (providerOverride || config.ttsProvider || 'none').toLowerCase();
   if (provider === 'none') {
     throw new Error('Narration provider is disabled (TTS_PROVIDER=none).');
+  }
+  const cleanText = String(text || '').trim().slice(0, 2600);
+  if (!cleanText) {
+    throw new Error('Cannot synthesize narration from empty script text.');
   }
   if (provider === 'gemini') {
     if (!config.geminiApiKey) {
       throw new Error('Gemini TTS selected, but GEMINI_API_KEY is not configured in server Secrets.');
     }
     const ttsModel = (config.geminiTtsModel || 'gemini-3.8-flash-lite-tts').trim();
+    const chosenVoice = VALID_GEMINI_TTS_VOICES.includes(
+      String(options?.voiceName || '') as (typeof VALID_GEMINI_TTS_VOICES)[number],
+    )
+      ? String(options?.voiceName)
+      : config.geminiTtsVoice || 'Kore';
     const ai = new GoogleGenAI({
       apiKey: config.geminiApiKey,
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
@@ -189,27 +261,27 @@ export async function generateOptionalNarration(
       contents: [
         {
           role: 'user',
-          parts: [
-            {
-              text: text.slice(0, 2500),
-            },
-          ],
+          parts: [{ text: cleanText }],
         },
       ],
       config: {
         responseModalities: ['AUDIO'],
         speechConfig: {
           voiceConfig: {
-            prebuiltVoiceConfig: { voiceName: 'Kore' },
+            prebuiltVoiceConfig: { voiceName: chosenVoice },
           },
         },
+        ...(options?.styleTone ? { speechMetadata: { style: options.styleTone.slice(0, 60) } } : {}),
       },
     });
-    const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+    const audioPart = response.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+    const base64Audio = audioPart?.inlineData?.data;
     if (!base64Audio) {
       throw new Error(`Gemini TTS model "${ttsModel}" did not return audio data.`);
     }
-    fs.writeFileSync(outAudioPath, Buffer.from(base64Audio, 'base64'));
+    const rawBuf = Buffer.from(base64Audio, 'base64');
+    const wavBuf = ensureValidWavBuffer(rawBuf, 24000, 1, 16);
+    fs.writeFileSync(outAudioPath, wavBuf);
     return;
   }
   if (provider === 'elevenlabs') {
@@ -225,7 +297,7 @@ export async function generateOptionalNarration(
           'Content-Type': 'application/json',
           Accept: 'audio/mpeg',
         },
-        body: JSON.stringify({ text: text.slice(0, 2500) }),
+        body: JSON.stringify({ text: cleanText }),
       },
     );
     if (!res.ok) {
@@ -276,13 +348,25 @@ export function mapLanguageToIso639(language?: string | null): string {
   return 'en';
 }
 
-function extractCaptionSegments(params: {
+export interface SuggestedRenderScene {
+  timestamp_range?: string;
+  visual_cue?: string;
+  narration_line?: string;
+  image_search_query?: string;
+  visual_motif?: string;
+}
+
+/**
+ * Distributes scene segments proportionally by spoken character/word weight across the active duration
+ * so voice narration, captions, and scene visuals switch right on cue.
+ */
+export function extractCaptionSegments(params: {
   duration: number;
   title?: string;
   hook?: string;
   scriptText?: string;
-  suggestedScenes?: Array<{ timestamp_range?: string; visual_cue?: string; narration_line?: string }>;
-}): Array<{ start: number; end: number; main: string; cue: string }> {
+  suggestedScenes?: SuggestedRenderScene[];
+}): SceneTimingSegment[] {
   const scenes = (params.suggestedScenes || []).filter((s) => (s.narration_line || s.visual_cue || '').trim());
   const scriptLines = (params.scriptText || '')
     .split(/(?<=[.!?])\s+|\n+/)
@@ -296,22 +380,44 @@ function extractCaptionSegments(params: {
         ? scriptLines
         : [hookClean || params.title || 'Automated short-form video.'];
 
-  const chunks: Array<{ main: string; cue: string }> =
+  const chunks: Array<{ main: string; cue: string; imageSearchQuery?: string; visualMotif?: string }> =
     scenes.length > 0
       ? scenes.map((s) => ({
           main: escapeAssText(s.narration_line || s.visual_cue || '', 150),
-          cue: escapeAssText(s.visual_cue ? `Visual: ${s.visual_cue}` : '', 90),
+          cue: escapeAssText(s.visual_cue || '', 110),
+          imageSearchQuery: s.image_search_query,
+          visualMotif: s.visual_motif,
         }))
-      : combinedLines.slice(0, 10).map((line) => ({ main: escapeAssText(line, 150), cue: '' }));
+      : combinedLines.slice(0, 8).map((line) => ({
+          main: escapeAssText(line, 150),
+          cue: '',
+        }));
 
-  const safeChunks = chunks.length > 0 ? chunks : [{ main: escapeAssText(params.title || 'Short-form draft'), cue: '' }];
-  const slice = params.duration / safeChunks.length;
-  return safeChunks.map((chunk, idx) => ({
-    start: idx * slice,
-    end: idx === safeChunks.length - 1 ? params.duration : (idx + 1) * slice,
-    main: chunk.main,
-    cue: chunk.cue,
-  }));
+  const safeChunks = chunks.length > 0
+    ? chunks
+    : [{ main: escapeAssText(params.title || 'Short-form draft'), cue: '' }];
+
+  const weights = safeChunks.map((c) => Math.max(8, c.main.length));
+  const totalWeight = weights.reduce((a, b) => a + b, 0) || safeChunks.length;
+
+  let cursor = 0;
+  return safeChunks.map((chunk, idx) => {
+    const start = cursor;
+    const span = idx === safeChunks.length - 1
+      ? Math.max(0.8, params.duration - cursor)
+      : (weights[idx] / totalWeight) * params.duration;
+    const end = idx === safeChunks.length - 1 ? params.duration : Math.min(params.duration, start + span);
+    cursor = end;
+    return {
+      index: idx,
+      start: Math.round(start * 100) / 100,
+      end: Math.round(end * 100) / 100,
+      main: chunk.main,
+      cue: chunk.cue,
+      imageSearchQuery: chunk.imageSearchQuery,
+      visualMotif: chunk.visualMotif,
+    };
+  });
 }
 
 export function buildSrtSubtitles(params: {
@@ -319,7 +425,7 @@ export function buildSrtSubtitles(params: {
   title?: string;
   hook?: string;
   scriptText?: string;
-  suggestedScenes?: Array<{ timestamp_range?: string; visual_cue?: string; narration_line?: string }>;
+  suggestedScenes?: SuggestedRenderScene[];
 }): string {
   const duration = Math.min(180, Math.max(5, Number(params.duration) || 35));
   const segments = extractCaptionSegments({ ...params, duration });
@@ -337,16 +443,17 @@ function buildStoryboardAss(params: {
   title?: string;
   hook?: string;
   scriptText?: string;
-  suggestedScenes?: Array<{ timestamp_range?: string; visual_cue?: string; narration_line?: string }>;
+  suggestedScenes?: SuggestedRenderScene[];
   subtitleStyle?: string;
+  segments?: SceneTimingSegment[];
 }): string {
   const styleChoice = (params.subtitleStyle || 'Bold').toLowerCase();
   const sceneStyle =
     styleChoice === 'minimal'
-      ? 'Style: Scene,Noto Sans,42,&H00FFFFFF,&H000000FF,&H00000000,&H60000000,0,0,0,0,100,100,0,0,1,3,2,2,75,75,180,1'
+      ? 'Style: Scene,Noto Sans,44,&H00FFFFFF,&H000000FF,&H00000000,&H70000000,0,0,0,0,100,100,0,0,1,3,2,2,75,75,320,1'
       : styleChoice === 'high contrast'
-        ? 'Style: Scene,Noto Sans,56,&H0000FFFF,&H000000FF,&H00000000,&HE0000000,-1,0,0,0,100,100,0,0,3,20,0,5,70,70,150,1'
-        : 'Style: Scene,Noto Sans,50,&H00F8FAFC,&H000000FF,&H000F172A,&HC0090B11,-1,0,0,0,100,100,0,0,3,18,0,5,75,75,140,1';
+        ? 'Style: Scene,Noto Sans,54,&H0000FFFF,&H000000FF,&H00000000,&HE6000000,-1,0,0,0,100,100,0,0,3,20,0,2,70,70,310,1'
+        : 'Style: Scene,Noto Sans,50,&H00F8FAFC,&H000000FF,&H000F172A,&HC8090B11,-1,0,0,0,100,100,0,0,3,18,0,2,75,75,310,1';
 
   const header = `[Script Info]
 ScriptType: v4.00+
@@ -356,9 +463,8 @@ WrapStyle: 1
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Title,Noto Sans,56,&H00FFFFFF,&H000000FF,&H000F172A,&HB0090B11,-1,0,0,0,100,100,0,0,3,16,0,8,70,70,150,1
+Style: Title,Noto Sans,52,&H00FFFFFF,&H000000FF,&H000F172A,&HB8090B11,-1,0,0,0,100,100,0,0,3,16,0,8,70,70,130,1
 ${sceneStyle}
-Style: Cue,Noto Sans,34,&H0093C5FD,&H000000FF,&H000F172A,&HA0090B11,0,0,0,0,100,100,0,0,3,12,0,2,75,75,170,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -370,12 +476,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     lines.push(`Dialogue: 0,0:00:00.00,${formatAssTime(params.duration)},Title,,0,0,0,,${headline}`);
   }
 
-  const segments = extractCaptionSegments(params);
+  const segments = params.segments || extractCaptionSegments(params);
   segments.forEach((seg) => {
     lines.push(`Dialogue: 0,${formatAssTime(seg.start)},${formatAssTime(seg.end)},Scene,,0,0,0,,${seg.main}`);
-    if (seg.cue) {
-      lines.push(`Dialogue: 0,${formatAssTime(seg.start)},${formatAssTime(seg.end)},Cue,,0,0,0,,${seg.cue}`);
-    }
   });
 
   return header + lines.join('\n') + '\n';
@@ -392,13 +495,26 @@ export async function runPersistentRenderJob(
     durationSeconds: number;
     includeNarration?: boolean;
     ttsProvider?: string;
+    ttsVoice?: string;
+    tone?: string;
     subtitleStyle?: string;
     title?: string;
     hook?: string;
+    topic?: string;
     scriptText?: string;
-    suggestedScenes?: Array<{ timestamp_range?: string; visual_cue?: string; narration_line?: string }>;
+    suggestedScenes?: SuggestedRenderScene[];
+    fetchFn?: typeof fetch;
+    enableExternalPhotoSearch?: boolean;
   },
-): Promise<{ outputPath: string; subtitlePath: string; encoder: string; mode: 'user_footage' | 'ai_synthesized' }> {
+): Promise<{
+  outputPath: string;
+  subtitlePath: string;
+  encoder: string;
+  mode: 'user_footage' | 'ai_synthesized';
+  narrationIncluded: boolean;
+  sceneCount: number;
+  visualSources: string[];
+}> {
   const toolchain = await detectMediaToolchain();
   if (!toolchain.ffmpegAvailable) {
     throw new Error(
@@ -419,38 +535,108 @@ export async function runPersistentRenderJob(
   const outputPath = getOwnerExportPath(params.ownerUid, params.channelId, params.contentId);
   const subtitlePath = outputPath.replace(/\.mp4$/, '.srt');
   const assPath = outputPath.replace(/\.mp4$/, '.ass');
-  const duration = Math.min(180, Math.max(5, Number(params.durationSeconds) || 35));
+  const sceneWorkDir = path.join(path.dirname(outputPath), `scenes-${params.contentId}-${params.jobId}`);
+  const baseDuration = Math.min(180, Math.max(5, Number(params.durationSeconds) || 35));
   const burnSubtitles = (params.subtitleStyle || 'Bold').trim().toLowerCase() !== 'none';
 
   const appendJobLog = (line: string, progress?: number) => {
-    const job = db
-      .prepare('SELECT logs_json FROM publishing_jobs WHERE id = ? AND owner_uid = ?')
-      .get(params.jobId, params.ownerUid) as { logs_json: string } | undefined;
-    const logs = job ? (JSON.parse(job.logs_json || '[]') as string[]) : [];
-    logs.push(`[${nowIso()}] ${redactSecrets(line)}`);
-    db.prepare(
-      `UPDATE publishing_jobs SET logs_json = ?, progress = COALESCE(?, progress), updated_at = ? WHERE id = ? AND owner_uid = ?`,
-    ).run(JSON.stringify(logs.slice(-40)), progress ?? null, nowIso(), params.jobId, params.ownerUid);
+    try {
+      if (!db.open) return;
+      const job = db
+        .prepare('SELECT logs_json FROM publishing_jobs WHERE id = ? AND owner_uid = ?')
+        .get(params.jobId, params.ownerUid) as { logs_json: string } | undefined;
+      const logs = job ? (JSON.parse(job.logs_json || '[]') as string[]) : [];
+      logs.push(`[${nowIso()}] ${redactSecrets(line)}`);
+      db.prepare(
+        `UPDATE publishing_jobs SET logs_json = ?, progress = COALESCE(?, progress), updated_at = ? WHERE id = ? AND owner_uid = ?`,
+      ).run(JSON.stringify(logs.slice(-40)), progress ?? null, nowIso(), params.jobId, params.ownerUid);
+    } catch {
+      // ignore transient logging errors
+    }
   };
 
   let narrationPath: string | null = null;
-  const activeTtsProvider = (params.ttsProvider || config.ttsProvider || 'none').toLowerCase();
-  if (params.includeNarration && params.scriptText && activeTtsProvider !== 'none') {
-    appendJobLog(`Generating narration via ${activeTtsProvider}...`, 15);
-    narrationPath = outputPath.replace(/\.mp4$/, activeTtsProvider === 'gemini' ? '.wav' : '.mp3');
-    await generateOptionalNarration(params.scriptText, narrationPath, activeTtsProvider);
-  }
+  let audioDuration: number | null = null;
+  const requestedTts = (params.ttsProvider || config.ttsProvider || 'none').toLowerCase();
+  const activeTtsProvider =
+    params.includeNarration && requestedTts === 'none' && config.geminiApiKey ? 'gemini' : requestedTts;
 
-  // Always write persistent .srt subtitle track for closed captions & download
-  fs.writeFileSync(
-    subtitlePath,
-    buildSrtSubtitles({
-      duration,
-      title: params.title,
+  if (params.includeNarration && (params.scriptText || params.suggestedScenes?.length)) {
+    const spokenText = buildSpokenNarrationScript({
       hook: params.hook,
       scriptText: params.scriptText,
       suggestedScenes: params.suggestedScenes,
-    }),
+    });
+    if (activeTtsProvider !== 'none' && spokenText) {
+      try {
+        appendJobLog(`Generating voiceover (${activeTtsProvider}, voice=${params.ttsVoice || config.geminiTtsVoice})...`, 12);
+        const candidateAudioPath = outputPath.replace(/\.mp4$/, activeTtsProvider === 'gemini' ? '.wav' : '.mp3');
+        await generateOptionalNarration(spokenText, candidateAudioPath, activeTtsProvider, {
+          voiceName: params.ttsVoice,
+          styleTone: params.tone,
+        });
+        narrationPath = candidateAudioPath;
+        audioDuration = await probeMediaDuration(candidateAudioPath);
+        appendJobLog(
+          `Voiceover ready (${audioDuration ? `${audioDuration}s` : 'duration probed'}) via ${activeTtsProvider}.`,
+          22,
+        );
+      } catch (ttsErr) {
+        appendJobLog(`Voiceover error (${activeTtsProvider}): ${redactSecrets(ttsErr)}`, 20);
+        throw ttsErr;
+      }
+    } else if (activeTtsProvider === 'none') {
+      appendJobLog('Voiceover skipped: no TTS provider key configured (configure GEMINI_API_KEY for Free Gemini TTS).', 15);
+    }
+  }
+
+  // Ensure video covers full spoken narration so speech is never truncated
+  const duration = audioDuration && audioDuration > 0
+    ? Math.min(180, Math.max(baseDuration, Math.ceil(audioDuration + 0.6)))
+    : baseDuration;
+
+  const captionSyncDuration = audioDuration && audioDuration > 0
+    ? Math.min(duration, audioDuration)
+    : duration;
+
+  const segments = extractCaptionSegments({
+    duration: captionSyncDuration,
+    title: params.title,
+    hook: params.hook,
+    scriptText: params.scriptText,
+    suggestedScenes: params.suggestedScenes,
+  });
+
+  // Ensure last scene visual visually fills through the end of the video
+  const visualSegments = segments.map((s, idx) =>
+    idx === segments.length - 1 ? { ...s, end: duration } : s,
+  );
+
+  let sceneVisuals: RenderedSceneVisual[] = [];
+  if (!resolvedInput) {
+    appendJobLog(`Sourcing & compositing ${visualSegments.length} synchronized relatable scene visual(s)...`, 25);
+    sceneVisuals = await generateSynchronizedSceneVisuals({
+      workDir: sceneWorkDir,
+      topic: params.topic || params.title || 'Short-form creator topic',
+      title: params.title,
+      segments: visualSegments,
+      fetchFn: params.fetchFn,
+      enableExternalPhotoSearch: params.enableExternalPhotoSearch,
+      onSceneProgress: (done, total, src) => {
+        if (done === total) {
+          appendJobLog(`Prepared ${done}/${total} relatable scene image(s) (latest: ${src}).`, 34);
+        }
+      },
+    });
+  }
+
+  // Always write persistent .srt subtitle track synced with audio timing
+  fs.writeFileSync(
+    subtitlePath,
+    segments
+      .map((seg, idx) => `${idx + 1}\n${formatSrtTime(seg.start)} --> ${formatSrtTime(seg.end)}\n${seg.main}`)
+      .join('\n\n')
+      .concat('\n'),
     'utf8',
   );
 
@@ -464,6 +650,7 @@ export async function runPersistentRenderJob(
         scriptText: params.scriptText,
         suggestedScenes: params.suggestedScenes,
         subtitleStyle: params.subtitleStyle,
+        segments,
       }),
       'utf8',
     );
@@ -474,50 +661,69 @@ export async function runPersistentRenderJob(
 
   const runFfmpeg = (encoder: 'h264_nvenc' | 'libx264'): Promise<void> =>
     new Promise((resolve, reject) => {
-      const videoInputs = resolvedInput
-        ? ['-stream_loop', '-1', '-i', resolvedInput]
-        : [
-            '-f',
-            'lavfi',
-            '-i',
-            `gradients=s=1080x1920:r=30:speed=0.04:c0=0x0f172a:c1=0x1e1b4b:c2=0x312e81:c3=0x0f766e:d=${duration}`,
-          ];
-
-      const audioInputs = narrationPath
-        ? ['-i', narrationPath]
-        : ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo'];
-
       const subtitleFilter = burnSubtitles ? `ass=${safeAssFilterPath},` : '';
-      const vf = resolvedInput
-        ? `scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,eq=brightness=-0.10:contrast=1.06,${subtitleFilter}drawbox=x=0:y=1906:w=iw*(t/${duration}):h=14:color=0x38bdf8@0.9:t=fill`
-        : `${subtitleFilter}drawbox=x=0:y=1906:w=iw*(t/${duration}):h=14:color=0x38bdf8@0.9:t=fill`;
+      const progressDrawbox = `drawbox=x=0:y=1904:w=iw*(t/${duration}):h=16:color=0x38bdf8@0.95:t=fill`;
+
+      const inputArgs: string[] = [];
+      let filterComplex = '';
+      let audioInputIndex = 1;
+
+      if (resolvedInput) {
+        inputArgs.push('-stream_loop', '-1', '-i', resolvedInput);
+        audioInputIndex = 1;
+        filterComplex = `[0:v]scale=1080:1920:force_original_aspect_ratio=increase:flags=bilinear,crop=1080:1920,fps=24,eq=brightness=-0.08:contrast=1.05,${subtitleFilter}${progressDrawbox}[vout]`;
+      } else {
+        sceneVisuals.forEach((sv, idx) => {
+          const isLast = idx === sceneVisuals.length - 1;
+          const segDur = Math.max(0.6, (isLast ? duration : sv.end) - sv.start);
+          inputArgs.push('-loop', '1', '-framerate', '24', '-t', segDur.toFixed(2), '-i', sv.imagePath);
+        });
+        audioInputIndex = sceneVisuals.length;
+
+        const streamLabels = sceneVisuals.map((_, i) => `[v${i}]`).join('');
+        const prepFilters = sceneVisuals.map((_, i) => `[${i}:v]setsar=1[v${i}]`).join(';');
+        const concatNode = sceneVisuals.length > 1
+          ? `${streamLabels}concat=n=${sceneVisuals.length}:v=1:a=0[bg];`
+          : `[v0]null[bg];`;
+        filterComplex = `${prepFilters};${concatNode}[bg]${subtitleFilter}${progressDrawbox}[vout]`;
+      }
+
+      if (narrationPath) {
+        inputArgs.push('-i', narrationPath);
+      } else {
+        inputArgs.push('-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo');
+      }
 
       const args = [
         '-y',
-        ...videoInputs,
-        ...audioInputs,
+        '-nostats',
+        '-progress',
+        'pipe:1',
+        ...inputArgs,
+        '-filter_complex',
+        filterComplex,
         '-map',
-        '0:v:0',
+        '[vout]',
         '-map',
-        '1:a:0',
+        `${audioInputIndex}:a:0`,
         '-t',
         String(duration),
-        '-vf',
-        vf,
-        ...(narrationPath ? ['-af', 'apad'] : []),
+        ...(narrationPath ? ['-af', 'volume=1.35,apad'] : []),
         '-c:v',
         encoder,
-        ...(encoder === 'libx264' ? ['-preset', 'veryfast'] : ['-preset', 'p4']),
+        ...(encoder === 'libx264'
+          ? ['-preset', 'ultrafast', '-tune', 'zerolatency', '-crf', '24', '-threads', '0']
+          : ['-preset', 'p4']),
         '-pix_fmt',
         'yuv420p',
         '-r',
-        '30',
+        '24',
         '-c:a',
         'aac',
         '-ar',
         '48000',
         '-b:a',
-        '192k',
+        '128k',
         '-movflags',
         '+faststart',
         outputPath,
@@ -525,30 +731,138 @@ export async function runPersistentRenderJob(
 
       const { bin: ffmpegBin } = resolveFfmpegBinary();
       const child = spawn(ffmpegBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-      activeRenderProcesses.set(params.jobId, { kill: () => child.kill('SIGTERM') });
+      let canceledByUser = false;
+      let timedOut = false;
+      let settled = false;
+      let forceKillTimer: NodeJS.Timeout | null = null;
+
+      const terminateChild = () => {
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+        if (!forceKillTimer) {
+          forceKillTimer = setTimeout(() => {
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // ignore
+            }
+          }, 2500);
+          forceKillTimer.unref();
+        }
+      };
+
+      activeRenderProcesses.set(params.jobId, {
+        kill: () => {
+          canceledByUser = true;
+          terminateChild();
+        },
+      });
+
+      let lastReportedProgress = 35;
+      let lastProgressWriteAt = 0;
+      const updateRenderProgress = (pct: number, force = false) => {
+        const clamped = Math.min(99, Math.max(36, Math.round(pct)));
+        if (clamped <= lastReportedProgress) return;
+        const nowMs = Date.now();
+        if (!force && clamped - lastReportedProgress < 3 && nowMs - lastProgressWriteAt < 350) {
+          return;
+        }
+        lastReportedProgress = clamped;
+        lastProgressWriteAt = nowMs;
+        try {
+          if (db.open) {
+            db.prepare(
+              `UPDATE publishing_jobs
+               SET progress = MAX(COALESCE(progress, 0), ?), updated_at = ?
+               WHERE id = ? AND owner_uid = ?`,
+            ).run(clamped, nowIso(), params.jobId, params.ownerUid);
+          }
+        } catch {
+          // ignore transient/teardown DB errors during async progress updates
+        }
+      };
+
+      let stdoutBuf = '';
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdoutBuf += chunk.toString('utf8');
+        const lines = stdoutBuf.split(/\r?\n/);
+        stdoutBuf = lines.pop() ?? '';
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line) continue;
+          if (line.startsWith('out_time_us=')) {
+            const us = Number.parseFloat(line.slice('out_time_us='.length));
+            if (Number.isFinite(us) && us >= 0) {
+              const renderedSec = us / 1_000_000;
+              const ratio = Math.max(0, Math.min(1, renderedSec / duration));
+              updateRenderProgress(35 + ratio * 63);
+            }
+          } else if (line.startsWith('out_time=')) {
+            const m = line.slice('out_time='.length).match(/^(\d+):(\d+):(\d+(?:\.\d+)?)$/);
+            if (m) {
+              const renderedSec = Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+              const ratio = Math.max(0, Math.min(1, renderedSec / duration));
+              updateRenderProgress(35 + ratio * 63);
+            }
+          } else if (line === 'progress=end') {
+            updateRenderProgress(99, true);
+          }
+        }
+      });
 
       let stderrTail = '';
       child.stderr.on('data', (chunk: Buffer) => {
-        stderrTail = (stderrTail + chunk.toString('utf8')).slice(-1500);
+        const text = chunk.toString('utf8');
+        stderrTail = (stderrTail + text).slice(-1500);
+        const timeMatch = text.match(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/);
+        if (timeMatch) {
+          const renderedSec = Number(timeMatch[1]) * 3600 + Number(timeMatch[2]) * 60 + Number(timeMatch[3]);
+          const ratio = Math.max(0, Math.min(1, renderedSec / duration));
+          updateRenderProgress(35 + ratio * 63);
+        }
       });
 
+      const timeoutMs = Math.max(240000, Math.round(duration * 4000));
       const timeout = setTimeout(() => {
-        child.kill('SIGTERM');
-        reject(new Error('FFmpeg render exceeded 180s timeout.'));
-      }, 180000);
+        timedOut = true;
+        terminateChild();
+        if (!settled) {
+          settled = true;
+          activeRenderProcesses.delete(params.jobId);
+          reject(new Error(`FFmpeg render exceeded ${Math.round(timeoutMs / 1000)}s timeout.`));
+        }
+      }, timeoutMs);
+
+      const cleanupTimers = () => {
+        clearTimeout(timeout);
+        if (forceKillTimer) {
+          clearTimeout(forceKillTimer);
+          forceKillTimer = null;
+        }
+        activeRenderProcesses.delete(params.jobId);
+      };
 
       child.on('error', (err) => {
-        clearTimeout(timeout);
-        activeRenderProcesses.delete(params.jobId);
-        reject(err);
+        cleanupTimers();
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
       });
 
       child.on('close', (code, signal) => {
-        clearTimeout(timeout);
-        activeRenderProcesses.delete(params.jobId);
-        if (signal === 'SIGTERM') {
+        cleanupTimers();
+        if (settled) return;
+        settled = true;
+        if (timedOut) {
+          reject(new Error(`FFmpeg render exceeded ${Math.round(timeoutMs / 1000)}s timeout.`));
+        } else if (canceledByUser || signal === 'SIGTERM' || signal === 'SIGKILL') {
           reject(new Error('Render job was canceled.'));
         } else if (code === 0 && fs.existsSync(outputPath)) {
+          updateRenderProgress(99, true);
           resolve();
         } else {
           reject(new Error(`FFmpeg (${encoder}) exited with code ${code}: ${stderrTail.slice(-300)}`));
@@ -558,7 +872,7 @@ export async function runPersistentRenderJob(
 
   let usedEncoder: 'h264_nvenc' | 'libx264' = toolchain.nvencAvailable ? 'h264_nvenc' : 'libx264';
   appendJobLog(
-    `Starting vertical 1080x1920 render (${renderMode}, ${usedEncoder}, subtitles=${params.subtitleStyle || 'Bold'})...`,
+    `Encoding 1080x1920 vertical video (${renderMode}, ${sceneVisuals.length || 1} visual(s), voice=${narrationPath ? 'ON' : 'OFF'}, ${usedEncoder})...`,
     35,
   );
 
@@ -571,7 +885,7 @@ export async function runPersistentRenderJob(
     if (jobRow?.status === 'canceled') throw err;
 
     if (usedEncoder === 'h264_nvenc') {
-      appendJobLog('NVENC failed; falling back to CPU libx264 encoder.', 50);
+      appendJobLog('NVENC failed; falling back to CPU libx264 encoder.', 40);
       usedEncoder = 'libx264';
       await runFfmpeg('libx264');
     } else {
@@ -584,18 +898,29 @@ export async function runPersistentRenderJob(
     if (fs.existsSync(assPath)) {
       fs.rmSync(assPath, { force: true });
     }
+    if (fs.existsSync(sceneWorkDir)) {
+      fs.rmSync(sceneWorkDir, { recursive: true, force: true });
+    }
   }
 
   appendJobLog(
-    `Render complete (${renderMode}, ${usedEncoder}) with .srt subtitle track ready.`,
+    `Render complete (${renderMode}, ${sceneVisuals.length || 1} synced scene(s), voice=${Boolean(narrationPath)}, ${usedEncoder}).`,
     100,
   );
   addOwnerLog(
     db,
     params.ownerUid,
     'renderer',
-    `Rendered content #${params.contentId} (${renderMode}, ${usedEncoder}) + .srt subtitles.`,
+    `Rendered content #${params.contentId} (${renderMode}, ${sceneVisuals.length || 1} scene visuals, voice=${Boolean(narrationPath)}, ${usedEncoder}).`,
     params.channelId,
   );
-  return { outputPath, subtitlePath, encoder: usedEncoder, mode: renderMode };
+  return {
+    outputPath,
+    subtitlePath,
+    encoder: usedEncoder,
+    mode: renderMode,
+    narrationIncluded: Boolean(narrationPath),
+    sceneCount: sceneVisuals.length || 1,
+    visualSources: sceneVisuals.map((v) => v.sourceType),
+  };
 }

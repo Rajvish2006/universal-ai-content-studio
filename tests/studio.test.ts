@@ -24,10 +24,20 @@ import {
   recoverInterruptedJobs,
   setSchedulerPaused,
 } from '../server/services/scheduler.ts';
-import { publishToYouTube } from '../server/services/publishing.ts';
+import { publishToInstagramReel, publishToYouTube } from '../server/services/publishing.ts';
 import { getRedirectUri, isLegacyDeadPort8000Redirect } from '../server/services/oauth.ts';
 import { EXPORTS_DIR, config, validateOllamaUrl } from '../server/config.ts';
-import { buildSrtSubtitles, detectMediaToolchain, probeMediaDuration, resolveFfmpegBinary } from '../server/services/media.ts';
+import { Resvg } from '@resvg/resvg-js';
+import {
+  buildSrtSubtitles,
+  detectMediaToolchain,
+  ensureValidWavBuffer,
+  extractCaptionSegments,
+  probeMediaDuration,
+  resolveFfmpegBinary,
+  runPersistentRenderJob,
+} from '../server/services/media.ts';
+import { buildSceneSearchQuery } from '../server/services/visuals.ts';
 
 function makeTempDb() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-test-'));
@@ -1109,4 +1119,826 @@ test('SRT Subtitle Generation/Export & YouTube Closed Caption Upload (youtube.fo
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Live FFmpeg Progress Increments Past 35% & Fast Render + Batch Partial Progress', async () => {
+  setSchedulerPaused(true);
+  const { db, tmpDir } = makeTempDb();
+  const srv = await startTestServer(db);
+  const cleanupFiles: string[] = [];
+
+  try {
+    const now = new Date().toISOString();
+    const chRes = await fetch(srv.baseUrl + '/api/channels', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ name: 'Fast Render Shorts', platform: 'youtube', niche_id: 1, duration_seconds: 15 }),
+    });
+    assert.equal(chRes.status, 201);
+    const channel = await chRes.json();
+
+    const projRes = db
+      .prepare(
+        `INSERT INTO content_projects (
+           owner_uid, channel_id, batch_id, title, hook, topic, duration_seconds, script, description,
+           hashtags_json, status, auto_render, created_at, updated_at
+         ) VALUES ('user_a_uid', ?, 'batch_prog_1', 'Live Progress Test', 'Watch percent rise smoothly!', 'FFmpeg', 15,
+           'Line one talks about speed. Line two verifies smooth progress tracking.', 'Desc',
+           '["#shorts"]', 'rendering', 1, ?, ?)`,
+      )
+      .run(channel.id, now, now);
+    const contentId = Number(projRes.lastInsertRowid);
+
+    const jobRes = db
+      .prepare(
+        `INSERT INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, idempotency_key, created_at, updated_at)
+         VALUES ('user_a_uid', ?, ?, 'render', 'running', 'ffmpeg_render', 10, 'k-live-prog-1', ?, ?)`,
+      )
+      .run(channel.id, contentId, now, now);
+    const jobId = Number(jobRes.lastInsertRowid);
+
+    const observedProgress = new Set<number>();
+    const poller = setInterval(() => {
+      try {
+        if (!db.open) return;
+        const row = db.prepare('SELECT progress FROM publishing_jobs WHERE id = ?').get(jobId) as { progress: number } | undefined;
+        if (row) observedProgress.add(row.progress);
+      } catch {
+        // ignore
+      }
+    }, 60);
+
+    const tStart = Date.now();
+    const rendered = await runPersistentRenderJob(db, {
+      jobId,
+      ownerUid: 'user_a_uid',
+      channelId: channel.id,
+      contentId,
+      durationSeconds: 15,
+      includeNarration: false,
+      subtitleStyle: 'Bold',
+      title: 'Live Progress Test',
+      hook: 'Watch percent rise smoothly!',
+      scriptText: 'Line one talks about speed. Line two verifies smooth progress tracking.',
+    });
+    const elapsedMs = Date.now() - tStart;
+    clearInterval(poller);
+
+    cleanupFiles.push(rendered.outputPath, rendered.subtitlePath);
+    assert.ok(elapsedMs < 20000, `Expected 15s render to finish well under 20s, took ${elapsedMs}ms`);
+    assert.ok(fs.existsSync(rendered.outputPath));
+    assert.ok(fs.existsSync(rendered.subtitlePath));
+
+    const probed = await probeMediaDuration(rendered.outputPath);
+    assert.ok(probed !== null && probed >= 14.4 && probed <= 15.6, `Expected ~15s probed duration, got ${probed}`);
+
+    const finalJob = db.prepare('SELECT progress FROM publishing_jobs WHERE id = ?').get(jobId) as { progress: number };
+    assert.equal(finalJob.progress, 100);
+    const intermediate = Array.from(observedProgress).filter((p) => p > 35 && p < 100);
+    assert.ok(
+      intermediate.length >= 1,
+      `Expected live progress values strictly between 35 and 100, observed: [${Array.from(observedProgress).join(', ')}]`,
+    );
+
+    // Verify /api/batches reflects partial progress on an actively running render job
+    const projRes2 = db
+      .prepare(
+        `INSERT INTO content_projects (
+           owner_uid, channel_id, batch_id, title, hook, topic, duration_seconds, script, description,
+           hashtags_json, status, auto_render, created_at, updated_at
+         ) VALUES ('user_a_uid', ?, 'batch_prog_partial', 'Partial Batch', 'Hook', 'Topic', 15,
+           'Ready script here.', 'Desc', '["#shorts"]', 'rendering', 1, ?, ?)`,
+      )
+      .run(channel.id, now, now);
+    const contentId2 = Number(projRes2.lastInsertRowid);
+    db.prepare(
+      `INSERT INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, idempotency_key, created_at, updated_at)
+       VALUES ('user_a_uid', ?, ?, 'render', 'running', 'render', 68, 'k-partial-batch', ?, ?)`,
+    ).run(channel.id, contentId2, now, now);
+
+    const batchesRes = await fetch(srv.baseUrl + '/api/batches', {
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(batchesRes.status, 200);
+    const batches = await batchesRes.json();
+    const partialBatch = batches.find((b: { batch_id: string }) => b.batch_id === 'batch_prog_partial');
+    assert.ok(partialBatch);
+    assert.equal(partialBatch.overall_progress, 84); // (1 script + 0.68 render) / 2 = 84%
+    assert.equal(partialBatch.items[0].job_progress, 68);
+  } finally {
+    for (const f of cleanupFiles) {
+      fs.rmSync(f, { force: true });
+    }
+    setSchedulerPaused(false);
+    await srv.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Republish Survival: Workspace Export, Firestore-Shaped Restore Idempotency & Cascade Cloud IDs', async () => {
+  setSchedulerPaused(true);
+  const first = makeTempDb();
+  const srv1 = await startTestServer(first.db);
+  const fresh = makeTempDb();
+  const srv2 = await startTestServer(fresh.db);
+
+  try {
+    const now = new Date().toISOString();
+
+    // 1. Populate User A settings, custom niche, channel, trend, drafts (ready + rendering), and published post
+    const patchSettingsRes = await fetch(srv1.baseUrl + '/api/settings', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        llm_provider: 'ollama',
+        ollama_url: 'https://persisted-ollama.trycloudflare.com',
+        ollama_model: 'llama3.2',
+        simulation_mode: false,
+        automation_enabled: true,
+        confirm_automation: true,
+      }),
+    });
+    assert.equal(patchSettingsRes.status, 200);
+
+    const customNicheRes = first.db
+      .prepare("INSERT INTO niches (owner_uid, name, description, sensitivity, research_rules_json, created_at) VALUES ('user_a_uid', 'AI DevTools', 'Developer tooling', 'standard', '{}', ?)")
+      .run(now);
+    const customNicheId = Number(customNicheRes.lastInsertRowid);
+
+    const chRes = await fetch(srv1.baseUrl + '/api/channels', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        name: 'Cloud Persisted Channel',
+        platform: 'youtube',
+        niche_id: customNicheId,
+        content_kind: 'Tutorial / How-To',
+        content_brief: 'Local AI workflows',
+        duration_seconds: 45,
+        subtitle_style: 'High Contrast',
+      }),
+    });
+    assert.equal(chRes.status, 201);
+    const ch = await chRes.json();
+
+    first.db
+      .prepare(
+        `INSERT INTO trends (owner_uid, niche_id, channel_id, topic, source_title, source_url, publisher, published_at, fetched_at, verified, review_status, summary)
+         VALUES ('user_a_uid', ?, ?, 'AI Coding Agents', 'Open Agents Release Notes', 'https://example.com/agents-release', 'DevBlog', ?, ?, 1, 'approved', 'Key takeaways')`,
+      )
+      .run(customNicheId, ch.id, now, now);
+
+    const readyDraftRes = first.db
+      .prepare(
+        `INSERT INTO content_projects (
+           owner_uid, channel_id, title, hook, topic, duration_seconds, script, description, hashtags_json,
+           subtitle_style, caption_text, approval_status, approved_at, status,
+           staged_video_url, staged_storage_path, batch_id, wave_index, provider_name, model_id, created_at, updated_at
+         ) VALUES (
+           'user_a_uid', ?, 'Persisted Ready Video', 'Hook line', 'AI Agents', 45, 'Full script text.', 'Full description', '["#ai","#coding"]',
+           'High Contrast', 'Custom IG/YT caption #ai', 'approved', ?, 'ready',
+           'https://firebasestorage.googleapis.com/v0/b/test/o/reels%2Fuser_a_uid%2Fvideo.mp4?alt=media', 'reels/user_a_uid/video.mp4',
+           'batch_cloud_1', 0, 'ollama', 'llama3.2', ?, ?
+         )`,
+      )
+      .run(ch.id, now, now, now);
+    const readyDraftId = Number(readyDraftRes.lastInsertRowid);
+
+    first.db
+      .prepare(
+        `INSERT INTO content_projects (
+           owner_uid, channel_id, title, hook, topic, duration_seconds, script, description, hashtags_json,
+           status, created_at, updated_at
+         ) VALUES (
+           'user_a_uid', ?, 'Interrupted Render Draft', 'Interrupted hook', 'AI Agents', 30, 'Script ok', 'Desc', '["#shorts"]',
+           'rendering', ?, ?
+         )`,
+      )
+      .run(ch.id, now, now);
+
+    first.db
+      .prepare(
+        `INSERT INTO published_posts (owner_uid, channel_id, content_id, platform, platform_post_id, platform_url, privacy_status, published_at)
+         VALUES ('user_a_uid', ?, ?, 'youtube', 'yt_vid_persisted_1', 'https://youtube.com/watch?v=yt_vid_persisted_1', 'private', ?)`,
+      )
+      .run(ch.id, readyDraftId, now);
+
+    // 2. Export workspace and verify cloud_ids are generated cleanly
+    const exportRes = await fetch(srv1.baseUrl + '/api/workspace/export', {
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(exportRes.status, 200);
+    const exported = await exportRes.json();
+
+    assert.equal(exported.settings.ollama_url, 'https://persisted-ollama.trycloudflare.com');
+    assert.equal(exported.channels.length, 1);
+    assert.equal(exported.trends.length, 1);
+    assert.equal(exported.drafts.length, 2);
+    assert.equal(exported.published.length, 1);
+    const idRe = /^[a-zA-Z0-9_-]+$/;
+    assert.match(exported.channels[0].cloud_id, idRe);
+    assert.match(exported.trends[0].cloud_id, idRe);
+    assert.match(exported.drafts[0].cloud_id, idRe);
+    assert.match(exported.published[0].cloud_id, idRe);
+
+    // 3. Transform into Firestore camelCase shape & restore onto a wiped container SQLite DB
+    const restorePayload = {
+      settings: {
+        simulationMode: exported.settings.simulation_mode,
+        automationEnabled: exported.settings.automation_enabled,
+        freeTierOnly: exported.settings.free_tier_only,
+        llmProvider: exported.settings.llm_provider,
+        geminiModel: exported.settings.gemini_model,
+        ollamaUrl: exported.settings.ollama_url,
+        ollamaModel: exported.settings.ollama_model,
+        ttsProvider: exported.settings.tts_provider,
+        updatedAt: exported.settings.updated_at,
+      },
+      channels: exported.channels.map((c: Record<string, unknown>) => ({
+        id: c.cloud_id,
+        name: c.name,
+        platform: c.platform,
+        nicheName: c.niche_name,
+        language: c.language,
+        audience: c.audience,
+        contentKind: c.content_kind,
+        contentBrief: c.content_brief,
+        preferredFeedUrl: c.preferred_feed_url,
+        tone: c.tone,
+        durationSeconds: c.duration_seconds,
+        subtitleStyle: c.subtitle_style,
+        postsPerDay: c.posts_per_day,
+        publishWindowStart: c.publish_window_start,
+        publishWindowEnd: c.publish_window_end,
+        timezone: c.timezone,
+        active: c.active,
+        createdAt: c.created_at,
+        updatedAt: c.updated_at,
+      })),
+      trends: exported.trends.map((t: Record<string, unknown>) => ({
+        id: t.cloud_id,
+        channelId: t.channel_cloud_id,
+        nicheName: t.niche_name,
+        topic: t.topic,
+        sourceTitle: t.source_title,
+        sourceUrl: t.source_url,
+        publisher: t.publisher,
+        publishedAt: t.published_at,
+        verified: t.verified,
+        reviewStatus: t.review_status,
+        summary: t.summary,
+        createdAt: t.created_at,
+      })),
+      drafts: exported.drafts.map((d: Record<string, unknown>) => ({
+        id: d.cloud_id,
+        channelId: d.channel_cloud_id,
+        title: d.title,
+        hook: d.hook,
+        topic: d.topic,
+        language: d.language,
+        durationSeconds: d.duration_seconds,
+        tone: d.tone,
+        script: d.script,
+        description: d.description,
+        hashtags: d.hashtags,
+        subtitleStyle: d.subtitle_style,
+        captionText: d.caption_text,
+        approvalStatus: d.approval_status,
+        status: d.status,
+        stagedVideoUrl: d.staged_video_url,
+        stagedStoragePath: d.staged_storage_path,
+        batchId: d.batch_id,
+        waveIndex: d.wave_index,
+        autoRender: d.auto_render,
+        includeNarration: d.include_narration,
+        autoPublish: d.auto_publish,
+        scheduledPublishAt: d.scheduled_publish_at,
+        providerName: d.provider_name,
+        modelId: d.model_id,
+        createdAt: d.created_at,
+        updatedAt: d.updated_at,
+      })),
+      published: exported.published.map((p: Record<string, unknown>) => ({
+        id: p.cloud_id,
+        channelId: p.channel_cloud_id,
+        contentId: p.content_cloud_id,
+        platform: p.platform,
+        platformPostId: p.platform_post_id,
+        platformUrl: p.platform_url,
+        privacyStatus: p.privacy_status,
+        publishedAt: p.published_at,
+      })),
+    };
+
+    const restoreRes = await fetch(srv2.baseUrl + '/api/workspace/restore', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify(restorePayload),
+    });
+    assert.equal(restoreRes.status, 200);
+    const restoredSummary = await restoreRes.json();
+    assert.equal(restoredSummary.settings_restored, true);
+    assert.equal(restoredSummary.restored_channels, 1);
+    assert.equal(restoredSummary.restored_trends, 1);
+    assert.equal(restoredSummary.restored_drafts, 2);
+    assert.equal(restoredSummary.restored_published, 1);
+
+    // Verify restored data in fresh DB
+    const settingsAfter = await (
+      await fetch(srv2.baseUrl + '/api/settings', { headers: { Authorization: 'Bearer token-user-a' } })
+    ).json();
+    assert.equal(settingsAfter.llm_provider, 'ollama');
+    assert.equal(settingsAfter.ollama_url, 'https://persisted-ollama.trycloudflare.com');
+    assert.equal(settingsAfter.ollama_model, 'llama3.2');
+    assert.equal(settingsAfter.simulation_mode, false);
+    assert.equal(settingsAfter.automation_enabled, true);
+
+    const channelsAfter = await (
+      await fetch(srv2.baseUrl + '/api/channels', { headers: { Authorization: 'Bearer token-user-a' } })
+    ).json();
+    assert.equal(channelsAfter.length, 1);
+    assert.equal(channelsAfter[0].name, 'Cloud Persisted Channel');
+    assert.equal(channelsAfter[0].content_kind, 'Tutorial / How-To');
+
+    const contentAfter = await (
+      await fetch(srv2.baseUrl + '/api/content', { headers: { Authorization: 'Bearer token-user-a' } })
+    ).json();
+    assert.equal(contentAfter.length, 2);
+    const restoredReady = contentAfter.find((x: { title: string }) => x.title === 'Persisted Ready Video');
+    const restoredInterrupted = contentAfter.find((x: { title: string }) => x.title === 'Interrupted Render Draft');
+    assert.equal(restoredReady.status, 'ready');
+    assert.equal(restoredReady.caption_text, 'Custom IG/YT caption #ai');
+    assert.equal(restoredReady.subtitle_style, 'High Contrast');
+    assert.ok(restoredReady.staged_video_url.includes('firebasestorage.googleapis.com'));
+    assert.equal(restoredInterrupted.status, 'draft'); // rendering without staged video resets safely to draft
+
+    // 4. Verify restore is strictly idempotent when called again
+    const restoreAgain = await (
+      await fetch(srv2.baseUrl + '/api/workspace/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+        body: JSON.stringify(restorePayload),
+      })
+    ).json();
+    assert.equal(restoreAgain.restored_channels, 0);
+    assert.equal(restoreAgain.restored_trends, 0);
+    assert.equal(restoreAgain.restored_drafts, 0);
+    assert.equal(restoreAgain.restored_published, 0);
+
+    // 5. Verify DELETE /api/channels/:id returns cloud_id and cascade_cloud_ids for Firestore cleanup
+    const delRes = await fetch(`${srv2.baseUrl}/api/channels/${channelsAfter[0].id}`, {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(delRes.status, 200);
+    const delJson = await delRes.json();
+    assert.equal(delJson.deleted, true);
+    assert.equal(delJson.cloud_id, exported.channels[0].cloud_id);
+    assert.equal(delJson.cascade_cloud_ids.drafts.length, 2);
+    assert.equal(delJson.cascade_cloud_ids.trends.length, 1);
+    assert.equal(delJson.cascade_cloud_ids.published.length, 1);
+  } finally {
+    setSchedulerPaused(false);
+    await srv1.close();
+    await srv2.close();
+    first.db.close();
+    fresh.db.close();
+    fs.rmSync(first.tmpDir, { recursive: true, force: true });
+    fs.rmSync(fresh.tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Cloud-staged rendered video uploads to Instagram without local disk MP4 & appears in /api/batches', async () => {
+  setSchedulerPaused(true);
+  const { db, tmpDir } = makeTempDb();
+  const srv = await startTestServer(db);
+  const prevBucket = config.defaultBucket;
+  const prevProvider = config.mediaStorageProvider;
+  config.defaultBucket = 'test-default-bucket.firebasestorage.app';
+  config.mediaStorageProvider = 'firebase_default';
+
+  try {
+    // 1. Create Instagram channel + connect mock OAuth with publishing scope
+    const chRes = await fetch(srv.baseUrl + '/api/channels', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ name: 'IG Reels Cloud Upload', platform: 'instagram', niche_id: 1, duration_seconds: 25 }),
+    });
+    assert.equal(chRes.status, 201);
+    const channel = await chRes.json();
+
+    const now = new Date().toISOString();
+    const tokenCipher = encryptJson({ access_token: 'ig-mock-token', refresh_token: '' });
+    db.prepare(
+      `UPDATE platform_accounts
+       SET account_id = 'ig_user_99', account_label = '@cloudreel', account_type = 'MEDIA_CREATOR',
+           granted_scopes = 'instagram_business_content_publishing', token_ciphertext = ?, connected = 1, updated_at = ?
+       WHERE channel_id = ? AND owner_uid = 'user_a_uid'`,
+    ).run(tokenCipher, now, channel.id);
+
+    // 2. Disable simulation mode for this user
+    await fetch(srv.baseUrl + '/api/settings', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ simulation_mode: false }),
+    });
+
+    // 3. Seed approved batch draft with staged_video_url ONLY (rendered_path = NULL after republish)
+    const stagedUrl = `https://firebasestorage.googleapis.com/v0/b/${config.defaultBucket}/o/reels%2Fuser_a_uid%2Fchannel-${channel.id}%2Fcloud.mp4?alt=media`;
+    const draftInsert = db
+      .prepare(
+        `INSERT INTO content_projects
+         (owner_uid, channel_id, batch_id, title, hook, topic, duration_seconds, script, description, hashtags_json,
+          approval_status, status, rendered_path, staged_video_url, staged_storage_path, auto_render, wave_index, created_at, updated_at)
+         VALUES ('user_a_uid', ?, 'batch_cloud_1', 'Cloud Restored Reel', 'Hook', 'Cloud Video', 25, 'Hello cloud reel.', 'Desc', '["ai"]',
+                 'approved', 'ready', NULL, ?, 'reels/user_a_uid/cloud.mp4', 1, 0, ?, ?)`,
+      )
+      .run(channel.id, stagedUrl, now, now);
+    const contentId = Number(draftInsert.lastInsertRowid);
+
+    // 4. Verify /api/batches detects cloud-staged video as completed and includes staged_video_url
+    const batchesRes = await fetch(srv.baseUrl + '/api/batches', {
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(batchesRes.status, 200);
+    const batches = await batchesRes.json();
+    const cloudBatch = batches.find((b: { batch_id: string }) => b.batch_id === 'batch_cloud_1');
+    assert.ok(cloudBatch);
+    assert.equal(cloudBatch.videos_completed, 1);
+    assert.equal(cloudBatch.current_phase, 'completed');
+    assert.equal(cloudBatch.items[0].staged_video_url, stagedUrl);
+
+    // 5. Verify Instagram publish succeeds using staged_video_url with no local rendered_path
+    const metaCalls: Array<{ url: string; body?: string }> = [];
+    const mockFetch: typeof fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      metaCalls.push({ url, body: typeof init?.body === 'string' ? init.body : String(init?.body || '') });
+      if (url.endsWith('/media')) {
+        return new Response(JSON.stringify({ id: 'ig_container_123' }), { status: 200 });
+      }
+      if (url.includes('ig_container_123?fields=status_code')) {
+        return new Response(JSON.stringify({ status_code: 'FINISHED' }), { status: 200 });
+      }
+      if (url.endsWith('/media_publish')) {
+        return new Response(JSON.stringify({ id: 'ig_post_456' }), { status: 200 });
+      }
+      if (url.includes('ig_post_456?fields=permalink')) {
+        return new Response(JSON.stringify({ permalink: 'https://www.instagram.com/reel/CLOUD123/' }), { status: 200 });
+      }
+      throw new Error(`Unexpected Meta URL: ${url}`);
+    }) as typeof fetch;
+
+    const pubRes = await publishToInstagramReel(
+      db,
+      'user_a_uid',
+      contentId,
+      { confirmLive: true, caption: 'Cloud upload caption' },
+      mockFetch,
+    );
+    assert.equal(pubRes.uploaded, true);
+    assert.equal(pubRes.media_id, 'ig_post_456');
+    assert.ok(metaCalls.some((c) => c.url.endsWith('/media') && (c.body || '').includes(encodeURIComponent(stagedUrl))));
+  } finally {
+    setSchedulerPaused(false);
+    config.defaultBucket = prevBucket;
+    config.mediaStorageProvider = prevProvider;
+    await srv.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Synchronized Relatable Multi-Scene Visuals & RIFF WAV Voiceover Normalization', async () => {
+  setSchedulerPaused(true);
+  const { db, tmpDir } = makeTempDb();
+  const cleanupFiles: string[] = [];
+
+  try {
+    // 1. Verify ensureValidWavBuffer wraps raw PCM with valid RIFF/WAVE header & preserves existing RIFF
+    const rawPcm = Buffer.alloc(4800);
+    const wrappedWav = ensureValidWavBuffer(rawPcm);
+    assert.equal(wrappedWav.subarray(0, 4).toString('ascii'), 'RIFF');
+    assert.equal(wrappedWav.subarray(8, 12).toString('ascii'), 'WAVE');
+    assert.equal(wrappedWav.length, 44 + rawPcm.length);
+    assert.equal(ensureValidWavBuffer(wrappedWav), wrappedWav);
+
+    // 2. Verify proportional caption/scene timing & relatable search query extraction
+    const segments = extractCaptionSegments({
+      duration: 15,
+      title: 'Quantum Chips',
+      suggestedScenes: [
+        {
+          timestamp_range: '0-5s',
+          visual_cue: 'Quantum microprocessor close-up in lab',
+          narration_line: 'Quantum chips solve massive calculations in seconds.',
+          image_search_query: 'quantum computer chip',
+          visual_motif: 'tech',
+        },
+        {
+          timestamp_range: '5-10s',
+          visual_cue: 'Engineers inspecting cryogenic cooling tower',
+          narration_line: 'Engineers cool these processors near absolute zero inside gold dilution refrigerators.',
+          image_search_query: 'cryogenic computer lab',
+          visual_motif: 'science',
+        },
+        {
+          timestamp_range: '10-15s',
+          visual_cue: 'Global cloud data center racks glowing',
+          narration_line: 'Follow for daily deep tech explainers!',
+          image_search_query: 'cloud data center',
+          visual_motif: 'tech',
+        },
+      ],
+    });
+    assert.equal(segments.length, 3);
+    assert.equal(segments[0].start, 0);
+    assert.equal(segments[2].end, 15);
+    assert.ok(segments[1].end - segments[1].start > segments[2].end - segments[2].start);
+    assert.equal(buildSceneSearchQuery(segments[0], 'Quantum Computing'), 'quantum computer chip');
+
+    // 3. Generate valid sample PNG bytes via Resvg for mocked Openverse photo fetch
+    const samplePng = Buffer.from(
+      new Resvg('<svg xmlns="http://www.w3.org/2000/svg" width="640" height="640"><rect width="640" height="640" fill="#1e3a8a"/><circle cx="320" cy="320" r="140" fill="#38bdf8"/></svg>')
+        .render()
+        .asPng(),
+    );
+
+    let photoQueries = 0;
+    const mockVisualFetch: typeof fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('api.openverse.org/v1/images')) {
+        photoQueries++;
+        return new Response(
+          JSON.stringify({
+            results: [
+              { url: `https://mock-photos.example.org/scene-${photoQueries}.png`, title: `Scene ${photoQueries}` },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('mock-photos.example.org/')) {
+        return new Response(samplePng, { status: 200, headers: { 'content-type': 'image/png' } });
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    const now = new Date().toISOString();
+    const chIns = db
+      .prepare("INSERT INTO channels (owner_uid, name, platform, niche_id, created_at, updated_at) VALUES ('user_a_uid', 'Visual Sync', 'youtube', 1, ?, ?)")
+      .run(now, now);
+    const channelId = Number(chIns.lastInsertRowid);
+    const projIns = db
+      .prepare(
+        `INSERT INTO content_projects (owner_uid, channel_id, title, hook, topic, duration_seconds, script, description, hashtags_json, status, created_at, updated_at)
+         VALUES ('user_a_uid', ?, 'Quantum Chips', 'Hook', 'Quantum Computing', 15, 'Full script', 'Desc', '["#tech"]', 'rendering', ?, ?)`,
+      )
+      .run(channelId, now, now);
+    const contentId = Number(projIns.lastInsertRowid);
+    const jobIns = db
+      .prepare(
+        `INSERT INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, idempotency_key, created_at, updated_at)
+         VALUES ('user_a_uid', ?, ?, 'render', 'running', 'ffmpeg_render', 10, 'k-visual-sync-1', ?, ?)`,
+      )
+      .run(channelId, contentId, now, now);
+    const jobId = Number(jobIns.lastInsertRowid);
+
+    const rendered = await runPersistentRenderJob(db, {
+      jobId,
+      ownerUid: 'user_a_uid',
+      channelId,
+      contentId,
+      durationSeconds: 15,
+      includeNarration: false,
+      subtitleStyle: 'Bold',
+      title: 'Quantum Chips',
+      topic: 'Quantum Computing',
+      suggestedScenes: [
+        {
+          timestamp_range: '0-5s',
+          visual_cue: 'Quantum microprocessor close-up in lab',
+          narration_line: 'Quantum chips solve massive calculations in seconds.',
+          image_search_query: 'quantum computer chip',
+          visual_motif: 'tech',
+        },
+        {
+          timestamp_range: '5-10s',
+          visual_cue: 'Cryogenic lab cooling tower',
+          narration_line: 'Engineers cool processors near absolute zero.',
+          image_search_query: 'cryogenic computer lab',
+          visual_motif: 'science',
+        },
+        {
+          timestamp_range: '10-15s',
+          visual_cue: 'Cloud server racks glowing',
+          narration_line: 'Follow for daily deep tech explainers!',
+          image_search_query: 'cloud data center',
+          visual_motif: 'tech',
+        },
+      ],
+      fetchFn: mockVisualFetch,
+      enableExternalPhotoSearch: true,
+    });
+
+    cleanupFiles.push(rendered.outputPath, rendered.subtitlePath);
+    assert.equal(rendered.mode, 'ai_synthesized');
+    assert.equal(rendered.sceneCount, 3);
+    assert.equal(rendered.visualSources.length, 3);
+    assert.ok(rendered.visualSources.includes('openverse_photo'));
+    assert.ok(fs.existsSync(rendered.outputPath));
+    assert.ok(fs.statSync(rendered.outputPath).size > 15000);
+    const probed = await probeMediaDuration(rendered.outputPath);
+    assert.ok(probed !== null && probed >= 14.0 && probed <= 16.5, `Expected ~15s MP4 duration, got ${probed}`);
+
+    const srtContent = fs.readFileSync(rendered.subtitlePath, 'utf8');
+    assert.ok(srtContent.includes('Quantum chips solve massive calculations'));
+    assert.ok(srtContent.includes('Follow for daily deep tech explainers!'));
+  } finally {
+    for (const f of cleanupFiles) {
+      fs.rmSync(f, { force: true });
+    }
+    setSchedulerPaused(false);
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Free-Tier AI Channel Automation Agent: policy control, tool plan execution, draft creation & render queueing', async () => {
+  setSchedulerPaused(true);
+  const { db, tmpDir } = makeTempDb();
+
+  // Spin up local HTTP mock Ollama server to exercise real Ollama agent planner + draft creation loop
+  let ollamaCallCount = 0;
+  const mockOllamaServer = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => {
+      body += c.toString('utf8');
+    });
+    req.on('end', () => {
+      if (req.url === '/api/tags') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ models: [{ name: 'llama3.2:latest' }] }));
+        return;
+      }
+      if (req.url === '/api/chat') {
+        ollamaCallCount++;
+        const parsed = JSON.parse(body || '{}');
+        const userText = String(parsed?.messages?.[1]?.content || '');
+        if (userText.includes('"actions"')) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  summary: 'Audited channel, tuned strategy, drafted 1 voiceover script, and queued render.',
+                  actions: [
+                    { tool: 'optimize_channel_strategy', args: { tone: 'Sharp & energetic', posts_per_day: 2 } },
+                    { tool: 'create_viral_video_drafts', args: { count: 1, angle: 'Developer workflow boost', cta: 'Subscribe now!' } },
+                    { tool: 'queue_voice_and_visual_renders', args: { include_narration: true } },
+                    { tool: 'approve_verified_drafts', args: {} },
+                  ],
+                }),
+              },
+            }),
+          );
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            message: {
+              content: JSON.stringify({
+                title: 'AI Agent Workflow Breakthrough',
+                hook: 'This free-tier AI agent runs your whole channel pipeline!',
+                script: 'Step one audits trends. Step two composes synced scene visuals and voiceover.',
+                description: 'How an autonomous AI channel agent plans and renders Shorts.',
+                hashtags: ['#ai', '#automation', '#shorts'],
+                suggested_scenes: [
+                  {
+                    timestamp_range: '0-8s',
+                    visual_cue: 'Developer coding dashboard with dark neon charts',
+                    narration_line: 'This free-tier AI agent runs your whole channel pipeline!',
+                    image_search_query: 'software developer coding screen',
+                    visual_motif: 'tech',
+                  },
+                  {
+                    timestamp_range: '8-20s',
+                    visual_cue: 'Studio microphone & video timeline waveform',
+                    narration_line: 'It matches synchronous scene images with natural spoken narration.',
+                    image_search_query: 'podcast microphone studio',
+                    visual_motif: 'media',
+                  },
+                ],
+                sourced_facts: [{ fact: 'Verified local news source', source_url: 'https://example.com/ai-news' }],
+                claims_to_check: [],
+                cited_source_urls: ['https://example.com/ai-news'],
+                creative_suggestions: ['Pin comment asking viewers what topic to automate next'],
+              }),
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+  await new Promise<void>((resolve) => mockOllamaServer.listen(0, '127.0.0.1', resolve));
+  const ollamaPort = (mockOllamaServer.address() as { port: number }).port;
+  const mockOllamaUrl = `http://127.0.0.1:${ollamaPort}`;
+
+  const srv = await startTestServer(db);
+  try {
+    // 1. Configure User A to Ollama free local endpoint pointing to mock server
+    const settingsRes = await fetch(srv.baseUrl + '/api/settings', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        llm_provider: 'ollama',
+        ollama_url: mockOllamaUrl,
+        ollama_model: 'llama3.2',
+      }),
+    });
+    assert.equal(settingsRes.status, 200);
+
+    // 2. Create User A channel + verified trend
+    const chRes = await fetch(srv.baseUrl + '/api/channels', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ name: 'Agent Automated Channel', platform: 'youtube', niche_id: 1 }),
+    });
+    assert.equal(chRes.status, 201);
+    const channel = await chRes.json();
+
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO trends (owner_uid, niche_id, channel_id, topic, source_title, source_url, publisher, published_at, fetched_at, verified, review_status, summary)
+       VALUES ('user_a_uid', 1, ?, 'Autonomous Coding Agents', 'AI Agents Automate Creator Workflows', 'https://example.com/ai-news', 'TechFeed', ?, ?, 1, 'approved', 'Verified trend summary')`,
+    ).run(channel.id, now, now);
+
+    // 3. Configure channel autonomy policy & confirm tenant isolation
+    const policyRes = await fetch(`${srv.baseUrl}/api/channels/${channel.id}/agent-policy`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        agent_enabled: true,
+        agent_auto_approve: true,
+        agent_goal: 'Keep voiceover Shorts stocked every day',
+      }),
+    });
+    assert.equal(policyRes.status, 200);
+    const updatedPolicy = await policyRes.json();
+    assert.equal(updatedPolicy.agent_enabled, true);
+    assert.equal(updatedPolicy.agent_auto_approve, true);
+
+    const policyForbidden = await fetch(`${srv.baseUrl}/api/channels/${channel.id}/agent-policy`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-b' },
+      body: JSON.stringify({ agent_enabled: false }),
+    });
+    assert.equal(policyForbidden.status, 404);
+
+    // 4. Launch AI Channel Agent
+    const runRes = await fetch(srv.baseUrl + '/api/agent/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ channel_id: channel.id, allow_auto_approve: true }),
+    });
+    assert.equal(runRes.status, 200);
+    const runResult = await runRes.json();
+    assert.equal(runResult.status, 'completed');
+    assert.equal(runResult.provider, 'ollama');
+    assert.ok(ollamaCallCount >= 2);
+    assert.ok(runResult.steps.some((s: { tool: string }) => s.tool === 'audit_channel_state'));
+    assert.ok(runResult.steps.some((s: { tool: string }) => s.tool === 'create_viral_video_drafts'));
+    assert.ok(runResult.steps.some((s: { tool: string }) => s.tool === 'queue_voice_and_visual_renders'));
+
+    // 5. Verify draft created, approved (since claims=0 & verified source), render job queued, strategy updated, and agent_runs tenant-isolated
+    const draftsA = await (await fetch(srv.baseUrl + '/api/content', { headers: { Authorization: 'Bearer token-user-a' } })).json();
+    assert.equal(draftsA.length, 1);
+    assert.equal(draftsA[0].title, 'AI Agent Workflow Breakthrough');
+    assert.equal(draftsA[0].include_narration, 1);
+    assert.equal(draftsA[0].approval_status, 'approved');
+    assert.ok(Array.isArray(draftsA[0].suggested_scenes) && draftsA[0].suggested_scenes.length === 2);
+
+    const jobsA = await (await fetch(srv.baseUrl + '/api/jobs', { headers: { Authorization: 'Bearer token-user-a' } })).json();
+    assert.ok(jobsA.some((j: { job_type: string; content_id: number }) => j.job_type === 'render' && j.content_id === draftsA[0].id));
+
+    const runsA = await (await fetch(srv.baseUrl + '/api/agent/runs', { headers: { Authorization: 'Bearer token-user-a' } })).json();
+    assert.equal(runsA.length, 1);
+    assert.equal(runsA[0].status, 'completed');
+
+    const runsB = await (await fetch(srv.baseUrl + '/api/agent/runs', { headers: { Authorization: 'Bearer token-user-b' } })).json();
+    assert.equal(runsB.length, 0);
+  } finally {
+    setSchedulerPaused(false);
+    await srv.close();
+    await new Promise<void>((resolve) => mockOllamaServer.close(() => resolve()));
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
+
 

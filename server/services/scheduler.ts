@@ -296,12 +296,14 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
 
         const project = db
           .prepare(
-            'SELECT title, hook, duration_seconds, script, scenes_json, include_narration, subtitle_style, auto_publish, approval_status, scheduled_publish_at, staged_video_url FROM content_projects WHERE id = ? AND owner_uid = ?',
+            'SELECT title, hook, topic, tone, duration_seconds, script, scenes_json, include_narration, subtitle_style, auto_publish, approval_status, scheduled_publish_at, staged_video_url, status FROM content_projects WHERE id = ? AND owner_uid = ?',
           )
           .get(job.content_id, job.owner_uid) as
           | {
               title: string;
               hook: string;
+              topic: string;
+              tone: string;
               duration_seconds: number;
               script: string;
               scenes_json: string;
@@ -311,15 +313,27 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
               approval_status: string;
               scheduled_publish_at: string | null;
               staged_video_url: string | null;
+              status: string;
             }
           | undefined;
         if (!project) throw new Error('Content project not found for rendering.');
+        if (project.status === 'canceled') {
+          db.prepare("UPDATE publishing_jobs SET status = 'canceled', stage = 'canceled', updated_at = ? WHERE id = ?").run(nowIso(), job.id);
+          return true;
+        }
+        db.prepare("UPDATE content_projects SET status = 'rendering', updated_at = ? WHERE id = ? AND owner_uid = ?").run(
+          nowIso(),
+          job.content_id,
+          job.owner_uid,
+        );
 
         const userSettings = getOrInitUserSettings(db, job.owner_uid);
         const suggestedScenes = JSON.parse(project.scenes_json || '[]') as Array<{
           timestamp_range?: string;
           visual_cue?: string;
           narration_line?: string;
+          image_search_query?: string;
+          visual_motif?: string;
         }>;
 
         const { outputPath, subtitlePath, encoder } = await runPersistentRenderJob(db, {
@@ -331,9 +345,12 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
           durationSeconds: project.duration_seconds || channel.duration_seconds,
           includeNarration: Boolean(project.include_narration),
           ttsProvider: userSettings.tts_provider,
+          ttsVoice: userSettings.tts_voice,
+          tone: project.tone || channel.tone,
           subtitleStyle: project.subtitle_style || 'Bold',
           title: project.title,
           hook: project.hook,
+          topic: project.topic,
           scriptText: project.script,
           suggestedScenes,
         });

@@ -101,6 +101,74 @@
       },
       "required": ["name", "email", "role", "active", "createdBy", "createdAt", "updatedAt"]
     },
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "Persistent per-user workspace settings including AI provider, Ollama URL, and safety flags.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "simulationMode": {
+          "type": "boolean"
+        },
+        "automationEnabled": {
+          "type": "boolean"
+        },
+        "freeTierOnly": {
+          "type": "boolean"
+        },
+        "llmProvider": {
+          "type": "string",
+          "enum": ["gemini", "ollama"]
+        },
+        "geminiModel": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "ollamaUrl": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "ollamaModel": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "ttsProvider": {
+          "type": "string",
+          "enum": ["none", "gemini", "elevenlabs"]
+        },
+        "ttsVoice": {
+          "type": "string",
+          "enum": ["Kore", "Puck", "Charon", "Fenrir", "Zephyr"],
+          "maxLength": 32
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "simulationMode",
+        "automationEnabled",
+        "freeTierOnly",
+        "llmProvider",
+        "geminiModel",
+        "ollamaUrl",
+        "ollamaModel",
+        "ttsProvider",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
     "Channel": {
       "title": "Channel",
       "description": "Creator channel profile owned by an authenticated user.",
@@ -131,13 +199,61 @@
           "minLength": 1,
           "maxLength": 40
         },
+        "audience": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "contentKind": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "contentBrief": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "preferredFeedUrl": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "tone": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "durationSeconds": {
+          "type": "integer"
+        },
+        "subtitleStyle": {
+          "type": "string",
+          "enum": ["Bold", "Minimal", "High Contrast", "None"]
+        },
         "postsPerDay": {
           "type": "integer"
+        },
+        "publishWindowStart": {
+          "type": "string",
+          "maxLength": 5
+        },
+        "publishWindowEnd": {
+          "type": "string",
+          "maxLength": 5
         },
         "timezone": {
           "type": "string",
           "minLength": 1,
           "maxLength": 80
+        },
+        "agentEnabled": {
+          "type": "boolean"
+        },
+        "agentGoal": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "agentAutoApprove": {
+          "type": "boolean"
+        },
+        "active": {
+          "type": "boolean"
         },
         "createdAt": {
           "type": "string",
@@ -148,11 +264,110 @@
           "format": "date-time"
         }
       },
-      "required": ["ownerId", "name", "platform", "nicheName", "language", "postsPerDay", "timezone", "createdAt", "updatedAt"]
+      "required": [
+        "ownerId",
+        "name",
+        "platform",
+        "nicheName",
+        "language",
+        "audience",
+        "contentKind",
+        "contentBrief",
+        "preferredFeedUrl",
+        "tone",
+        "durationSeconds",
+        "subtitleStyle",
+        "postsPerDay",
+        "publishWindowStart",
+        "publishWindowEnd",
+        "timezone",
+        "active",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ResearchTrend": {
+      "title": "ResearchTrend",
+      "description": "Verified RSS research source discovered and reviewed by a creator.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "channelId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "nicheName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "topic": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "sourceTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "sourceUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "publisher": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "publishedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "verified": {
+          "type": "boolean"
+        },
+        "reviewStatus": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"]
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "channelId",
+        "nicheName",
+        "topic",
+        "sourceTitle",
+        "sourceUrl",
+        "publisher",
+        "publishedAt",
+        "verified",
+        "reviewStatus",
+        "summary",
+        "createdAt",
+        "updatedAt"
+      ]
     },
     "ContentDraft": {
       "title": "ContentDraft",
-      "description": "Short-form video script draft generated via Gemini AI Studio.",
+      "description": "Short-form video script draft, captions, and cloud-staged media metadata.",
       "type": "object",
       "properties": {
         "ownerId": {
@@ -172,15 +387,26 @@
           "minLength": 1,
           "maxLength": 300
         },
+        "hook": {
+          "type": "string",
+          "maxLength": 500
+        },
         "topic": {
           "type": "string",
-          "minLength": 3,
+          "minLength": 1,
           "maxLength": 300
         },
         "language": {
           "type": "string",
           "minLength": 1,
           "maxLength": 40
+        },
+        "durationSeconds": {
+          "type": "integer"
+        },
+        "tone": {
+          "type": "string",
+          "maxLength": 80
         },
         "script": {
           "type": "string",
@@ -193,9 +419,57 @@
         "hashtags": {
           "type": "array"
         },
+        "subtitleStyle": {
+          "type": "string",
+          "enum": ["Bold", "Minimal", "High Contrast", "None"]
+        },
+        "captionText": {
+          "type": "string",
+          "maxLength": 5000
+        },
+        "approvalStatus": {
+          "type": "string",
+          "enum": ["pending_review", "approved", "rejected"]
+        },
         "status": {
           "type": "string",
-          "enum": ["queued", "draft", "ready", "published", "failed"]
+          "enum": ["queued", "draft", "rendering", "ready", "published", "failed", "canceled"]
+        },
+        "stagedVideoUrl": {
+          "type": "string",
+          "maxLength": 1500
+        },
+        "stagedStoragePath": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "batchId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "waveIndex": {
+          "type": "integer"
+        },
+        "autoRender": {
+          "type": "boolean"
+        },
+        "includeNarration": {
+          "type": "boolean"
+        },
+        "autoPublish": {
+          "type": "boolean"
+        },
+        "scheduledPublishAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "providerName": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "modelId": {
+          "type": "string",
+          "maxLength": 120
         },
         "createdAt": {
           "type": "string",
@@ -206,7 +480,97 @@
           "format": "date-time"
         }
       },
-      "required": ["ownerId", "channelId", "title", "topic", "language", "script", "description", "hashtags", "status", "createdAt", "updatedAt"]
+      "required": [
+        "ownerId",
+        "channelId",
+        "title",
+        "hook",
+        "topic",
+        "language",
+        "durationSeconds",
+        "tone",
+        "script",
+        "description",
+        "hashtags",
+        "subtitleStyle",
+        "captionText",
+        "approvalStatus",
+        "status",
+        "stagedVideoUrl",
+        "stagedStoragePath",
+        "batchId",
+        "waveIndex",
+        "autoRender",
+        "includeNarration",
+        "autoPublish",
+        "scheduledPublishAt",
+        "providerName",
+        "modelId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PublishedPost": {
+      "title": "PublishedPost",
+      "description": "Immutable record of an API-confirmed YouTube or Instagram publication.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "channelId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "contentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "platform": {
+          "type": "string",
+          "enum": ["youtube", "instagram"]
+        },
+        "platformPostId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "platformUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "privacyStatus": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "publishedAt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "channelId",
+        "contentId",
+        "platform",
+        "platformPostId",
+        "platformUrl",
+        "privacyStatus",
+        "publishedAt",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -222,13 +586,25 @@
       "schema": { "$ref": "#/entities/StudioUser" },
       "description": "Admin-created user directory records, accessible only to admins."
     },
+    "/userSettings/{userId}": {
+      "schema": { "$ref": "#/entities/UserSettings" },
+      "description": "Owner-isolated workspace settings persisted across server restarts and republishes."
+    },
     "/channels/{channelId}": {
       "schema": { "$ref": "#/entities/Channel" },
       "description": "User-owned YouTube and Instagram channel profiles."
     },
+    "/trends/{trendId}": {
+      "schema": { "$ref": "#/entities/ResearchTrend" },
+      "description": "User-owned RSS research sources and approval statuses."
+    },
     "/contentDrafts/{draftId}": {
       "schema": { "$ref": "#/entities/ContentDraft" },
-      "description": "AI-generated short-form video script drafts linked to channels."
+      "description": "AI-generated short-form video script drafts, captions, and staged storage links."
+    },
+    "/publishedPosts/{postId}": {
+      "schema": { "$ref": "#/entities/PublishedPost" },
+      "description": "Confirmed publication history linked to channels and drafts."
     }
   }
 }
