@@ -350,6 +350,26 @@ const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_agent_runs_owner ON agent_runs(owner_uid, channel_id, created_at DESC);
     `,
   },
+  {
+    version: 9,
+    name: 'live_conversational_agent_messages',
+    sql: `
+      CREATE TABLE IF NOT EXISTS agent_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        owner_uid TEXT NOT NULL,
+        channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+        role TEXT NOT NULL CHECK(role IN ('user', 'agent')),
+        text TEXT NOT NULL,
+        actions_json TEXT NOT NULL DEFAULT '[]',
+        steps_json TEXT NOT NULL DEFAULT '[]',
+        analytics_json TEXT NOT NULL DEFAULT '{}',
+        provider TEXT NOT NULL DEFAULT '',
+        model TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_messages_owner ON agent_messages(owner_uid, channel_id, created_at ASC);
+    `,
+  },
 ];
 
 export function createCloudId(prefix: 'ch' | 'tr' | 'dr' | 'pub'): string {

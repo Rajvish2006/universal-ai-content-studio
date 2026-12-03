@@ -15,6 +15,9 @@ import {
   LoaderCircle,
   LogOut,
   Mail,
+  Menu,
+  MessageSquare,
+  Mic,
   Pause,
   Play,
   Plus,
@@ -24,10 +27,12 @@ import {
   Settings,
   ShieldCheck,
   Sparkles,
+  Square,
   Trash2,
-  User,
   UserPlus,
   Video,
+  Volume2,
+  X,
   XCircle,
 } from 'lucide-react';
 import { api, fetchAuthenticatedBlobUrl, getFreshIdToken, setSessionExpiredHandler } from '../lib/api';
@@ -55,6 +60,16 @@ import {
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+const CONTENT_KINDS = [
+  'Educational Explainer',
+  'News Breakdown',
+  'Top Tips / Listicle',
+  'Myth vs Fact',
+  'Storytelling',
+  'Tutorial / How-To',
+  'Product & Tool Spotlight',
+];
+
 function checkPasswordRules(pw) {
   return {
     length: pw.length >= 8,
@@ -64,13 +79,58 @@ function checkPasswordRules(pw) {
   };
 }
 
+function formatDurationClock(totalSeconds) {
+  const s = Math.max(0, Math.floor(totalSeconds || 0));
+  const mins = Math.floor(s / 60);
+  const secs = s % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+function pickSupportedAudioMime() {
+  if (typeof MediaRecorder === 'undefined') return '';
+  const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'];
+  for (const c of candidates) {
+    if (MediaRecorder.isTypeSupported(c)) return c;
+  }
+  return '';
+}
+
+function speakWithBrowserTts(text) {
+  try {
+    if (typeof window === 'undefined' || !window.speechSynthesis || !text) return;
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(text);
+    utter.rate = 1.02;
+    window.speechSynthesis.speak(utter);
+  } catch {
+    // ignore speech synthesis failures
+  }
+}
+
+function getFriendlyItemStatus(item) {
+  if (item.status === 'published') return 'Published';
+  if (item.status === 'canceled') return 'Canceled';
+  if (item.rendered_url || item.staged_video_url) return `Ready to upload (${item.subtitle_style || 'Bold'} captions)`;
+  if (item.job_type === 'render' && item.job_status === 'running') {
+    return `Creating video & captions (${item.job_progress || 0}%)`;
+  }
+  if (item.job_type === 'render' && item.job_status === 'pending') {
+    return item.job_error ? `Retrying video render (${item.job_progress || 0}%)` : 'Waiting to render video';
+  }
+  if (item.job_type === 'render' && item.job_status === 'failed') {
+    return 'Video render failed';
+  }
+  if (!item.has_script) return 'Writing script & scenes';
+  return 'Script ready for video';
+}
+
 class ErrorBoundary extends React.Component {
   constructor(props) {
     super(props);
     this.state = { hasError: false, message: '' };
   }
   static getDerivedStateFromError(error) {
-    return { hasError: true, message: error?.message || 'Unexpected studio error' };
+    return { hasError: true, message: error?.message || 'Unexpected workspace error' };
   }
   render() {
     if (this.state.hasError) {
@@ -85,7 +145,7 @@ class ErrorBoundary extends React.Component {
               className="button primary wide"
               onClick={() => this.setState({ hasError: false, message: '' })}
             >
-              Reload workspace
+              Reload Studio
             </button>
           </div>
         </div>
@@ -154,7 +214,7 @@ function StudioRoot() {
     return (
       <div className="auth-page">
         <div className="loading">
-          <LoaderCircle className="spin" /> Verifying Firebase session…
+          <LoaderCircle className="spin" /> Checking your account…
         </div>
       </div>
     );
@@ -177,7 +237,7 @@ function StudioRoot() {
 }
 
 function AuthScreen({ sessionBanner, onSignedIn }) {
-  const [mode, setMode] = useState('login'); // 'login' | 'signup' | 'reset'
+  const [mode, setMode] = useState('login');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -192,7 +252,7 @@ function AuthScreen({ sessionBanner, onSignedIn }) {
 
   const errors = {};
   if (mode === 'signup' && name.trim().length < 2) {
-    errors.name = 'Display name must be at least 2 characters';
+    errors.name = 'Name must be at least 2 characters';
   }
   if (!EMAIL_RE.test(email.trim())) {
     errors.email = 'Enter a valid email address';
@@ -216,11 +276,11 @@ function AuthScreen({ sessionBanner, onSignedIn }) {
     try {
       if (mode === 'signup') {
         await signUpWithEmail(name, email, password);
-        setInfo('Account created and verification email sent. Check your inbox.');
+        setInfo('Account created! Please verify your email from your inbox.');
         await onSignedIn();
       } else if (mode === 'reset') {
         await sendPasswordReset(email);
-        setInfo('Password reset email sent. Follow the link in your inbox, then sign in.');
+        setInfo('Password reset link sent to your email.');
       } else {
         await signInWithEmail(email, password);
         await onSignedIn();
@@ -250,14 +310,14 @@ function AuthScreen({ sessionBanner, onSignedIn }) {
     <div className="auth-page">
       <div className="auth-card">
         <div className="auth-brand">
-          <div className="brand-mark text-white">
+          <div className="brand-mark">
             <Sparkles size={19} />
           </div>
           <div>
             <b>
               CONTENT<span>OS</span>
             </b>
-            <small>UNIVERSAL AI CONTENT STUDIO</small>
+            <small>Creator Campaign Studio</small>
           </div>
         </div>
 
@@ -322,14 +382,14 @@ function AuthScreen({ sessionBanner, onSignedIn }) {
         <form className="auth-form" onSubmit={handleSubmit} noValidate>
           {mode === 'signup' && (
             <label className="auth-field">
-              Creator name
+              Your name
               <input
                 type="text"
                 value={name}
                 className={touched.name && errors.name ? 'invalid' : ''}
                 onBlur={() => setTouched((t) => ({ ...t, name: true }))}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="Your studio name"
+                placeholder="Your creator name"
               />
               {touched.name && errors.name && <span className="field-error">{errors.name}</span>}
             </label>
@@ -366,10 +426,10 @@ function AuthScreen({ sessionBanner, onSignedIn }) {
           {mode === 'signup' && (
             <>
               <div className="pw-rules">
-                <span className={pwRules.length ? 'ok' : ''}>• 8+ characters</span>
-                <span className={pwRules.upper ? 'ok' : ''}>• 1 uppercase (A-Z)</span>
-                <span className={pwRules.lower ? 'ok' : ''}>• 1 lowercase (a-z)</span>
-                <span className={pwRules.number ? 'ok' : ''}>• 1 number (0-9)</span>
+                <span className={pwRules.length ? 'ok' : ''}>8+ characters</span>
+                <span className={pwRules.upper ? 'ok' : ''}>1 uppercase (A-Z)</span>
+                <span className={pwRules.lower ? 'ok' : ''}>1 lowercase (a-z)</span>
+                <span className={pwRules.number ? 'ok' : ''}>1 number (0-9)</span>
               </div>
               <label className="auth-field">
                 Confirm password
@@ -398,23 +458,19 @@ function AuthScreen({ sessionBanner, onSignedIn }) {
             ) : (
               <KeyRound size={15} />
             )}
-            {mode === 'signup'
-              ? 'Create Account'
-              : mode === 'reset'
-                ? 'Send Reset Link'
-                : 'Sign In'}
+            {mode === 'signup' ? 'Create Account' : mode === 'reset' ? 'Send Reset Link' : 'Sign In'}
           </button>
         </form>
 
-        <div className="auth-divider">OR SIGN IN WITH GOOGLE</div>
+        <div className="auth-divider">OR</div>
 
         <button type="button" className="google-btn" disabled={busy} onClick={handleGoogle}>
-          <ShieldCheck size={15} color="#7952fa" />
-          Continue with Google (Firebase Auth)
+          <ShieldCheck size={16} color="#1d4ed8" />
+          Continue with Google
         </button>
 
         <p className="auth-note">
-          Firebase Authentication secures your workspace account only. YouTube and Instagram channels connect separately via OAuth inside Channel Manager.
+          Your YouTube and Instagram channels connect separately inside Channels &amp; Insights.
         </p>
       </div>
     </div>
@@ -422,19 +478,11 @@ function AuthScreen({ sessionBanner, onSignedIn }) {
 }
 
 function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAuth, onLogout }) {
-  const nav = [
-    ['Dashboard', LayoutDashboard],
-    ['Channel Manager', Radio],
-    ['AI Channel Agent', Bot],
-    ['Research & Review', FlaskConical],
-    ['Content & Media', Clapperboard],
-    ['Publishing & Queue', Send],
-    ['Analytics', BarChart3],
-    ['Profile', User],
-    ['Settings', Settings],
-  ];
+  const [page, setPage] = useState('Campaigns');
+  const [studioTab, setStudioTab] = useState('create'); // 'create' | 'review'
+  const [channelsTab, setChannelsTab] = useState('channels'); // 'channels' | 'insights'
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  const [page, setPage] = useState('Dashboard');
   const [channels, setChannels] = useState([]);
   const [niches, setNiches] = useState([]);
   const [trends, setTrends] = useState([]);
@@ -444,15 +492,17 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
   const [batches, setBatches] = useState([]);
   const [agentRuns, setAgentRuns] = useState([]);
   const [published, setPublished] = useState([]);
-  const [logs, setLogs] = useState([]);
   const [dashboard, setDashboard] = useState(null);
   const [settings, setSettings] = useState({});
+
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
+
   const [preselectedTrend, setPreselectedTrend] = useState(null);
   const [focusedBatchId, setFocusedBatchId] = useState('');
   const [focusedDraftId, setFocusedDraftId] = useState('');
+  const [aiShortcutPrompt, setAiShortcutPrompt] = useState('');
 
   const cloudHydratedUidRef = useRef('');
   const syncStateRef = useRef({ knownDocs: new Map(), hashes: new Map() });
@@ -518,14 +568,14 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
         });
         await syncWorkspaceNow();
       } catch {
-        // Storage bucket staging is best-effort in background; user can still click Stage manually
+        // Best-effort background storage upload
       }
     }
   }
 
   async function load() {
     try {
-      const [d, c, n, t, p, a, j, b, runs, pub, l, s] = await Promise.all([
+      const [d, c, n, t, p, a, j, b, runs, pub, s] = await Promise.all([
         api('/dashboard'),
         api('/channels'),
         api('/niches'),
@@ -536,7 +586,6 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
         api('/batches'),
         api('/agent/runs'),
         api('/published'),
-        api('/logs'),
         api(`/settings?origin=${encodeURIComponent(window.location.origin)}`),
       ]);
       setDashboard(d);
@@ -549,7 +598,6 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
       setBatches(b);
       setAgentRuns(runs);
       setPublished(pub);
-      setLogs(l);
       setSettings(s);
       setError('');
 
@@ -627,10 +675,9 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
           restored?.restored_published > 0 ||
           restored?.settings_restored
         ) {
-          setNotice(
-            `Restored saved workspace from Cloud Firestore (${restored.restored_channels} channel(s), ${restored.restored_drafts} draft(s), ${restored.restored_trends} source(s)).`,
+          showToast(
+            `Restored your saved workspace (${restored.restored_channels} channel(s), ${restored.restored_drafts} video(s)).`,
           );
-          setTimeout(() => setNotice(''), 5000);
         }
         await syncWorkspaceNow();
       } catch (e) {
@@ -650,9 +697,15 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
     return () => clearInterval(timer);
   }, [hasActiveWork]);
 
-  function navigateToBatchQueue(batchId) {
+  function showToast(msg) {
+    setNotice(msg);
+    setTimeout(() => setNotice(''), 4000);
+  }
+
+  function navigateToCampaigns(batchId) {
     if (batchId) setFocusedBatchId(batchId);
-    setPage('Publishing & Queue');
+    setPage('Campaigns');
+    setMobileMenuOpen(false);
     try {
       window.scrollTo({ top: 0, behavior: 'smooth' });
     } catch {
@@ -660,9 +713,24 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
     }
   }
 
-  function navigateToPublishDraft(draftId) {
+  function navigateToUploadDraft(draftId) {
     if (draftId) setFocusedDraftId(String(draftId));
-    setPage('Publishing & Queue');
+    setStudioTab('review');
+    setPage('Video Studio & Upload');
+    setMobileMenuOpen(false);
+  }
+
+  function navigateToStudioCreate(trendInfo = null) {
+    if (trendInfo) setPreselectedTrend(trendInfo);
+    setStudioTab('create');
+    setPage('Video Studio & Upload');
+    setMobileMenuOpen(false);
+  }
+
+  function navigateToAiManager(prompt = '') {
+    if (prompt) setAiShortcutPrompt(prompt);
+    setPage('Live AI Manager');
+    setMobileMenuOpen(false);
   }
 
   async function downloadSrtFile(subtitleUrl, contentId) {
@@ -671,12 +739,12 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
       const resp = await fetch(`${subtitleUrl}${subtitleUrl.includes('?') ? '&' : '?'}download=1`, {
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
-      if (!resp.ok) throw new Error('Could not download .srt subtitles.');
+      if (!resp.ok) throw new Error('Could not download .srt captions.');
       const blob = await resp.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `content-${contentId}.srt`;
+      a.download = `video-${contentId}.srt`;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -691,10 +759,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
     setError('');
     try {
       const result = await fn();
-      if (message) {
-        setNotice(message);
-        setTimeout(() => setNotice(''), 3500);
-      }
+      if (message) showToast(message);
       await load();
       void syncWorkspaceNow();
       return result;
@@ -706,109 +771,162 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
     }
   }
 
+  const readyVideoCount = useMemo(
+    () => drafts.filter((d) => (d.rendered_url || d.staged_video_url) && d.status !== 'canceled').length,
+    [drafts],
+  );
+  const activeCampaignCount = useMemo(
+    () => batches.filter((b) => !['canceled', 'published'].includes(b.current_phase)).length,
+    [batches],
+  );
+
+  const navItems = [
+    { key: 'Campaigns', label: 'Campaigns', icon: LayoutDashboard, count: activeCampaignCount || undefined },
+    { key: 'Live AI Manager', label: 'Live AI Manager', icon: MessageSquare },
+    { key: 'Channels & Insights', label: 'Channels & Insights', icon: Radio, count: channels.length || undefined },
+    { key: 'Video Studio & Upload', label: 'Video Studio & Upload', icon: Clapperboard, count: readyVideoCount || undefined },
+    { key: 'Account & Settings', label: 'Account & Settings', icon: Settings },
+  ];
+
+  const pageDescriptions = {
+    Campaigns: 'See every video campaign clearly from idea to script, video & captions, and ready to publish.',
+    'Live AI Manager': 'Talk or type live to your AI manager to plan videos, check real analytics, and publish.',
+    'Channels & Insights': 'Connect your YouTube or Instagram channels and discover trending stories for your audience.',
+    'Video Studio & Upload': 'Create new videos, review scripts & captions, preview MP4s, and upload to your channels.',
+    'Account & Settings': 'Manage publishing safety, voiceover speaker, free AI model preferences, and your account.',
+  };
+
   const avatarLetter = (firebaseUser?.displayName || firebaseUser?.email || 'U').charAt(0).toUpperCase();
 
   return (
     <div className="app-shell">
-      <aside className="sidebar">
+      {mobileMenuOpen && <div className="mobile-backdrop" onClick={() => setMobileMenuOpen(false)} />}
+
+      <aside className={`sidebar ${mobileMenuOpen ? 'mobile-open' : ''}`}>
         <div className="brand">
-          <div className="brand-mark text-white">
+          <div className="brand-mark">
             <Sparkles size={19} />
           </div>
           <div>
             <b>
               CONTENT<span>OS</span>
             </b>
-            <small>CREATOR STUDIO</small>
+            <small>Video Campaign Studio</small>
           </div>
+          <button
+            type="button"
+            className="mobile-close"
+            onClick={() => setMobileMenuOpen(false)}
+            aria-label="Close navigation"
+          >
+            <X size={16} />
+          </button>
         </div>
+
         <div className="workspace">
           <div className="workspace-icon">{avatarLetter}</div>
           <div>
-            <b>{firebaseUser.displayName || 'Creator Workspace'}</b>
-            <small>{channels.length} isolated channel(s)</small>
+            <b>{firebaseUser.displayName || 'Creator Studio'}</b>
+            <small>
+              {channels.length} {channels.length === 1 ? 'channel' : 'channels'} connected
+            </small>
           </div>
         </div>
-        <div className="nav-label">WORKSPACE</div>
+
+        <div className="nav-label">Workspace</div>
         <nav>
-          {nav.map(([label, Icon]) => (
-            <button
-              key={label}
-              className={`nav-item ${page === label ? 'selected' : ''}`}
-              onClick={() => setPage(label)}
-            >
-              <Icon size={17} />
-              <span>{label}</span>
-            </button>
-          ))}
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                className={`nav-item ${page === item.key ? 'selected' : ''}`}
+                onClick={() => {
+                  setPage(item.key);
+                  setMobileMenuOpen(false);
+                }}
+              >
+                <Icon size={17} />
+                <span>{item.label}</span>
+                {item.count !== undefined && <span className="nav-count">{item.count}</span>}
+              </button>
+            );
+          })}
         </nav>
+
         <div className="sidebar-bottom">
-          <div className="plan-card">
-            <div className="plan-line">
-              <span className={`live-dot ${settings.simulation_mode ? '' : 'offline'}`} /> SAFETY STATE
-            </div>
+          <div className="safety-card">
+            <div className="safety-card-title">Upload Protection</div>
             <p>
-              Simulation: <b>{settings.simulation_mode ? 'ON' : 'OFF'}</b> · Automation:{' '}
-              <b>{settings.automation_enabled ? 'ON' : 'OFF'}</b>
+              {settings.simulation_mode
+                ? 'Test Mode is ON — videos stay private until you enable live upload.'
+                : 'Live Upload Mode is ON — approved videos can upload to connected channels.'}
             </p>
           </div>
+
           <div className="profile">
             <div className="avatar">{avatarLetter}</div>
             <div>
               <b>{firebaseUser.email}</b>
-              <small>
-                <span className={`role-tag ${emailVerified ? 'verified' : 'unverified'}`}>
-                  {emailVerified ? 'Verified' : 'Unverified'}
-                </span>
-              </small>
+              <small>{emailVerified ? 'Verified account' : 'Verify email'}</small>
             </div>
-            <button className="logout-btn" onClick={onLogout} title="Sign out">
-              <LogOut size={12} /> Exit
+            <button type="button" className="logout-btn" onClick={onLogout} title="Sign out">
+              <LogOut size={13} /> Exit
             </button>
           </div>
         </div>
       </aside>
+
       <main className="main">
         <header className="topbar">
           <div className="crumb">
-            <span>Workspace</span>
-            <b>/</b>
+            <button
+              type="button"
+              className="mobile-menu"
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="Open menu"
+            >
+              <Menu size={17} />
+            </button>
+            <span>Studio</span>
+            <span>/</span>
             <strong>{page}</strong>
           </div>
           <div className="top-actions">
-            <div className="health">
-              <span className={`live-dot ${error ? 'offline' : ''}`} />
-              {error ? 'Attention needed' : dashboard ? 'Isolated SQLite + Firebase Auth' : 'Connecting…'}
-            </div>
-            <div className="top-avatar">{avatarLetter}</div>
+            <button type="button" className="button secondary sm" onClick={() => navigateToAiManager()}>
+              <MessageSquare size={14} /> Ask AI Manager
+            </button>
+            <button type="button" className="button primary sm" onClick={() => navigateToStudioCreate()}>
+              <Plus size={14} /> New Video
+            </button>
           </div>
         </header>
+
         <div className="page-content">
           {!emailVerified && (
-            <div className="callout" style={{ marginBottom: 14, justifyContent: 'space-between', alignItems: 'center' }}>
+            <div className="callout" style={{ marginBottom: 16, justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap' }}>
               <span>
-                Your email address ({firebaseUser.email}) is not yet verified. Verify it to unlock full security workflows.
+                Please verify your email address ({firebaseUser.email}) to keep your workspace backed up safely.
               </span>
               <div style={{ display: 'flex', gap: 8 }}>
                 <button
-                  className="button secondary"
-                  onClick={() =>
-                    act(async () => {
-                      await resendVerificationEmail();
-                    }, 'Verification email resent')
-                  }
+                  type="button"
+                  className="button secondary sm"
+                  onClick={() => act(() => resendVerificationEmail(), 'Verification email sent')}
                 >
                   Resend email
                 </button>
                 <button
-                  className="button primary"
+                  type="button"
+                  className="button primary sm"
                   onClick={async () => {
                     await reloadFirebaseUser();
                     await onRefreshAuth();
                     await load();
                   }}
                 >
-                  I verified — refresh
+                  I verified my email
                 </button>
               </div>
             </div>
@@ -816,15 +934,14 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
 
           <div className="page-heading">
             <div>
-              <div className="eyebrow">
-                <span className="eyebrow-line" /> OWNER-ISOLATED STUDIO
-              </div>
-              <h1>{page === 'Dashboard' ? 'Creator pipeline overview' : page}</h1>
-              <p>Every channel, source, draft, video, and OAuth token is scoped strictly to your Firebase UID.</p>
+              <h1>{page === 'Campaigns' ? 'Your Video Campaigns' : page}</h1>
+              <p>{pageDescriptions[page]}</p>
             </div>
-            <button className="button secondary" onClick={() => act(load, 'Workspace refreshed')}>
-              <RefreshCw size={15} /> Refresh
-            </button>
+            <div className="heading-actions">
+              <button type="button" className="button secondary" onClick={() => act(load, 'Updated')}>
+                <RefreshCw size={15} /> Refresh
+              </button>
+            </div>
           </div>
 
           {sessionBanner && (
@@ -839,129 +956,204 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
               <span>{error}</span>
             </div>
           )}
-          {notice && <div className="toast">{notice}</div>}
+          {notice && (
+            <div className="toast">
+              <CheckCircle2 size={16} />
+              <span>{notice}</span>
+            </div>
+          )}
 
-          {page === 'Dashboard' && (
-            <Dashboard
-              data={dashboard}
+          {page === 'Campaigns' && (
+            <CampaignBoardPage
               channels={channels}
-              trends={trends}
-              jobs={jobs}
-              onNavigate={setPage}
+              batches={batches}
+              drafts={drafts}
+              dashboard={dashboard}
+              published={published}
+              focusedBatchId={focusedBatchId}
+              act={act}
+              busy={busy}
+              setError={setError}
+              onDownloadSrt={downloadSrtFile}
+              onNewCampaign={() => navigateToStudioCreate()}
+              onOpenChannels={() => {
+                setChannelsTab('channels');
+                setPage('Channels & Insights');
+              }}
+              onTalkToAi={(promptText) => navigateToAiManager(promptText || '')}
+              onReviewAndUpload={(draftId) => navigateToUploadDraft(draftId)}
             />
           )}
-          {page === 'Channel Manager' && (
-            <ChannelManager
+
+          {page === 'Live AI Manager' && (
+            <LiveAiManagerPage
+              channels={channels}
+              agentRuns={agentRuns}
+              settings={settings}
+              initialPrompt={aiShortcutPrompt}
+              onConsumeInitialPrompt={() => setAiShortcutPrompt('')}
+              act={act}
+              busy={busy}
+              setError={setError}
+              showToast={showToast}
+              load={load}
+              onOpenCampaigns={() => setPage('Campaigns')}
+              onOpenChannels={() => {
+                setChannelsTab('channels');
+                setPage('Channels & Insights');
+              }}
+              onOpenUpload={() => navigateToUploadDraft()}
+            />
+          )}
+
+          {page === 'Channels & Insights' && (
+            <ChannelsAndInsightsPage
+              subtab={channelsTab}
+              setSubtab={setChannelsTab}
               channels={channels}
               niches={niches}
+              trends={trends}
               settings={settings}
               act={act}
               busy={busy}
               setError={setError}
-              setNotice={setNotice}
+              setNotice={showToast}
               load={load}
               syncStateRef={syncStateRef}
+              onDraftFromTrend={(trendInfo) => navigateToStudioCreate(trendInfo)}
+              onCampaignQueued={(batchId) => navigateToCampaigns(batchId)}
             />
           )}
-          {page === 'AI Channel Agent' && (
-            <AiChannelAgentManager
-              channels={channels}
-              agentRuns={agentRuns}
-              settings={settings}
-              act={act}
-              busy={busy}
-              onNavigatePage={setPage}
-            />
-          )}
-          {page === 'Research & Review' && (
-            <TrendManager
-              trends={trends}
-              niches={niches}
-              channels={channels}
-              act={act}
-              busy={busy}
-              setNotice={setNotice}
-              onDraftFromTrend={(trendInfo) => {
-                setPreselectedTrend(trendInfo);
-                setPage('Content & Media');
-              }}
-              onBatchQueued={(batchId) => navigateToBatchQueue(batchId)}
-            />
-          )}
-          {page === 'Content & Media' && (
-            <ContentAndMediaManager
+
+          {page === 'Video Studio & Upload' && (
+            <VideoStudioPage
+              subtab={studioTab}
+              setSubtab={setStudioTab}
               channels={channels}
               trends={trends}
               drafts={drafts}
               assets={assets}
+              jobs={jobs}
+              published={published}
+              dashboard={dashboard}
               settings={settings}
               firebaseUser={firebaseUser}
               preselectedTrend={preselectedTrend}
               onClearPreselectedTrend={() => setPreselectedTrend(null)}
-              onNavigateToQueue={(batchId) => navigateToBatchQueue(batchId)}
-              onOpenPublishForDraft={(draftId) => navigateToPublishDraft(draftId)}
+              focusedDraftId={focusedDraftId}
+              onClearFocusedDraft={() => setFocusedDraftId('')}
+              onCampaignStarted={(batchId) => navigateToCampaigns(batchId)}
+              onOpenChannels={() => {
+                setChannelsTab('channels');
+                setPage('Channels & Insights');
+              }}
               onDownloadSrt={downloadSrtFile}
               act={act}
               busy={busy}
               setError={setError}
-              setNotice={setNotice}
+              showToast={showToast}
             />
           )}
-          {page === 'Publishing & Queue' && (
-            <PublishingAndQueue
-              channels={channels}
-              drafts={drafts}
-              jobs={jobs}
-              batches={batches}
-              focusedBatchId={focusedBatchId}
-              focusedDraftId={focusedDraftId}
-              onClearFocusedDraft={() => setFocusedDraftId('')}
-              onNavigatePage={setPage}
-              published={published}
-              logs={logs}
-              dashboard={dashboard}
-              settings={settings}
-              firebaseUser={firebaseUser}
-              onDownloadSrt={downloadSrtFile}
-              act={act}
-              busy={busy}
-            />
-          )}
-          {page === 'Analytics' && <AnalyticsPage channels={channels} />}
-          {page === 'Profile' && (
-            <ProfilePage
+
+          {page === 'Account & Settings' && (
+            <AccountSettingsPage
               firebaseUser={firebaseUser}
               verifiedMe={verifiedMe}
+              settings={settings}
               onRefreshAuth={onRefreshAuth}
               onLogout={onLogout}
               act={act}
+              busy={busy}
               syncStateRef={syncStateRef}
             />
           )}
-          {page === 'Settings' && <SettingsPage settings={settings} act={act} busy={busy} />}
-
-          <footer>
-            <span>
-              UNIVERSAL AI CONTENT STUDIO <b>·</b> SQLITE + FIREBASE AUTH
-            </span>
-            <span>
-              Simulation {settings.simulation_mode ? 'enabled' : 'disabled'} · Automation{' '}
-              {settings.automation_enabled ? 'enabled' : 'off'} <i className="live-dot" />
-            </span>
-          </footer>
         </div>
       </main>
     </div>
   );
 }
 
-function Dashboard({ data, channels, trends, jobs, onNavigate }) {
-  const metrics = [
-    ['Channel profiles', data?.total_channels ?? 0, Radio],
-    ['Connected OAuth', data?.connected_channels ?? 0, ShieldCheck],
-    ['Approved drafts', data?.approved_drafts ?? 0, CheckCircle2],
-    ['Published today', data?.published_today ?? 0, ArrowUpRight],
-  ];
+/* ============================================================================
+   1. CAMPAIGN BOARD (DEFAULT HUMAN-CLEAR HOME)
+   ============================================================================ */
+
+function CampaignBoardPage({
+  channels,
+  batches,
+  drafts,
+  dashboard,
+  published,
+  focusedBatchId,
+  act,
+  busy,
+  setError,
+  onDownloadSrt,
+  onNewCampaign,
+  onOpenChannels,
+  onTalkToAi,
+  onReviewAndUpload,
+}) {
+  const [filter, setFilter] = useState('all'); // 'all' | 'active' | 'ready'
+  const [quickPrompt, setQuickPrompt] = useState('');
+  const [previewUrls, setPreviewUrls] = useState({});
+
+  const readyVideosCount = drafts.filter(
+    (d) => (d.rendered_url || d.staged_video_url) && d.status !== 'canceled' && d.status !== 'published',
+  ).length;
+  const activeCampaignsCount = batches.filter((b) => !['canceled', 'published'].includes(b.current_phase)).length;
+  const connectedChannelsCount = channels.filter((c) => c.connected).length;
+
+  const filteredBatches = useMemo(() => {
+    const sorted = focusedBatchId
+      ? [...batches].sort((a, b) => (a.batch_id === focusedBatchId ? -1 : b.batch_id === focusedBatchId ? 1 : 0))
+      : batches;
+    if (filter === 'active') {
+      return sorted.filter((b) => ['generating_scripts', 'rendering_videos', 'scripts_ready'].includes(b.current_phase));
+    }
+    if (filter === 'ready') {
+      return sorted.filter((b) => ['completed', 'published'].includes(b.current_phase));
+    }
+    return sorted;
+  }, [batches, focusedBatchId, filter]);
+
+  async function togglePreview(item) {
+    if (previewUrls[item.id]) {
+      setPreviewUrls((prev) => {
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
+      return;
+    }
+    try {
+      setError('');
+      if (item.rendered_url) {
+        try {
+          const blobUrl = await fetchAuthenticatedBlobUrl(item.rendered_url);
+          setPreviewUrls((prev) => ({ ...prev, [item.id]: blobUrl }));
+          return;
+        } catch (err) {
+          if (!item.staged_video_url) throw err;
+        }
+      }
+      if (item.staged_video_url) {
+        setPreviewUrls((prev) => ({ ...prev, [item.id]: item.staged_video_url }));
+      }
+    } catch (e) {
+      setError(e.message);
+    }
+  }
+
+  function submitQuickAiCommand(e) {
+    e.preventDefault();
+    if (!quickPrompt.trim()) {
+      onTalkToAi('');
+      return;
+    }
+    onTalkToAi(quickPrompt.trim());
+    setQuickPrompt('');
+  }
+
   return (
     <>
       <div className="hero-strip">
@@ -971,157 +1163,1051 @@ function Dashboard({ data, channels, trends, jobs, onNavigate }) {
           </div>
           <div>
             <div className="hero-title">
-              Simulation-first publishing workspace <span className="hero-pill">SAFE BY DEFAULT</span>
+              {channels.length === 0
+                ? 'Step 1: Add your first channel to get started'
+                : batches.length === 0
+                  ? 'Ready to launch your first video campaign'
+                  : `Tracking ${batches.length} video campaign${batches.length === 1 ? '' : 's'}`}
             </div>
             <p>
-              Pending review drafts: <b>{data?.pending_review_drafts ?? 0}</b> · Queued/running jobs:{' '}
-              <b>{data?.pending_jobs ?? 0}</b> · Failed jobs: <b>{data?.failed_jobs ?? 0}</b>
+              Each campaign moves smoothly through 4 clear stages: Ideas &amp; Sources, Script &amp; Voice, Video &amp; Captions, and Ready to Publish.
             </p>
           </div>
         </div>
-        <button className="button white" onClick={() => onNavigate('Content & Media')}>
-          <Plus size={16} /> New draft
-        </button>
-      </div>
-      <div className="stats-grid">
-        {metrics.map(([name, value, Icon]) => (
-          <div className="stat-card" key={name}>
-            <div className="stat-top">
-              <span>{name}</span>
-              <div className="stat-icon purple">
-                <Icon size={16} />
-              </div>
-            </div>
-            <div className="stat-value">{value}</div>
-            <div className="stat-sub">
-              <span className="muted-dot" /> Confirmed local/API state only
-            </div>
-          </div>
-        ))}
-      </div>
-      <div className="dashboard-grid">
-        <section className="panel">
-          <div className="panel-header">
-            <div>
-              <h2>Your channels</h2>
-              <p>Separate YouTube & Instagram profiles</p>
-            </div>
-            <button className="text-button" onClick={() => onNavigate('Channel Manager')}>
-              Manage <ArrowUpRight size={14} />
+        <div className="hero-buttons">
+          {channels.length === 0 ? (
+            <button type="button" className="button primary" onClick={onOpenChannels}>
+              <Plus size={16} /> Add Channel First
             </button>
-          </div>
-          {channels.length ? (
-            <div className="channel-list">
-              {channels.map((c) => (
-                <div className="channel-row" key={c.id}>
-                  <div className={`channel-logo ${c.platform}`}>{c.platform === 'youtube' ? '▶' : '◎'}</div>
-                  <div className="channel-info">
-                    <b>{c.name}</b>
-                    <small>
-                      {c.platform} · {c.connected ? `OAuth: ${c.account_label}` : 'OAuth not connected'}
-                    </small>
-                  </div>
-                  <span className={`badge ${c.connected ? 'active' : 'paused'}`}>
-                    {c.connected ? 'Connected' : 'Disconnected'}
-                  </span>
-                </div>
-              ))}
-            </div>
           ) : (
-            <Empty
-              icon={Radio}
-              title="No channel profiles"
-              body="Create separate YouTube and Instagram channel profiles."
-              action={() => onNavigate('Channel Manager')}
-            />
-          )}
-        </section>
-        <section className="panel">
-          <div className="panel-header">
-            <div>
-              <h2>Recent source discoveries</h2>
-              <p>Source-linked RSS items</p>
-            </div>
-            <button className="text-button" onClick={() => onNavigate('Research & Review')}>
-              Review <ArrowUpRight size={14} />
+            <button type="button" className="button primary" onClick={onNewCampaign}>
+              <Plus size={16} /> New Video Campaign
             </button>
-          </div>
-          {trends.length ? (
-            trends.slice(0, 5).map((t) => (
-              <div className="trend-row" key={t.id}>
-                <span className="trend-rank">•</span>
-                <div>
-                  <b>{t.source_title || t.topic}</b>
-                  <small>
-                    {t.publisher} · {t.verified ? 'Verified' : 'Unverified'} · {t.review_status}
-                  </small>
-                </div>
-              </div>
-            ))
-          ) : (
-            <Empty
-              icon={FlaskConical}
-              title="No sources discovered"
-              body="Fetch an RSS/Atom feed in Research & Review."
-              action={() => onNavigate('Research & Review')}
-            />
           )}
-        </section>
-      </div>
-      <section className="panel queue-panel">
-        <div className="panel-header">
-          <div>
-            <h2>Persistent job history</h2>
-            <p>Survives restarts with recovery & retry</p>
-          </div>
-          <button className="text-button" onClick={() => onNavigate('Publishing & Queue')}>
-            Open Queue <ArrowUpRight size={14} />
+          <button type="button" className="button secondary" onClick={() => onTalkToAi('')}>
+            <MessageSquare size={16} /> Talk to AI Manager
           </button>
         </div>
-        {jobs.length ? (
-          jobs.slice(0, 5).map((j) => (
-            <div className="job-row" key={j.id}>
-              <div className={`job-icon ${j.status}`}>
-                <Activity size={14} />
-              </div>
-              <div className="job-info">
-                <b>
-                  Job #{j.id} · {j.job_type}
-                </b>
-                <small>
-                  {j.stage} · {j.progress}% · {new Date(j.created_at).toLocaleString()}
-                  {j.error ? ` · ${j.error}` : ''}
-                </small>
-              </div>
-              <span className={`job-status ${j.status}`}>{j.status}</span>
-            </div>
-          ))
-        ) : (
-          <p className="muted">No render or publish jobs queued yet.</p>
-        )}
-      </section>
+      </div>
+
+      <div className="stats-grid">
+        <div className="stat-card">
+          <div className="stat-top">
+            <span>Active Campaigns</span>
+            <Clapperboard size={16} />
+          </div>
+          <div className="stat-value">{activeCampaignsCount}</div>
+          <div className="stat-sub">Scripts &amp; renders in progress</div>
+        </div>
+        <div className="stat-card">
+          <div className="stat-top">
+            <span>Videos Ready to Post</span>
+            <Video size={16} />
+          </div>
+          <div className="stat-value">{readyVideosCount}</div>
+          <div className="stat-sub">With voiceover &amp; subtitles</div>
+        </div>
+        <div className="stat-card">
+          <div className="stat-top">
+            <span>Published Videos</span>
+            <ArrowUpRight size={16} />
+          </div>
+          <div className="stat-value">{published.length || dashboard?.published_today || 0}</div>
+          <div className="stat-sub">Confirmed on YouTube &amp; Instagram</div>
+        </div>
+        <div className="stat-card">
+          <div className="stat-top">
+            <span>Connected Channels</span>
+            <Radio size={16} />
+          </div>
+          <div className="stat-value">{connectedChannelsCount}</div>
+          <div className="stat-sub">Out of {channels.length} profile(s)</div>
+        </div>
+      </div>
+
+      {channels.length > 0 && (
+        <form className="panel" style={{ marginBottom: 18, padding: '14px 18px' }} onSubmit={submitQuickAiCommand}>
+          <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+            <Bot size={18} color="#1d4ed8" />
+            <input
+              style={{ flex: 1, minWidth: 240 }}
+              value={quickPrompt}
+              onChange={(e) => setQuickPrompt(e.target.value)}
+              placeholder='Tell your AI Manager what to do (e.g. "Check analytics and publish my ready video")…'
+            />
+            <button type="submit" className="button primary">
+              <Send size={14} /> Send to AI Manager
+            </button>
+            <button type="button" className="button secondary" onClick={() => onTalkToAi('')}>
+              <Mic size={14} /> Voice Chat
+            </button>
+          </div>
+        </form>
+      )}
+
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 14 }}>
+        <div className="subtabs" style={{ marginBottom: 0 }}>
+          <button type="button" className={`subtab ${filter === 'all' ? 'active' : ''}`} onClick={() => setFilter('all')}>
+            All Campaigns ({batches.length})
+          </button>
+          <button type="button" className={`subtab ${filter === 'active' ? 'active' : ''}`} onClick={() => setFilter('active')}>
+            In Progress ({activeCampaignsCount})
+          </button>
+          <button type="button" className={`subtab ${filter === 'ready' ? 'active' : ''}`} onClick={() => setFilter('ready')}>
+            Ready &amp; Published ({batches.filter((b) => ['completed', 'published'].includes(b.current_phase)).length})
+          </button>
+        </div>
+      </div>
+
+      {filteredBatches.length ? (
+        <div className="campaign-list">
+          {filteredBatches.map((b) => {
+            const activeTarget = Math.max(1, b.total_items - b.canceled_count);
+            const scriptsDone = b.scripts_completed >= activeTarget;
+            const videosDone = b.videos_completed >= activeTarget;
+            const allPublished = b.published_count >= activeTarget;
+            const isCanceled = b.current_phase === 'canceled';
+
+            const statusBadgeClass =
+              isCanceled
+                ? 'err'
+                : allPublished || videosDone
+                  ? 'ok'
+                  : b.current_phase === 'failed'
+                    ? 'err'
+                    : 'info';
+
+            const statusLabel =
+              isCanceled
+                ? 'Canceled'
+                : allPublished
+                  ? 'All Published'
+                  : videosDone
+                    ? 'Ready to Publish'
+                    : b.current_phase === 'rendering_videos'
+                      ? `Creating Videos (${b.overall_progress}%)`
+                      : b.current_phase === 'generating_scripts'
+                        ? `Writing Scripts (${b.overall_progress}%)`
+                        : b.current_phase === 'failed'
+                          ? 'Needs Attention'
+                          : 'Scripts Ready';
+
+            const firstReadyItem = b.items.find((it) => it.rendered_url || it.staged_video_url);
+
+            return (
+              <article
+                key={b.batch_id}
+                className={`campaign-card ${focusedBatchId === b.batch_id ? 'focused' : ''}`}
+              >
+                <div className="campaign-head">
+                  <div>
+                    <h2 className="campaign-title">
+                      {b.is_batch ? `Campaign: ${b.content_kind || b.batch_id}` : b.items[0]?.title || `Video #${b.items[0]?.id}`}
+                    </h2>
+                    <div className="meta-line">
+                      {b.channel_name} ({b.platform === 'youtube' ? 'YouTube' : 'Instagram'}) · {b.total_items}{' '}
+                      {b.total_items === 1 ? 'video' : 'videos'} · {b.videos_completed} finished
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <span className={`status-text ${statusBadgeClass}`}>
+                      {(b.current_phase === 'generating_scripts' || b.current_phase === 'rendering_videos') && (
+                        <LoaderCircle size={13} className="spin" />
+                      )}
+                      {statusLabel}
+                    </span>
+                    {firstReadyItem && (
+                      <button
+                        type="button"
+                        className="button primary sm"
+                        onClick={() => onReviewAndUpload(firstReadyItem.id)}
+                      >
+                        <Send size={13} /> Review &amp; Upload
+                      </button>
+                    )}
+                    {b.is_batch && !isCanceled && !allPublished && (
+                      <button
+                        type="button"
+                        className="button danger-soft sm"
+                        disabled={busy}
+                        onClick={() =>
+                          act(() => api(`/batches/${b.batch_id}/cancel`, { method: 'POST' }), 'Campaign canceled')
+                        }
+                      >
+                        Cancel Campaign
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {!isCanceled && !allPublished && (
+                  <div className="progress-track">
+                    <div className="progress-fill" style={{ width: `${Math.max(4, b.overall_progress || 0)}%` }} />
+                  </div>
+                )}
+
+                <div className="stage-rail">
+                  <div className={`stage-step ${isCanceled ? '' : 'done'}`}>
+                    <small>Step 1</small>
+                    <b>Ideas &amp; Sources</b>
+                    <small>Topic picked</small>
+                  </div>
+                  <div
+                    className={`stage-step ${
+                      scriptsDone ? 'done' : b.current_phase === 'generating_scripts' ? 'active' : ''
+                    }`}
+                  >
+                    <small>Step 2</small>
+                    <b>Script &amp; Voice</b>
+                    <small>
+                      {b.scripts_completed} of {b.total_items} written
+                    </small>
+                  </div>
+                  <div
+                    className={`stage-step ${
+                      videosDone ? 'done' : b.current_phase === 'rendering_videos' ? 'active' : ''
+                    }`}
+                  >
+                    <small>Step 3</small>
+                    <b>Video &amp; Captions</b>
+                    <small>
+                      {b.videos_completed} of {b.total_items} rendered
+                    </small>
+                  </div>
+                  <div className={`stage-step ${allPublished ? 'done' : videosDone ? 'active' : ''}`}>
+                    <small>Step 4</small>
+                    <b>Ready / Published</b>
+                    <small>
+                      {b.published_count} posted · {b.approved_count} approved
+                    </small>
+                  </div>
+                </div>
+
+                {b.waves?.length > 1 && (
+                  <div className="meta-line">
+                    {b.waves.map((w) => `Wave ${w.wave_index + 1}: ${w.videos_done}/${w.total} videos ready`).join('  ·  ')}
+                  </div>
+                )}
+
+                <div className="campaign-items">
+                  {b.items.map((it) => (
+                    <div key={it.id} style={{ display: 'grid', gap: 8 }}>
+                      <div className="campaign-item-row">
+                        <div style={{ flex: 1, minWidth: 220 }}>
+                          <b>{it.title || it.topic}</b>
+                          <div className="meta-line">
+                            {getFriendlyItemStatus(it)}
+                            {it.job_error ? ` — ${it.job_error}` : ''}
+                          </div>
+                          {!it.rendered_url && !it.staged_video_url && it.job_type === 'render' && it.job_status === 'running' && (
+                            <div className="progress-track" style={{ marginTop: 6, height: 5 }}>
+                              <div className="progress-fill" style={{ width: `${Math.max(5, it.job_progress || 0)}%` }} />
+                            </div>
+                          )}
+                        </div>
+                        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                          {it.subtitle_url && (
+                            <button
+                              type="button"
+                              className="button secondary sm"
+                              onClick={() => onDownloadSrt(it.subtitle_url, it.id)}
+                            >
+                              <Download size={13} /> Captions (.srt)
+                            </button>
+                          )}
+                          {(it.rendered_url || it.staged_video_url) && (
+                            <>
+                              <button
+                                type="button"
+                                className="button secondary sm"
+                                onClick={() => togglePreview(it)}
+                              >
+                                {previewUrls[it.id] ? 'Hide Video' : 'Watch Video'}
+                              </button>
+                              <button
+                                type="button"
+                                className="button primary sm"
+                                onClick={() => onReviewAndUpload(it.id)}
+                              >
+                                Upload Video
+                              </button>
+                            </>
+                          )}
+                          {it.status !== 'canceled' && it.status !== 'published' && (
+                            <button
+                              type="button"
+                              className="delete-link"
+                              disabled={busy}
+                              onClick={() => act(() => api(`/content/${it.id}/cancel`, { method: 'POST' }), 'Video canceled')}
+                            >
+                              Cancel
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {previewUrls[it.id] && (
+                        <div>
+                          <video className="video-preview" controls src={previewUrls[it.id]} />
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      ) : (
+        <section className="panel">
+          <Empty
+            icon={Clapperboard}
+            title={channels.length === 0 ? 'Connect your first channel' : 'No video campaigns yet'}
+            body={
+              channels.length === 0
+                ? 'Start by adding your YouTube or Instagram channel, then create videos or talk to your AI Manager.'
+                : 'Create a single video, launch a 3-day wave campaign, or ask your AI Manager to build one for you.'
+            }
+            actionLabel={channels.length === 0 ? 'Add Channel' : 'Create First Campaign'}
+            action={channels.length === 0 ? onOpenChannels : onNewCampaign}
+          />
+        </section>
+      )}
     </>
   );
 }
 
-function Empty({ icon: Icon, title, body, action }) {
+/* ============================================================================
+   2. LIVE AI MANAGER (TWO-WAY TEXT + VOICE + ANALYTICS PUBLISHING)
+   ============================================================================ */
+
+function LiveAiManagerPage({
+  channels,
+  agentRuns,
+  settings,
+  initialPrompt,
+  onConsumeInitialPrompt,
+  act,
+  busy,
+  setError,
+  showToast,
+  load,
+  onOpenCampaigns,
+  onOpenChannels,
+  onOpenUpload,
+}) {
+  const [selectedChannelId, setSelectedChannelId] = useState('');
+  const [messages, setMessages] = useState([]);
+  const [loadingChat, setLoadingChat] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [inputText, setInputText] = useState('');
+  const [speakReply, setSpeakReply] = useState(true);
+  const [allowLivePublish, setAllowLivePublish] = useState(false);
+
+  // Voice capture states
+  const [isRecording, setIsRecording] = useState(false);
+  const [isTranscribing, setIsTranscribing] = useState(false);
+  const [recSeconds, setRecSeconds] = useState(0);
+  const mediaRecorderRef = useRef(null);
+  const audioChunksRef = useRef([]);
+  const recTimerRef = useRef(null);
+  const recognitionRef = useRef(null);
+  const chatEndRef = useRef(null);
+  const activeAudioRef = useRef(null);
+
+  // Channel analytics + policy side panel state
+  const [liveAnalytics, setLiveAnalytics] = useState(null);
+  const [loadingAnalytics, setLoadingAnalytics] = useState(false);
+  const [agentEnabled, setAgentEnabled] = useState(false);
+  const [agentAutoApprove, setAgentAutoApprove] = useState(false);
+  const [agentGoal, setAgentGoal] = useState('');
+
+  useEffect(() => {
+    if (channels.length && !selectedChannelId) {
+      setSelectedChannelId(String(channels[0].id));
+    }
+  }, [channels, selectedChannelId]);
+
+  const selectedChannel = channels.find((c) => String(c.id) === selectedChannelId) || null;
+
+  useEffect(() => {
+    if (!selectedChannel) return;
+    setAgentEnabled(Boolean(selectedChannel.agent_enabled));
+    setAgentAutoApprove(Boolean(selectedChannel.agent_auto_approve));
+    setAgentGoal(selectedChannel.agent_goal || '');
+    loadConversation(selectedChannel.id);
+    setLiveAnalytics(null);
+  }, [selectedChannel?.id]);
+
+  useEffect(() => {
+    if (initialPrompt) {
+      setInputText(initialPrompt);
+      onConsumeInitialPrompt?.();
+    }
+  }, [initialPrompt]);
+
+  useEffect(() => {
+    try {
+      chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    } catch {
+      // ignore
+    }
+  }, [messages.length, sending]);
+
+  useEffect(() => {
+    return () => {
+      if (recTimerRef.current) clearInterval(recTimerRef.current);
+      if (activeAudioRef.current) {
+        activeAudioRef.current.pause();
+      }
+    };
+  }, []);
+
+  async function loadConversation(chId) {
+    if (!chId) return;
+    setLoadingChat(true);
+    try {
+      const history = await api(`/agent/chat?channel_id=${chId}`);
+      setMessages(history || []);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoadingChat(false);
+    }
+  }
+
+  function playAgentAudio(msg) {
+    if (activeAudioRef.current) {
+      activeAudioRef.current.pause();
+      activeAudioRef.current = null;
+    }
+    if (msg?.audioBase64) {
+      const audio = new Audio(`data:${msg.audioMime || 'audio/wav'};base64,${msg.audioBase64}`);
+      activeAudioRef.current = audio;
+      audio.play().catch(() => speakWithBrowserTts(msg.text));
+      return;
+    }
+    speakWithBrowserTts(msg?.text);
+  }
+
+  async function sendChatMessage(customText = null) {
+    const textToSend = String(customText ?? inputText).trim();
+    if (!textToSend || !selectedChannelId || sending) return;
+
+    setError('');
+    setInputText('');
+    const optimisticUser = {
+      id: `temp-${Date.now()}`,
+      role: 'user',
+      text: textToSend,
+      actions: [],
+      created_at: new Date().toISOString(),
+    };
+    setMessages((prev) => [...prev, optimisticUser]);
+    setSending(true);
+
+    try {
+      const res = await api('/agent/chat', {
+        method: 'POST',
+        body: JSON.stringify({
+          channel_id: Number(selectedChannelId),
+          message: textToSend,
+          speak_reply: speakReply,
+          allow_live_publish: allowLivePublish,
+          allow_auto_approve: agentAutoApprove,
+        }),
+      });
+
+      const agentMsg = {
+        ...(res.agent_message || {}),
+        role: 'agent',
+        text: res.reply || res.agent_message?.text || '',
+        actions: res.actions || res.agent_message?.actions || [],
+        analytics: res.analytics || res.agent_message?.analytics || null,
+        audioBase64: res.audio_base64 || null,
+        audioMime: res.audio_mime || 'audio/wav',
+        created_at: res.agent_message?.created_at || new Date().toISOString(),
+      };
+
+      setMessages((prev) => [
+        ...prev.filter((m) => m.id !== optimisticUser.id),
+        res.user_message || optimisticUser,
+        agentMsg,
+      ]);
+
+      if (res.analytics) {
+        setLiveAnalytics({ metrics: res.analytics, fetched_at: new Date().toISOString(), metric_source: 'AI Live Check' });
+      }
+      if (speakReply) {
+        playAgentAudio(agentMsg);
+      }
+      await load();
+    } catch (err) {
+      setMessages((prev) => prev.filter((m) => m.id !== optimisticUser.id));
+      setInputText(textToSend);
+      setError(err.message);
+    } finally {
+      setSending(false);
+    }
+  }
+
+  function startBrowserSpeechFallback() {
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRec) {
+      setError('Microphone recording or browser speech recognition is not supported in this browser.');
+      return;
+    }
+    const recognition = new SpeechRec();
+    recognition.lang = selectedChannel?.language === 'Hindi' ? 'hi-IN' : 'en-US';
+    recognition.interimResults = false;
+    recognition.maxAlternatives = 1;
+    recognitionRef.current = recognition;
+    setIsRecording(true);
+    setRecSeconds(0);
+    recTimerRef.current = setInterval(() => setRecSeconds((s) => s + 1), 1000);
+
+    recognition.onresult = (event) => {
+      const transcript = event.results?.[0]?.[0]?.transcript || '';
+      if (transcript.trim()) {
+        setInputText((prev) => (prev ? `${prev} ${transcript.trim()}` : transcript.trim()));
+      }
+    };
+    recognition.onerror = () => {
+      setIsRecording(false);
+      clearInterval(recTimerRef.current);
+    };
+    recognition.onend = () => {
+      setIsRecording(false);
+      clearInterval(recTimerRef.current);
+    };
+    recognition.start();
+  }
+
+  async function toggleVoiceRecording() {
+    if (isRecording) {
+      if (recognitionRef.current) {
+        recognitionRef.current.stop();
+        recognitionRef.current = null;
+      }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.stop();
+      }
+      setIsRecording(false);
+      clearInterval(recTimerRef.current);
+      return;
+    }
+
+    setError('');
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined' || !settings.gemini_configured) {
+      startBrowserSpeechFallback();
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mimeType = pickSupportedAudioMime();
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      audioChunksRef.current = [];
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          audioChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((track) => track.stop());
+        const blob = new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
+        if (blob.size < 300) return;
+
+        setIsTranscribing(true);
+        try {
+          const form = new FormData();
+          form.append('file', blob, 'voice-command.webm');
+          const res = await api('/agent/transcribe', {
+            method: 'POST',
+            body: form,
+          });
+          if (res?.text) {
+            await sendChatMessage(res.text);
+          } else {
+            showToast('No speech detected — try speaking closer to your mic.');
+          }
+        } catch (err) {
+          setError(err.message);
+        } finally {
+          setIsTranscribing(false);
+        }
+      };
+
+      recorder.start();
+      setIsRecording(true);
+      setRecSeconds(0);
+      recTimerRef.current = setInterval(() => setRecSeconds((s) => s + 1), 1000);
+    } catch {
+      startBrowserSpeechFallback();
+    }
+  }
+
+  async function clearChatHistory() {
+    if (!selectedChannelId) return;
+    await act(async () => {
+      await api(`/agent/chat?channel_id=${selectedChannelId}`, { method: 'DELETE' });
+      setMessages([]);
+    }, 'Chat history cleared');
+  }
+
+  async function fetchChannelAnalyticsPanel() {
+    if (!selectedChannelId) return;
+    setLoadingAnalytics(true);
+    try {
+      const report = await api(`/analytics/${selectedChannelId}?days=28`);
+      setLiveAnalytics(report);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoadingAnalytics(false);
+    }
+  }
+
+  async function saveAutoPilotPolicy(e) {
+    e.preventDefault();
+    if (!selectedChannelId) return;
+    await act(
+      () =>
+        api(`/channels/${selectedChannelId}/agent-policy`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            agent_enabled: agentEnabled,
+            agent_auto_approve: agentAutoApprove,
+            agent_goal: agentGoal.trim(),
+          }),
+        }),
+      'Auto-pilot preferences saved',
+    );
+  }
+
+  const quickCommands = [
+    'Check my channel analytics and suggest what to post next',
+    'Publish or schedule my ready video based on analytics',
+    'Find today’s top stories and start 2 voiceover videos',
+    'Update my channel tone for higher watch time & queue 1 video',
+  ];
+
+  if (!channels.length) {
+    return (
+      <section className="panel">
+        <Empty
+          icon={Bot}
+          title="Add a channel before talking to your AI Manager"
+          body="Create your YouTube or Instagram profile first so your AI Manager knows which channel to manage."
+          actionLabel="Go to Channels"
+          action={onOpenChannels}
+        />
+      </section>
+    );
+  }
+
   return (
-    <div className="empty">
-      <div className="empty-icon">
-        <Icon size={19} />
+    <div className="chat-layout">
+      <section className="chat-panel">
+        <div className="chat-toolbar">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <select
+              value={selectedChannelId}
+              onChange={(e) => setSelectedChannelId(e.target.value)}
+              style={{ width: 'auto', minWidth: 210 }}
+            >
+              {channels.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name} ({c.platform === 'youtube' ? 'YouTube' : 'Instagram'})
+                </option>
+              ))}
+            </select>
+            <label className="checkbox-row">
+              <input type="checkbox" checked={speakReply} onChange={(e) => setSpeakReply(e.target.checked)} />
+              <span>Voice replies</span>
+            </label>
+            <label
+              className="checkbox-row"
+              title="Lets the AI Manager upload or schedule ready videos directly when Test Mode is turned off"
+            >
+              <input
+                type="checkbox"
+                checked={allowLivePublish}
+                onChange={(e) => setAllowLivePublish(e.target.checked)}
+              />
+              <span>Allow AI live upload</span>
+            </label>
+          </div>
+          <button
+            type="button"
+            className="button secondary sm"
+            disabled={loadingChat || sending || messages.length === 0}
+            onClick={clearChatHistory}
+          >
+            Clear Chat
+          </button>
+        </div>
+
+        <div className="chat-stream">
+          {loadingChat ? (
+            <div className="loading">
+              <LoaderCircle size={18} className="spin" /> Loading conversation…
+            </div>
+          ) : messages.length === 0 ? (
+            <div className="empty" style={{ margin: 'auto' }}>
+              <div className="empty-icon">
+                <MessageSquare size={20} />
+              </div>
+              <b>Hi! I’m {selectedChannel?.name}’s AI Manager</b>
+              <p>
+                Ask me by typing or pressing Talk below. I can find trending topics, create scripts with voiceover &amp; subtitles, inspect live analytics, and schedule or upload videos.
+              </p>
+            </div>
+          ) : (
+            messages.map((m, idx) => (
+              <div key={m.id || idx} className={`chat-msg ${m.role === 'user' ? 'user' : 'agent'}`}>
+                <div className="chat-msg-meta">
+                  <b>{m.role === 'user' ? 'You' : 'AI Manager'}</b>
+                  <span>{m.created_at ? new Date(m.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}</span>
+                </div>
+                <div style={{ whiteSpace: 'pre-wrap' }}>{m.text}</div>
+
+                {m.actions?.length > 0 && (
+                  <div className="chat-actions-done">
+                    <b>Completed:</b>
+                    {m.actions.map((a, aIdx) => (
+                      <span key={aIdx}>• {a}</span>
+                    ))}
+                  </div>
+                )}
+
+                {m.role === 'agent' && (
+                  <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginTop: 2 }}>
+                    <button
+                      type="button"
+                      className="text-button"
+                      onClick={() => playAgentAudio(m)}
+                    >
+                      <Volume2 size={14} /> Listen
+                    </button>
+                    {m.actions?.some((x) => x.toLowerCase().includes('draft') || x.toLowerCase().includes('render')) && (
+                      <button type="button" className="text-button" onClick={onOpenCampaigns}>
+                        View on Campaigns <ArrowUpRight size={13} />
+                      </button>
+                    )}
+                    {m.actions?.some((x) => x.toLowerCase().includes('publish') || x.toLowerCase().includes('schedul')) && (
+                      <button type="button" className="text-button" onClick={onOpenUpload}>
+                        Open Upload Queue <ArrowUpRight size={13} />
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            ))
+          )}
+
+          {(sending || isTranscribing) && (
+            <div className="chat-msg agent">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <LoaderCircle size={15} className="spin" />
+                <span>{isTranscribing ? 'Listening to your voice message…' : 'Working on your channel…'}</span>
+              </div>
+            </div>
+          )}
+          <div ref={chatEndRef} />
+        </div>
+
+        <form
+          className="chat-composer"
+          onSubmit={(e) => {
+            e.preventDefault();
+            sendChatMessage();
+          }}
+        >
+          <div className="chat-quick-prompts">
+            {quickCommands.map((cmd) => (
+              <button
+                key={cmd}
+                type="button"
+                className="quick-prompt-btn"
+                disabled={sending || isTranscribing}
+                onClick={() => sendChatMessage(cmd)}
+              >
+                {cmd}
+              </button>
+            ))}
+          </div>
+
+          <div className="chat-input-row">
+            <button
+              type="button"
+              className={`mic-btn ${isRecording ? 'recording' : ''}`}
+              disabled={sending || isTranscribing}
+              onClick={toggleVoiceRecording}
+            >
+              {isRecording ? (
+                <>
+                  <Square size={14} /> Stop ({formatDurationClock(recSeconds)})
+                </>
+              ) : (
+                <>
+                  <Mic size={15} /> Talk
+                </>
+              )}
+            </button>
+            <input
+              type="text"
+              value={inputText}
+              disabled={sending || isTranscribing}
+              onChange={(e) => setInputText(e.target.value)}
+              placeholder={`Message ${selectedChannel?.name}’s AI Manager…`}
+            />
+            <button
+              type="submit"
+              className="button primary"
+              disabled={!inputText.trim() || sending || isTranscribing}
+            >
+              <Send size={15} /> Send
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <div style={{ display: 'grid', gap: 16 }}>
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <h2>Channel Status &amp; Analytics</h2>
+              <p>Live snapshot used when publishing by performance.</p>
+            </div>
+            <button
+              type="button"
+              className="button secondary sm"
+              disabled={loadingAnalytics || !selectedChannelId}
+              onClick={fetchChannelAnalyticsPanel}
+            >
+              <BarChart3 size={14} /> {loadingAnalytics ? 'Loading…' : 'Check Analytics'}
+            </button>
+          </div>
+
+          {selectedChannel && (
+            <div className="checklist" style={{ marginTop: 12 }}>
+              <div className="checklist-item">
+                <span>Platform Connection</span>
+                <span className={`status-text ${selectedChannel.connected ? 'ok' : 'warn'}`}>
+                  {selectedChannel.connected ? `Connected (${selectedChannel.account_label || 'OAuth'})` : 'Not connected'}
+                </span>
+              </div>
+              <div className="checklist-item">
+                <span>Upload Safety Mode</span>
+                <button
+                  type="button"
+                  className="button secondary sm"
+                  disabled={busy}
+                  onClick={() =>
+                    act(
+                      () =>
+                        api('/settings', {
+                          method: 'PATCH',
+                          body: JSON.stringify({ simulation_mode: !settings.simulation_mode }),
+                        }),
+                      settings.simulation_mode ? 'Live uploads enabled' : 'Test mode enabled',
+                    )
+                  }
+                >
+                  {settings.simulation_mode ? 'Test Mode ON (Switch to Live)' : 'Live Upload ON'}
+                </button>
+              </div>
+              <div className="checklist-item">
+                <span>AI Voiceover</span>
+                <span className="status-text info">
+                  {settings.tts_provider === 'gemini' ? `Active (${settings.tts_voice || 'Kore'})` : 'Off'}
+                </span>
+              </div>
+            </div>
+          )}
+
+          {liveAnalytics?.unavailable_reason && (
+            <div className="callout" style={{ marginTop: 12 }}>
+              <AlertTriangle size={15} />
+              <span>{liveAnalytics.unavailable_reason}</span>
+            </div>
+          )}
+
+          {liveAnalytics?.metrics && (
+            <div className="analytics-grid">
+              {Object.entries(liveAnalytics.metrics)
+                .filter(([k]) => k !== 'note')
+                .slice(0, 6)
+                .map(([k, v]) => (
+                  <div className="analytics-tile" key={k}>
+                    <small>{k.replaceAll('_', ' ')}</small>
+                    <b>{v ?? '—'}</b>
+                  </div>
+                ))}
+            </div>
+          )}
+        </section>
+
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <h2>Background Auto-Pilot</h2>
+              <p>Optional rules when your manager works in the background.</p>
+            </div>
+          </div>
+
+          <form className="checklist" style={{ marginTop: 12 }} onSubmit={saveAutoPilotPolicy}>
+            <label className="checkbox-row">
+              <input type="checkbox" checked={agentEnabled} onChange={(e) => setAgentEnabled(e.target.checked)} />
+              <span>Auto-create videos when fewer than 3 are ready</span>
+            </label>
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={agentAutoApprove}
+                onChange={(e) => setAgentAutoApprove(e.target.checked)}
+              />
+              <span>Auto-approve scripts backed by verified stories</span>
+            </label>
+            <label>
+              Channel focus instruction
+              <input
+                value={agentGoal}
+                maxLength={400}
+                onChange={(e) => setAgentGoal(e.target.value)}
+                placeholder="e.g. Share clear 35s practical tips for beginners"
+              />
+            </label>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button type="submit" className="button secondary" disabled={busy}>
+                Save Preferences
+              </button>
+              <button
+                type="button"
+                className="button primary"
+                disabled={busy}
+                onClick={() =>
+                  act(
+                    () =>
+                      api('/agent/run', {
+                        method: 'POST',
+                        body: JSON.stringify({
+                          channel_id: Number(selectedChannelId),
+                          goal: agentGoal.trim() || undefined,
+                          allow_auto_approve: agentAutoApprove,
+                        }),
+                      }),
+                    'AI Manager ran a full channel check',
+                  )
+                }
+              >
+                <Sparkles size={14} /> Run One Cycle
+              </button>
+            </div>
+          </form>
+
+          {agentRuns.filter((r) => String(r.channel_id) === selectedChannelId).length > 0 && (
+            <div style={{ marginTop: 14, display: 'grid', gap: 8 }}>
+              <div className="meta-line">
+                <b>Recent Background Cycles</b>
+              </div>
+              {agentRuns
+                .filter((r) => String(r.channel_id) === selectedChannelId)
+                .slice(0, 3)
+                .map((run) => (
+                  <div className="checklist-item" key={run.id} style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 4 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%', gap: 8 }}>
+                      <b>{new Date(run.created_at).toLocaleString()}</b>
+                      <span className={`status-text ${run.status === 'completed' ? 'ok' : run.status === 'failed' ? 'err' : 'info'}`}>
+                        {run.status}
+                      </span>
+                    </div>
+                    {run.summary && <div className="meta-line">{run.summary}</div>}
+                    {run.error && <div className="meta-line" style={{ color: 'var(--err-text)' }}>{run.error}</div>}
+                  </div>
+                ))}
+            </div>
+          )}
+        </section>
       </div>
-      <b>{title}</b>
-      <p>{body}</p>
-      {action && (
-        <button className="text-button" onClick={action}>
-          Open module <ArrowUpRight size={14} />
-        </button>
-      )}
     </div>
   );
 }
 
-function ChannelManager({ channels, niches, settings, act, busy, setError, setNotice, load, syncStateRef }) {
+/* ============================================================================
+   3. CHANNELS & INSIGHTS (YOUR CHANNELS + ANALYTICS & TOPIC DISCOVERY)
+   ============================================================================ */
+
+function ChannelsAndInsightsPage({
+  subtab,
+  setSubtab,
+  channels,
+  niches,
+  trends,
+  settings,
+  act,
+  busy,
+  setError,
+  setNotice,
+  load,
+  syncStateRef,
+  onDraftFromTrend,
+  onCampaignQueued,
+}) {
+  return (
+    <>
+      <div className="subtabs">
+        <button
+          type="button"
+          className={`subtab ${subtab === 'channels' ? 'active' : ''}`}
+          onClick={() => setSubtab('channels')}
+        >
+          Your Channels ({channels.length})
+        </button>
+        <button
+          type="button"
+          className={`subtab ${subtab === 'insights' ? 'active' : ''}`}
+          onClick={() => setSubtab('insights')}
+        >
+          Analytics &amp; Topic Ideas
+        </button>
+      </div>
+
+      {subtab === 'channels' ? (
+        <ChannelManagerSection
+          channels={channels}
+          niches={niches}
+          settings={settings}
+          act={act}
+          busy={busy}
+          setError={setError}
+          setNotice={setNotice}
+          load={load}
+          syncStateRef={syncStateRef}
+        />
+      ) : (
+        <div style={{ display: 'grid', gap: 18 }}>
+          <AnalyticsSection channels={channels} />
+          <TopicDiscoverySection
+            trends={trends}
+            niches={niches}
+            channels={channels}
+            act={act}
+            busy={busy}
+            setNotice={setNotice}
+            onDraftFromTrend={onDraftFromTrend}
+            onCampaignQueued={onCampaignQueued}
+          />
+        </div>
+      )}
+    </>
+  );
+}
+
+function ChannelManagerSection({ channels, niches, settings, act, busy, setError, setNotice, load, syncStateRef }) {
   const [name, setName] = useState('');
   const [platform, setPlatform] = useState('youtube');
   const [niche, setNiche] = useState('');
@@ -1150,10 +2236,10 @@ function ChannelManager({ channels, niches, settings, act, busy, setError, setNo
         return;
       }
       if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
-        setNotice(event.data.message || 'OAuth account connected');
+        setNotice(event.data.message || 'Channel connected');
         load();
       } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
-        setError(event.data.message || 'OAuth authorization failed');
+        setError(event.data.message || 'Channel connection failed');
       }
     };
     window.addEventListener('message', onMessage);
@@ -1179,7 +2265,7 @@ function ChannelManager({ channels, niches, settings, act, busy, setError, setNo
             posts_per_day: Number(postsPerDay),
           }),
         }),
-      'Channel profile added',
+      'Channel added',
     );
     setName('');
     setContentBrief('');
@@ -1192,7 +2278,7 @@ function ChannelManager({ channels, niches, settings, act, busy, setError, setNo
       const data = await api(`/oauth/${channel.platform}/start?channel_id=${channel.id}&origin=${origin}`);
       const popup = window.open(data.auth_url, `${channel.platform}_oauth`, 'width=600,height=720');
       if (!popup) {
-        setError('Browser blocked the OAuth popup window. Allow popups for this site and try again.');
+        setError('Your browser blocked the sign-in popup window. Allow popups for this site and try again.');
       }
     } catch (err) {
       setError(err.message);
@@ -1202,10 +2288,7 @@ function ChannelManager({ channels, niches, settings, act, busy, setError, setNo
   function copyUri(uri, label) {
     if (!uri) return;
     navigator.clipboard?.writeText(uri).then(
-      () => {
-        setNotice(`${label} copied to clipboard`);
-        setTimeout(() => setNotice(''), 2500);
-      },
+      () => setNotice(`${label} copied`),
       () => setError(`Copy manually: ${uri}`),
     );
   }
@@ -1214,57 +2297,12 @@ function ChannelManager({ channels, niches, settings, act, busy, setError, setNo
   const metaRedirectUri = settings.meta_redirect_uri || `${window.location.origin}/api/oauth/instagram/callback`;
 
   return (
-    <>
-      <div className="callout" style={{ marginBottom: 14 }}>
-        <AlertTriangle size={16} />
-        <span>
-          OAuth only — never enter YouTube or Instagram passwords. Instagram Reel publishing requires an eligible{' '}
-          <b>Professional (Creator or Business)</b> Instagram account and approved Meta permissions (
-          <code>instagram_business_basic</code>, <code>instagram_business_content_publishing</code>).
-        </span>
-      </div>
-
-      {settings.legacy_redirect_uri_ignored && (
-        <div className="error-banner" style={{ marginBottom: 14 }}>
-          <AlertTriangle size={16} />
-          <span>
-            Ignored a legacy port <code>:8000</code> redirect URI in your environment configuration and switched to your active origin below. Remove any old <code>:8000</code> value from <code>GOOGLE_REDIRECT_URI</code> / <code>META_REDIRECT_URI</code> in Secrets or <code>.env</code>.
-          </span>
-        </div>
-      )}
-
-      <div className="panel" style={{ marginBottom: 16 }}>
+    <div style={{ display: 'grid', gap: 16 }}>
+      <form className="panel" onSubmit={submit}>
         <div className="panel-header">
           <div>
-            <h2>Authorized OAuth Redirect URIs (Register Exact Match)</h2>
-            <p>Add these exact callback URLs in Google Cloud Console and Meta Developer Console to prevent Error 400 redirect_uri_mismatch.</p>
-          </div>
-        </div>
-        <div className="checklist" style={{ marginTop: 10 }}>
-          <div className="checklist-item" style={{ gap: 10, flexWrap: 'wrap' }}>
-            <span>
-              <b>YouTube Callback:</b> <code>{youtubeRedirectUri}</code>
-            </span>
-            <button type="button" className="button secondary" onClick={() => copyUri(youtubeRedirectUri, 'YouTube redirect URI')}>
-              <Copy size={13} /> Copy URI
-            </button>
-          </div>
-          <div className="checklist-item" style={{ gap: 10, flexWrap: 'wrap' }}>
-            <span>
-              <b>Instagram Callback:</b> <code>{metaRedirectUri}</code>
-            </span>
-            <button type="button" className="button secondary" onClick={() => copyUri(metaRedirectUri, 'Instagram redirect URI')}>
-              <Copy size={13} /> Copy URI
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <form className="panel form-panel" onSubmit={submit}>
-        <div className="form-title">
-          <div>
-            <h2>Add a channel profile</h2>
-            <p>Each profile isolates niche, language, timezone window, and OAuth credentials.</p>
+            <h2>Add a New Channel</h2>
+            <p>Each channel keeps its own topic focus, language, posting schedule, and platform sign-in.</p>
           </div>
         </div>
         <div className="form-grid">
@@ -1280,12 +2318,11 @@ function ChannelManager({ channels, niches, settings, act, busy, setError, setNo
             </select>
           </label>
           <label>
-            Niche
+            Topic category
             <select value={niche} onChange={(e) => setNiche(e.target.value)}>
               {niches.map((n) => (
                 <option key={n.id} value={n.id}>
                   {n.name}
-                  {n.sensitivity === 'high' ? ' · stronger review' : ''}
                 </option>
               ))}
             </select>
@@ -1299,17 +2336,9 @@ function ChannelManager({ channels, niches, settings, act, busy, setError, setNo
             </select>
           </label>
           <label>
-            Content kind (format)
+            Video style
             <select value={contentKind} onChange={(e) => setContentKind(e.target.value)}>
-              {[
-                'Educational Explainer',
-                'News Breakdown',
-                'Top Tips / Listicle',
-                'Myth vs Fact',
-                'Storytelling',
-                'Tutorial / How-To',
-                'Product & Tool Spotlight',
-              ].map((k) => (
+              {CONTENT_KINDS.map((k) => (
                 <option key={k} value={k}>
                   {k}
                 </option>
@@ -1317,11 +2346,11 @@ function ChannelManager({ channels, niches, settings, act, busy, setError, setNo
             </select>
           </label>
           <label>
-            Content focus / brief
+            What should this channel talk about?
             <input
               value={contentBrief}
               onChange={(e) => setContentBrief(e.target.value)}
-              placeholder="e.g. Daily AI tools for solo creators"
+              placeholder="e.g. Simple AI tips for everyday creators"
             />
           </label>
           <label>
@@ -1329,125 +2358,227 @@ function ChannelManager({ channels, niches, settings, act, busy, setError, setNo
             <input value={timezone} onChange={(e) => setTimezone(e.target.value)} placeholder="Asia/Kolkata" />
           </label>
           <label>
-            Publishing window & daily limit
-            <div style={{ display: 'flex', gap: 6 }}>
+            Daily posting hours &amp; max videos/day
+            <div style={{ display: 'flex', gap: 8 }}>
               <input type="time" value={windowStart} onChange={(e) => setWindowStart(e.target.value)} />
               <input type="time" value={windowEnd} onChange={(e) => setWindowEnd(e.target.value)} />
-              <input type="number" min={1} max={20} value={postsPerDay} onChange={(e) => setPostsPerDay(e.target.value)} style={{ width: 65 }} />
+              <input
+                type="number"
+                min={1}
+                max={20}
+                value={postsPerDay}
+                onChange={(e) => setPostsPerDay(e.target.value)}
+                style={{ width: 78 }}
+              />
             </div>
           </label>
         </div>
         <div className="form-bottom">
-          <span>
-            Google OAuth: {settings.google_oauth_configured ? 'Configured' : 'Missing client creds'} · Meta OAuth:{' '}
-            {settings.meta_oauth_configured ? 'Configured' : 'Missing app creds'}
-          </span>
-          <button className="button primary" disabled={busy || !name || !niche}>
-            <Plus size={15} /> Add profile
+          <span className="muted">Connect safely via official OAuth — passwords are never stored.</span>
+          <button type="submit" className="button primary" disabled={busy || !name || !niche}>
+            <Plus size={15} /> Add Channel
           </button>
         </div>
       </form>
 
-      <div className="channels-grid">
-        {channels.map((c) => {
-          const oauthConfigured =
-            c.platform === 'youtube' ? settings.google_oauth_configured : settings.meta_oauth_configured;
-          return (
-            <article className="channel-card" key={c.id}>
-              <div className="channel-card-top">
-                <div className={`channel-logo large ${c.platform}`}>{c.platform === 'youtube' ? '▶' : '◎'}</div>
-                <span className={`badge ${c.connected ? 'active' : 'paused'}`}>
-                  {c.connected ? `Connected · ${c.account_label || c.account_id}` : 'Not connected'}
-                </span>
-              </div>
-              <div className="channel-card-name">
-                <h3>{c.name}</h3>
-              </div>
-              <div className="channel-platform">
-                {c.platform} · {niches.find((n) => n.id === c.niche_id)?.name || 'Custom'} · {c.language}
-              </div>
+      {channels.length > 0 && (
+        <div className="channels-grid">
+          {channels.map((c) => {
+            const oauthConfigured =
+              c.platform === 'youtube' ? settings.google_oauth_configured : settings.meta_oauth_configured;
+            return (
+              <article className="channel-card" key={c.id}>
+                <div className="channel-card-top">
+                  <div className={`channel-logo ${c.platform}`}>{c.platform === 'youtube' ? '▶' : '◎'}</div>
+                  <span className={`status-text ${c.connected ? 'ok' : 'warn'}`}>
+                    {c.connected ? `Connected · ${c.account_label || c.account_id}` : 'Not connected'}
+                  </span>
+                </div>
+                <div>
+                  <h3>{c.name}</h3>
+                  <div className="meta-line">
+                    {c.platform === 'youtube' ? 'YouTube' : 'Instagram'} ·{' '}
+                    {niches.find((n) => n.id === c.niche_id)?.name || 'General'} · {c.language}
+                  </div>
+                  {c.content_kind && <div className="meta-line">Style: {c.content_kind}</div>}
+                </div>
 
-              <div className="meta-chips">
-                {c.content_kind && <span className="meta-chip">{c.content_kind}</span>}
-                {c.account_type && <span className="meta-chip">{c.account_type}</span>}
-                {c.last_refreshed_at && (
-                  <span className="meta-chip">Refreshed {new Date(c.last_refreshed_at).toLocaleDateString()}</span>
+                {c.last_error && (
+                  <div className="error-banner" style={{ margin: 0 }}>
+                    <AlertTriangle size={14} />
+                    <span>{c.last_error}</span>
+                  </div>
                 )}
-                {c.granted_scopes && <span className="meta-chip ok">Scopes granted</span>}
-                {!oauthConfigured && <span className="meta-chip warn">Server OAuth creds missing</span>}
-              </div>
 
-              {c.last_error && (
-                <div className="error-banner" style={{ marginTop: 8 }}>
-                  <AlertTriangle size={14} />
-                  <span>{c.last_error}</span>
+                <div className="channel-kpis">
+                  <div>
+                    <small>Posting Hours</small>
+                    <b>
+                      {c.publish_window_start}–{c.publish_window_end}
+                    </b>
+                  </div>
+                  <div>
+                    <small>Daily Limit</small>
+                    <b>{c.posts_per_day}/day</b>
+                  </div>
+                  <div>
+                    <small>Timezone</small>
+                    <b>{c.timezone}</b>
+                  </div>
                 </div>
-              )}
 
-              <div className="channel-divider" />
-              <div className="channel-kpis">
-                <div>
-                  <small>WINDOW</small>
-                  <b>
-                    {c.publish_window_start}–{c.publish_window_end}
-                  </b>
-                </div>
-                <div>
-                  <small>QUOTA</small>
-                  <b>{c.posts_per_day}/day</b>
-                </div>
-                <div>
-                  <small>TIMEZONE</small>
-                  <b>{c.timezone}</b>
-                </div>
-              </div>
-
-              <div className="draft-actions" style={{ marginTop: 12 }}>
-                <button
-                  type="button"
-                  className="button primary"
-                  disabled={busy || !oauthConfigured}
-                  onClick={() => startOAuthPopup(c)}
-                  title={!oauthConfigured ? 'Configure OAuth credentials in server environment first' : ''}
-                >
-                  {c.connected ? 'Reconnect OAuth' : 'Connect via OAuth'}
-                </button>
-                {c.connected && (
+                <div className="draft-actions">
                   <button
                     type="button"
-                    className="button secondary"
-                    disabled={busy}
-                    onClick={() => act(() => api(`/oauth/${c.id}/disconnect`, { method: 'POST' }), `${c.name} disconnected`)}
+                    className="button primary sm"
+                    disabled={busy || !oauthConfigured}
+                    onClick={() => startOAuthPopup(c)}
+                    title={!oauthConfigured ? 'OAuth app credentials are not configured on the server yet' : ''}
                   >
-                    Disconnect
+                    {c.connected ? 'Reconnect' : 'Connect Account'}
                   </button>
-                )}
-                <button
-                  type="button"
-                  className="delete-link"
-                  disabled={busy}
-                  onClick={() =>
-                    act(async () => {
-                      const res = await api(`/channels/${c.id}`, { method: 'DELETE' });
-                      if (res?.cloud_id) {
-                        await deleteChannelFromFirestore(res.cloud_id, res.cascade_cloud_ids, syncStateRef?.current);
-                      }
-                      return res;
-                    }, 'Channel deleted')
-                  }
-                >
-                  Delete
-                </button>
-              </div>
-            </article>
-          );
-        })}
-      </div>
-    </>
+                  {c.connected && (
+                    <button
+                      type="button"
+                      className="button secondary sm"
+                      disabled={busy}
+                      onClick={() => act(() => api(`/oauth/${c.id}/disconnect`, { method: 'POST' }), `${c.name} disconnected`)}
+                    >
+                      Disconnect
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="delete-link"
+                    disabled={busy}
+                    onClick={() =>
+                      act(async () => {
+                        const res = await api(`/channels/${c.id}`, { method: 'DELETE' });
+                        if (res?.cloud_id) {
+                          await deleteChannelFromFirestore(res.cloud_id, res.cascade_cloud_ids, syncStateRef?.current);
+                        }
+                        return res;
+                      }, 'Channel deleted')
+                    }
+                  >
+                    Delete
+                  </button>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
+
+      <details className="panel">
+        <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
+          Developer Setup: Authorized OAuth Redirect URLs (click to view/copy)
+        </summary>
+        <div className="checklist" style={{ marginTop: 12 }}>
+          <div className="checklist-item">
+            <span>
+              <b>YouTube Callback:</b> <code>{youtubeRedirectUri}</code>
+            </span>
+            <button type="button" className="button secondary sm" onClick={() => copyUri(youtubeRedirectUri, 'YouTube redirect URL')}>
+              <Copy size={13} /> Copy
+            </button>
+          </div>
+          <div className="checklist-item">
+            <span>
+              <b>Instagram Callback:</b> <code>{metaRedirectUri}</code>
+            </span>
+            <button type="button" className="button secondary sm" onClick={() => copyUri(metaRedirectUri, 'Instagram redirect URL')}>
+              <Copy size={13} /> Copy
+            </button>
+          </div>
+        </div>
+      </details>
+    </div>
   );
 }
 
-function TrendManager({ trends, niches, channels, act, busy, setNotice, onDraftFromTrend, onBatchQueued }) {
+function AnalyticsSection({ channels }) {
+  const [selectedId, setSelectedId] = useState('');
+  const [days, setDays] = useState(28);
+  const [report, setReport] = useState(null);
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (channels.length && !selectedId) setSelectedId(String(channels[0].id));
+  }, [channels, selectedId]);
+
+  async function fetchReport() {
+    if (!selectedId) return;
+    setLoading(true);
+    try {
+      const data = await api(`/analytics/${selectedId}?days=${days}`);
+      setReport(data);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <section className="panel">
+      <div className="panel-header">
+        <div>
+          <h2>Channel Performance</h2>
+          <p>Real metrics pulled directly from your connected YouTube or Instagram account.</p>
+        </div>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <select value={selectedId} onChange={(e) => setSelectedId(e.target.value)} style={{ width: 'auto', minWidth: 180 }}>
+            <option value="">Choose channel</option>
+            {channels.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name} ({c.platform})
+              </option>
+            ))}
+          </select>
+          <select value={days} onChange={(e) => setDays(Number(e.target.value))} style={{ width: 'auto' }}>
+            <option value={7}>Last 7 days</option>
+            <option value={28}>Last 28 days</option>
+            <option value={90}>Last 90 days</option>
+          </select>
+          <button type="button" className="button primary" disabled={!selectedId || loading} onClick={fetchReport}>
+            <RefreshCw size={14} className={loading ? 'spin' : ''} /> Load Analytics
+          </button>
+        </div>
+      </div>
+
+      {report ? (
+        <div style={{ marginTop: 12 }}>
+          <div className="meta-line">
+            Source: {report.metric_source} · Range: {report.time_range} · Updated: {new Date(report.fetched_at).toLocaleString()}
+          </div>
+          {report.unavailable_reason && (
+            <div className="callout" style={{ marginTop: 10 }}>
+              <AlertTriangle size={15} />
+              <span>{report.unavailable_reason}</span>
+            </div>
+          )}
+          {report.metrics && (
+            <div className="analytics-grid">
+              {Object.entries(report.metrics).map(([k, v]) => (
+                <div className="analytics-tile" key={k}>
+                  <small>{k.replaceAll('_', ' ')}</small>
+                  <b>{v ?? '—'}</b>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : (
+        <Empty
+          icon={BarChart3}
+          title="Check how your channel is performing"
+          body="Select a connected channel and click Load Analytics to see views, watch time, and engagement."
+        />
+      )}
+    </section>
+  );
+}
+
+function TopicDiscoverySection({ trends, niches, channels, act, busy, setNotice, onDraftFromTrend, onCampaignQueued }) {
   const [niche, setNiche] = useState('');
   const [topicQuery, setTopicQuery] = useState('');
   const [feedUrl, setFeedUrl] = useState('');
@@ -1456,7 +2587,6 @@ function TrendManager({ trends, niches, channels, act, busy, setNotice, onDraftF
   const [selectedIds, setSelectedIds] = useState([]);
   const [showBatchForm, setShowBatchForm] = useState(false);
 
-  // Relevant production questions when turning approved sources into batch videos
   const [batchChannelId, setBatchChannelId] = useState('');
   const [batchKind, setBatchKind] = useState('News Breakdown');
   const [batchAudience, setBatchAudience] = useState('Everyday curious viewers & beginners');
@@ -1506,7 +2636,7 @@ function TrendManager({ trends, niches, channels, act, busy, setNotice, onDraftF
         method: 'POST',
         body: JSON.stringify({ trend_ids: selectedIds, review_status: reviewStatus }),
       });
-      setNotice(`Marked ${res.updated} selected source(s) as ${reviewStatus}.`);
+      setNotice(`Marked ${res.updated} story idea(s) as ${reviewStatus}.`);
       if (reviewStatus === 'approved') {
         setShowBatchForm(true);
       }
@@ -1532,106 +2662,90 @@ function TrendManager({ trends, niches, channels, act, busy, setNotice, onDraftF
       });
       setShowBatchForm(false);
       setSelectedIds([]);
-      setNotice(
-        `Queued ${res.total_planned} batch video(s) across ${res.waves.length} rolling ${res.rolling_window_days}-day wave(s). Wave 1 scripts generate first, then videos render automatically.`,
-      );
+      setNotice(`Launched campaign with ${res.total_planned} videos across ${res.waves.length} wave(s).`);
       return res;
     });
     if (queued?.batch_id) {
-      onBatchQueued?.(queued.batch_id);
+      onCampaignQueued?.(queued.batch_id);
     }
   }
 
   return (
-    <>
-      <section className="panel trend-tools" style={{ flexWrap: 'wrap', gap: 12 }}>
+    <section className="panel">
+      <div className="panel-header">
         <div>
-          <h2>Source-linked discovery &amp; batch review</h2>
-          <p>Fetches live RSS &amp; Google News sources. Select one or many sources to approve and build a rolling 3-day video batch.</p>
+          <h2>Find Trending Stories</h2>
+          <p>Fetch verified news &amp; RSS articles, check the ones you like, and turn them into a rolling video campaign.</p>
         </div>
-        <div className="trend-controls" style={{ flexWrap: 'wrap' }}>
+      </div>
+
+      <div className="form-grid" style={{ gridTemplateColumns: '1fr 1fr 1fr auto', alignItems: 'end' }}>
+        <label>
+          Topic category
           <select value={niche} onChange={(e) => setNiche(e.target.value)}>
-            <option value="">Choose niche</option>
+            <option value="">Choose category</option>
             {niches.map((n) => (
               <option key={n.id} value={n.id}>
                 {n.name}
               </option>
             ))}
           </select>
+        </label>
+        <label>
+          Optional search angle
           <input
             value={topicQuery}
             onChange={(e) => setTopicQuery(e.target.value)}
-            placeholder="Optional topic angle (e.g. AI agents)"
-            style={{ height: 34, border: '1px solid #2b2e39', background: '#0d0f15', borderRadius: 6, padding: '0 10px', color: '#e6e8f0', minWidth: 190 }}
+            placeholder="e.g. AI tools for small business"
           />
+        </label>
+        <label>
+          Optional RSS link
           <input
             value={feedUrl}
             onChange={(e) => setFeedUrl(e.target.value)}
-            placeholder="Optional custom RSS/Atom HTTPS URL"
-            style={{ height: 34, border: '1px solid #2b2e39', background: '#0d0f15', borderRadius: 6, padding: '0 10px', color: '#e6e8f0', minWidth: 210 }}
+            placeholder="https://example.com/feed.xml"
           />
-          <button
-            className="button primary"
-            disabled={!niche || busy}
-            onClick={() =>
-              act(async () => {
-                const res = await api(`/trends/discover/${niche}`, {
-                  method: 'POST',
-                  body: JSON.stringify({
-                    feed_url: feedUrl.trim() || undefined,
-                    topic_query: topicQuery.trim() || undefined,
-                  }),
-                });
-                if (res.discovered === 0 && res.errors?.length) {
-                  throw new Error(res.errors.join(' | '));
-                }
-                if (res.errors?.length) {
-                  setNotice(`Discovered ${res.discovered} source(s). Feed note: ${res.errors[0]}`);
-                }
-              }, 'Sources refreshed')
-            }
-          >
-            <RefreshCw size={15} /> Refresh Sources
-          </button>
-          <button
-            className="button secondary"
-            disabled={busy || trends.filter((t) => t.review_status === 'pending' && t.verified).length === 0}
-            onClick={() =>
-              act(
-                () =>
-                  api('/trends/approve-batch', {
-                    method: 'POST',
-                    body: JSON.stringify({ niche_id: niche ? Number(niche) : null }),
-                  }),
-                'Verified sources approved',
-              )
-            }
-          >
-            <CheckCircle2 size={14} /> Approve Verified
-          </button>
-        </div>
-      </section>
+        </label>
+        <button
+          type="button"
+          className="button primary"
+          disabled={!niche || busy}
+          onClick={() =>
+            act(async () => {
+              const res = await api(`/trends/discover/${niche}`, {
+                method: 'POST',
+                body: JSON.stringify({
+                  feed_url: feedUrl.trim() || undefined,
+                  topic_query: topicQuery.trim() || undefined,
+                }),
+              });
+              if (res.discovered === 0 && res.errors?.length) {
+                throw new Error(res.errors.join(' | '));
+              }
+            }, 'Found fresh story ideas')
+          }
+        >
+          <RefreshCw size={15} /> Find Stories
+        </button>
+      </div>
 
-      <div className="section-toolbar" style={{ gap: 10, flexWrap: 'wrap' }}>
+      <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', marginBottom: 14 }}>
         <input
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search title, publisher, summary…"
-          style={{ height: 34, border: '1px solid #2b2e39', background: '#0d0f15', borderRadius: 6, padding: '0 10px', color: '#e6e8f0', minWidth: 220 }}
+          placeholder="Filter stories…"
+          style={{ width: 220 }}
         />
-        <select
-          value={statusFilter}
-          onChange={(e) => setStatusFilter(e.target.value)}
-          style={{ height: 34, border: '1px solid #2b2e39', background: '#0d0f15', borderRadius: 6, padding: '0 10px', color: '#e6e8f0' }}
-        >
-          <option value="all">All review statuses</option>
-          <option value="pending">Pending review</option>
+        <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} style={{ width: 'auto' }}>
+          <option value="all">All stories</option>
+          <option value="pending">Waiting review</option>
           <option value="approved">Approved</option>
-          <option value="rejected">Rejected</option>
+          <option value="rejected">Skipped</option>
         </select>
         <button
           type="button"
-          className="button secondary"
+          className="button secondary sm"
           disabled={filtered.length === 0}
           onClick={() => setSelectedIds(filtered.slice(0, 30).map((t) => t.id))}
         >
@@ -1639,18 +2753,18 @@ function TrendManager({ trends, niches, channels, act, busy, setNotice, onDraftF
         </button>
         {selectedIds.length > 0 && (
           <>
-            <button type="button" className="button secondary" onClick={() => setSelectedIds([])}>
+            <button type="button" className="button secondary sm" onClick={() => setSelectedIds([])}>
               Clear ({selectedIds.length})
             </button>
-            <button type="button" className="button secondary" disabled={busy} onClick={() => runBatchReview('approved')}>
-              <CheckCircle2 size={14} /> Approve Selected ({selectedIds.length})
+            <button type="button" className="button secondary sm" disabled={busy} onClick={() => runBatchReview('approved')}>
+              Approve Selected ({selectedIds.length})
             </button>
-            <button type="button" className="button secondary" disabled={busy} onClick={() => runBatchReview('rejected')}>
-              <XCircle size={14} /> Reject Selected
+            <button type="button" className="button secondary sm" disabled={busy} onClick={() => runBatchReview('rejected')}>
+              Skip Selected
             </button>
             {channels.length > 0 && (
-              <button type="button" className="button primary" disabled={busy} onClick={() => setShowBatchForm((v) => !v)}>
-                <Sparkles size={14} /> Create Batch Videos ({selectedIds.length})
+              <button type="button" className="button primary sm" disabled={busy} onClick={() => setShowBatchForm((v) => !v)}>
+                <Sparkles size={14} /> Launch Campaign ({selectedIds.length})
               </button>
             )}
           </>
@@ -1658,29 +2772,26 @@ function TrendManager({ trends, niches, channels, act, busy, setNotice, onDraftF
       </div>
 
       {showBatchForm && selectedIds.length > 0 && channels.length > 0 && (
-        <form className="panel" style={{ marginBottom: 14 }} onSubmit={submitBatchFromSources}>
-          <div className="panel-header">
-            <div>
-              <h2>Batch Content Questions ({selectedIds.length} selected source{selectedIds.length === 1 ? '' : 's'})</h2>
-              <p>Answer these quick questions so AI tailors every script in the batch and generates in rolling 3-day waves.</p>
-            </div>
+        <form className="draft-detail-box" style={{ marginBottom: 16 }} onSubmit={submitBatchFromSources}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <b>Turn {selectedIds.length} Selected Story Ideas into a Campaign</b>
             <button type="button" className="delete-link" onClick={() => setShowBatchForm(false)}>
               Close
             </button>
           </div>
-          <div className="form-grid" style={{ marginTop: 10 }}>
+          <div className="form-grid" style={{ margin: '8px 0' }}>
             <label>
-              1. Which channel should receive this batch?
+              Channel
               <select value={batchChannelId} onChange={(e) => setBatchChannelId(e.target.value)} required>
                 {channels.map((c) => (
                   <option key={c.id} value={c.id}>
-                    {c.name} · {c.platform}
+                    {c.name} ({c.platform})
                   </option>
                 ))}
               </select>
             </label>
             <label>
-              2. What video style / format should AI use?
+              Video style
               <select value={batchKind} onChange={(e) => setBatchKind(e.target.value)}>
                 {CONTENT_KINDS.map((k) => (
                   <option key={k} value={k}>
@@ -1690,106 +2801,102 @@ function TrendManager({ trends, niches, channels, act, busy, setNotice, onDraftF
               </select>
             </label>
             <label>
-              3. Who is your target audience?
-              <input
-                value={batchAudience}
-                onChange={(e) => setBatchAudience(e.target.value)}
-                placeholder="e.g. Tech beginners, developers, small business owners"
-              />
+              Who is watching?
+              <input value={batchAudience} onChange={(e) => setBatchAudience(e.target.value)} />
             </label>
             <label>
-              4. What goal / Call-To-Action (CTA) at the end?
-              <input
-                value={batchCta}
-                onChange={(e) => setBatchCta(e.target.value)}
-                placeholder="e.g. Subscribe for daily breakdowns / Comment your view"
-              />
+              Ending call-to-action
+              <input value={batchCta} onChange={(e) => setBatchCta(e.target.value)} />
             </label>
             <label>
-              5. Specific angle or question to highlight?
-              <input
-                value={batchAngle}
-                onChange={(e) => setBatchAngle(e.target.value)}
-                placeholder="e.g. Focus on practical impact for solo creators"
-              />
+              Specific focus
+              <input value={batchAngle} onChange={(e) => setBatchAngle(e.target.value)} placeholder="Optional viewer question" />
             </label>
             <label>
-              6. Rolling batch window (days per wave)
+              Wave size
               <select value={batchRollingDays} onChange={(e) => setBatchRollingDays(Number(e.target.value))}>
-                <option value={3}>Upcoming 3 days per wave (refills after 2 days)</option>
-                <option value={2}>Upcoming 2 days per wave</option>
-                <option value={5}>Upcoming 5 days per wave</option>
+                <option value={3}>3 days per wave (refills after 2 days)</option>
+                <option value={2}>2 days per wave</option>
+                <option value={5}>5 days per wave</option>
               </select>
             </label>
           </div>
           <div className="form-bottom">
-            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11 }}>
+            <label className="checkbox-row">
               <input type="checkbox" checked={batchAutoRender} onChange={(e) => setBatchAutoRender(e.target.checked)} />
-              <span>Auto-render 1080×1920 MP4 videos for each generated draft</span>
+              <span>Automatically render videos with voiceover &amp; captions</span>
             </label>
             <button type="submit" className="button primary" disabled={busy}>
-              <Sparkles size={14} /> Queue {selectedIds.length} Rolling Batch Video(s)
+              <Sparkles size={14} /> Start Campaign ({selectedIds.length} Videos)
             </button>
           </div>
         </form>
       )}
 
-      <section className="panel trend-table">
-        {filtered.length ? (
-          filtered.map((t) => {
+      {filtered.length ? (
+        <div>
+          {filtered.map((t) => {
             const isSelected = selectedIds.includes(t.id);
             return (
-              <div className="trend-row" key={t.id} style={{ alignItems: 'flex-start' }}>
+              <div className="trend-row" key={t.id}>
                 <input
                   type="checkbox"
                   checked={isSelected}
                   onChange={() => toggleSelect(t.id)}
-                  aria-label={`Select ${t.source_title || t.topic}`}
-                  style={{ marginTop: 4 }}
+                  style={{ width: 16, height: 16, marginTop: 4 }}
                 />
-                <div>
-                  <b>{t.source_title || t.topic}</b>
-                  <small>{t.summary || t.verification_note}</small>
-                  <div className="meta-chips">
-                    <span className="meta-chip">{t.publisher || 'Unknown publisher'}</span>
-                    <span className={`meta-chip ${t.verified ? 'ok' : 'warn'}`}>
-                      {t.verified ? 'Verified RSS source' : 'Unverified metadata'}
-                    </span>
-                    <span className="meta-chip">
-                      Published: {t.published_at ? new Date(t.published_at).toLocaleString() : 'Unknown'}
-                    </span>
-                    <span className="meta-chip">Fetched: {new Date(t.fetched_at).toLocaleString()}</span>
-                    <span className={`meta-chip ${t.review_status === 'approved' ? 'ok' : t.review_status === 'rejected' ? 'err' : ''}`}>
-                      Review: {t.review_status}
+                <div style={{ flex: 1 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                    <b>{t.source_title || t.topic}</b>
+                    <span
+                      className={`status-text ${
+                        t.review_status === 'approved' ? 'ok' : t.review_status === 'rejected' ? 'err' : 'info'
+                      }`}
+                    >
+                      {t.review_status === 'approved'
+                        ? 'Approved'
+                        : t.review_status === 'rejected'
+                          ? 'Skipped'
+                          : 'Waiting review'}
                     </span>
                   </div>
-                  <div className="draft-actions">
+                  {(t.summary || t.verification_note) && (
+                    <div className="meta-line">{t.summary || t.verification_note}</div>
+                  )}
+                  <div className="meta-line">
+                    {t.publisher || 'Publisher'} · {t.verified ? 'Verified link' : 'Unverified'} ·{' '}
+                    {t.published_at ? new Date(t.published_at).toLocaleDateString() : 'Recent'}
+                  </div>
+                  <div className="draft-actions" style={{ marginTop: 8 }}>
                     <button
-                      className="button secondary"
+                      type="button"
+                      className="button secondary sm"
                       disabled={busy}
                       onClick={() =>
                         act(
                           () => api(`/trends/${t.id}/review`, { method: 'PATCH', body: JSON.stringify({ review_status: 'approved' }) }),
-                          'Source approved',
+                          'Story approved',
                         )
                       }
                     >
-                      Approve Source
+                      Approve
                     </button>
                     <button
-                      className="button secondary"
+                      type="button"
+                      className="button secondary sm"
                       disabled={busy}
                       onClick={() =>
                         act(
                           () => api(`/trends/${t.id}/review`, { method: 'PATCH', body: JSON.stringify({ review_status: 'rejected' }) }),
-                          'Source rejected',
+                          'Story skipped',
                         )
                       }
                     >
-                      Reject
+                      Skip
                     </button>
                     {channels.length > 0 && t.review_status !== 'rejected' && (
                       <button
+                        type="button"
                         className="text-button"
                         onClick={() =>
                           onDraftFromTrend({
@@ -1799,55 +2906,124 @@ function TrendManager({ trends, niches, channels, act, busy, setNotice, onDraftF
                           })
                         }
                       >
-                        Answer Questions &amp; Create <ArrowUpRight size={12} />
+                        Create Video from Story <ArrowUpRight size={13} />
                       </button>
                     )}
+                    <a className="source-link" href={t.source_url} target="_blank" rel="noreferrer">
+                      Read Source <ArrowUpRight size={13} />
+                    </a>
                   </div>
                 </div>
-                <a className="source-link" href={t.source_url} target="_blank" rel="noreferrer">
-                  Source <ArrowUpRight size={12} />
-                </a>
               </div>
             );
-          })
-        ) : (
-          <Empty
-            icon={FlaskConical}
-            title="No matching sources"
-            body="Choose a niche above and click Refresh Sources to fetch verified RSS & news topics."
-          />
-        )}
-      </section>
-    </>
+          })}
+        </div>
+      ) : (
+        <Empty
+          icon={FlaskConical}
+          title="No story ideas yet"
+          body="Choose a category above and click Find Stories to gather fresh verified topics."
+        />
+      )}
+    </section>
   );
 }
 
-const CONTENT_KINDS = [
-  'Educational Explainer',
-  'News Breakdown',
-  'Top Tips / Listicle',
-  'Myth vs Fact',
-  'Storytelling',
-  'Tutorial / How-To',
-  'Product & Tool Spotlight',
-];
+/* ============================================================================
+   4. VIDEO STUDIO & UPLOAD (CREATE + PLAN WAVES + REVIEW + CAPTIONS + UPLOAD)
+   ============================================================================ */
 
-function ContentAndMediaManager({
+function VideoStudioPage({
+  subtab,
+  setSubtab,
   channels,
   trends,
   drafts,
   assets,
+  jobs,
+  published,
+  dashboard,
   settings,
   firebaseUser,
   preselectedTrend,
   onClearPreselectedTrend,
-  onNavigateToQueue,
-  onOpenPublishForDraft,
+  focusedDraftId,
+  onClearFocusedDraft,
+  onCampaignStarted,
+  onOpenChannels,
   onDownloadSrt,
   act,
   busy,
   setError,
-  setNotice,
+  showToast,
+}) {
+  return (
+    <>
+      <div className="subtabs">
+        <button
+          type="button"
+          className={`subtab ${subtab === 'create' ? 'active' : ''}`}
+          onClick={() => setSubtab('create')}
+        >
+          Create &amp; Plan Campaign
+        </button>
+        <button
+          type="button"
+          className={`subtab ${subtab === 'review' ? 'active' : ''}`}
+          onClick={() => setSubtab('review')}
+        >
+          Review, Captions &amp; Upload ({drafts.length})
+        </button>
+      </div>
+
+      {subtab === 'create' ? (
+        <CreateAndPlanSection
+          channels={channels}
+          trends={trends}
+          assets={assets}
+          settings={settings}
+          preselectedTrend={preselectedTrend}
+          onClearPreselectedTrend={onClearPreselectedTrend}
+          onCampaignStarted={onCampaignStarted}
+          onOpenChannels={onOpenChannels}
+          act={act}
+          busy={busy}
+          showToast={showToast}
+        />
+      ) : (
+        <ReviewAndUploadSection
+          channels={channels}
+          drafts={drafts}
+          jobs={jobs}
+          published={published}
+          dashboard={dashboard}
+          settings={settings}
+          firebaseUser={firebaseUser}
+          focusedDraftId={focusedDraftId}
+          onClearFocusedDraft={onClearFocusedDraft}
+          onOpenChannels={onOpenChannels}
+          onDownloadSrt={onDownloadSrt}
+          act={act}
+          busy={busy}
+          setError={setError}
+        />
+      )}
+    </>
+  );
+}
+
+function CreateAndPlanSection({
+  channels,
+  trends,
+  assets,
+  settings,
+  preselectedTrend,
+  onClearPreselectedTrend,
+  onCampaignStarted,
+  onOpenChannels,
+  act,
+  busy,
+  showToast,
 }) {
   const [channelId, setChannelId] = useState('');
   const [trendId, setTrendId] = useState('');
@@ -1859,19 +3035,16 @@ function ContentAndMediaManager({
   const [models, setModels] = useState([]);
   const [selectedModel, setSelectedModel] = useState('');
   const [modelError, setModelError] = useState('');
-  const [ollamaUrlInput, setOllamaUrlInput] = useState(settings.ollama_url || '');
   const [rights, setRights] = useState('user_owned');
   const [includeNarration, setIncludeNarration] = useState(true);
   const [subtitleStyle, setSubtitleStyle] = useState('Bold');
-  const [previewUrls, setPreviewUrls] = useState({});
 
-  // Guided production questions (when picking content or planning)
   const [contentKind, setContentKind] = useState('Educational Explainer');
   const [audience, setAudience] = useState('General viewers & beginners');
   const [cta, setCta] = useState('Subscribe & comment your thoughts');
   const [angle, setAngle] = useState('');
 
-  // Rolling 3-Day Window Autopilot state
+  // Multi-day wave planner
   const [planDays, setPlanDays] = useState(30);
   const [planPostsPerDay, setPlanPostsPerDay] = useState(1);
   const [planRollingWindowDays, setPlanRollingWindowDays] = useState(3);
@@ -1879,10 +3052,6 @@ function ContentAndMediaManager({
   const [planBrief, setPlanBrief] = useState('');
   const [planAutoResearch, setPlanAutoResearch] = useState(true);
   const [planAutoRender, setPlanAutoRender] = useState(true);
-
-  useEffect(() => {
-    setOllamaUrlInput(settings.ollama_url || '');
-  }, [settings.ollama_url]);
 
   useEffect(() => {
     if (channels.length && !channelId) {
@@ -1906,46 +3075,30 @@ function ContentAndMediaManager({
     }
   }, [preselectedTrend]);
 
-  async function fetchModels(targetProvider) {
-    setModelError('');
-    try {
-      const res = await api(`/ai/models?provider=${encodeURIComponent(targetProvider)}`);
-      const list = res.models || [];
-      setModels(list);
-      if (res.configured_model && (list.length === 0 || list.some((m) => m.id === res.configured_model))) {
-        setSelectedModel(res.configured_model);
-      } else if (list.length) {
-        setSelectedModel(list[0].id);
-      } else {
-        setSelectedModel('');
-      }
-    } catch (err) {
-      setModels([]);
-      setModelError(err.message);
-    }
-  }
-
   useEffect(() => {
-    fetchModels(provider);
+    (async () => {
+      setModelError('');
+      try {
+        const res = await api(`/ai/models?provider=${encodeURIComponent(provider)}`);
+        const list = res.models || [];
+        setModels(list);
+        if (res.configured_model && (list.length === 0 || list.some((m) => m.id === res.configured_model))) {
+          setSelectedModel(res.configured_model);
+        } else if (list.length) {
+          setSelectedModel(list[0].id);
+        } else {
+          setSelectedModel('');
+        }
+      } catch (err) {
+        setModels([]);
+        setModelError(err.message);
+      }
+    })();
   }, [provider, settings.free_tier_only, settings.ollama_url]);
 
-  async function saveInlineOllamaUrl() {
-    await act(async () => {
-      await api('/settings', {
-        method: 'PATCH',
-        body: JSON.stringify({
-          llm_provider: 'ollama',
-          ollama_url: ollamaUrlInput.trim(),
-          ollama_model: selectedModel.trim() || undefined,
-        }),
-      });
-      await fetchModels('ollama');
-    }, 'Ollama URL saved & connection tested');
-  }
-
-  async function submitDraft(e, autoRenderAfter = false) {
+  async function submitSingleVideo(e, autoRenderAfter = false) {
     if (e) e.preventDefault();
-    const renderInfo = await act(
+    const res = await act(
       async () => {
         const created = await api('/content/generate', {
           method: 'POST',
@@ -1965,7 +3118,7 @@ function ContentAndMediaManager({
           }),
         });
         if (autoRenderAfter && created?.id) {
-          const queued = await api(`/content/${created.id}/render`, {
+          return api(`/content/${created.id}/render`, {
             method: 'POST',
             body: JSON.stringify({
               include_narration: includeNarration,
@@ -1973,39 +3126,18 @@ function ContentAndMediaManager({
               async: true,
             }),
           });
-          return queued;
         }
-        return null;
+        return created;
       },
-      autoRenderAfter
-        ? 'Script drafted — rendering video with subtitles in Publishing & Queue'
-        : 'Structured draft generated — review required before publishing',
+      autoRenderAfter ? 'Video started — track progress on your Campaigns board' : 'Script created',
     );
     setTopic('');
-    if (autoRenderAfter && renderInfo?.queued) {
-      onNavigateToQueue?.(renderInfo.batch_id || `single-${renderInfo.content_id}`);
+    if (res) {
+      onCampaignStarted?.(res.batch_id || (res.content_id ? `single-${res.content_id}` : `single-${res.id}`));
     }
   }
 
-  async function triggerAsyncRender(draft) {
-    const queued = await act(
-      () =>
-        api(`/content/${draft.id}/render`, {
-          method: 'POST',
-          body: JSON.stringify({
-            include_narration: includeNarration,
-            subtitle_style: subtitleStyle,
-            async: true,
-          }),
-        }),
-      `Queued video render for "${draft.title}"`,
-    );
-    if (queued?.queued) {
-      onNavigateToQueue?.(queued.batch_id || `single-${draft.id}`);
-    }
-  }
-
-  async function submitMonthPlan(e) {
+  async function submitWaveCampaign(e) {
     e.preventDefault();
     const planned = await act(async () => {
       const res = await api(`/channels/${channelId}/plan-month`, {
@@ -2031,113 +3163,218 @@ function ContentAndMediaManager({
           model: selectedModel || undefined,
         }),
       });
-      setNotice(
-        `Planned ${res.total_planned} ${res.content_kind} video(s) across ${res.days} days (${res.waves.length} waves). Generating scripts first, then rendering videos in Publishing & Queue.`,
-      );
+      showToast(`Campaign queued (${res.total_planned} videos across ${res.waves.length} waves).`);
       return res;
     });
     if (planned?.batch_id) {
-      onNavigateToQueue?.(planned.batch_id);
+      onCampaignStarted?.(planned.batch_id);
     }
-  }
-
-  async function loadVideoPreview(draft) {
-    try {
-      setError('');
-      if (draft.rendered_url) {
-        try {
-          const blobUrl = await fetchAuthenticatedBlobUrl(draft.rendered_url);
-          setPreviewUrls((prev) => ({ ...prev, [draft.id]: blobUrl }));
-          return;
-        } catch (localErr) {
-          if (!draft.staged_video_url) throw localErr;
-        }
-      }
-      if (draft.staged_video_url) {
-        setPreviewUrls((prev) => ({ ...prev, [draft.id]: draft.staged_video_url }));
-      }
-    } catch (err) {
-      setError(err.message);
-    }
-  }
-
-  async function stageDraftToDefaultBucket(draft) {
-    if (!draft?.rendered_url) {
-      throw new Error('Local rendered MP4 is missing on disk. Re-render this video before staging.');
-    }
-    const token = await getFreshIdToken(false);
-    const resp = await fetch(draft.rendered_url, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
-    if (!resp.ok) throw new Error('Could not download rendered MP4 for staging.');
-    const blob = await resp.blob();
-    const { objectPath, downloadUrl } = await uploadVideoBlobToDefaultBucket(
-      firebaseUser.uid,
-      draft.channel_id,
-      draft.id,
-      blob,
-    );
-    return api(`/content/${draft.id}/stage`, {
-      method: 'POST',
-      body: JSON.stringify({ staged_video_url: downloadUrl, staged_storage_path: objectPath }),
-    });
-  }
-
-  async function unstageDraftFromDefaultBucket(draft) {
-    if (draft.staged_storage_path) {
-      await deleteFromDefaultBucket(draft.staged_storage_path);
-    }
-    return api(`/content/${draft.id}/stage`, { method: 'DELETE' });
   }
 
   const approvedTrends = trends.filter((t) => t.review_status !== 'rejected');
-  const activeBatches = useMemo(() => {
-    const map = new Map();
-    for (const d of drafts) {
-      if (!d.batch_id) continue;
-      if (d.status === 'canceled' || d.status === 'published') continue;
-      const prev = map.get(d.batch_id) || { batchId: d.batch_id, activeCount: 0, channelId: d.channel_id };
-      prev.activeCount++;
-      map.set(d.batch_id, prev);
-    }
-    return Array.from(map.values());
-  }, [drafts]);
+
+  if (!channels.length) {
+    return (
+      <section className="panel">
+        <Empty
+          icon={Clapperboard}
+          title="Add a channel first"
+          body="Create your YouTube or Instagram channel profile before creating videos."
+          actionLabel="Add Channel"
+          action={onOpenChannels}
+        />
+      </section>
+    );
+  }
 
   return (
-    <div className="studio-grid">
-      <section className="panel generator-form">
+    <div className="two-col">
+      <form className="panel" onSubmit={(e) => submitSingleVideo(e, false)}>
         <div className="panel-header">
           <div>
-            <h2>Rolling Batch Autopilot &amp; Content Creator</h2>
-            <p>Generates upcoming 3 days of videos first, schedules them, and automatically generates the next 3-day wave after 2 days.</p>
+            <h2>Create a Single Video</h2>
+            <p>Answer a few quick questions and let AI write the script, voiceover, synced scenes, and captions.</p>
           </div>
         </div>
 
-        <form onSubmit={submitMonthPlan} className="checklist" style={{ marginBottom: 16 }}>
-          <b>Rolling Batch Planner (3-Day Waves)</b>
+        <div className="form-grid">
           <label>
             Channel
-            <select
-              required
-              value={channelId}
-              onChange={(e) => {
-                setChannelId(e.target.value);
-                const ch = channels.find((c) => String(c.id) === e.target.value);
-                if (ch?.content_kind) setPlanContentKind(ch.content_kind);
-                if (ch?.content_brief !== undefined) setPlanBrief(ch.content_brief || '');
-              }}
-            >
-              <option value="">Select a channel</option>
+            <select required value={channelId} onChange={(e) => setChannelId(e.target.value)}>
               {channels.map((c) => (
                 <option key={c.id} value={c.id}>
-                  {c.name} · {c.platform}
+                  {c.name} ({c.platform})
                 </option>
               ))}
             </select>
           </label>
-          <div className="two-col">
+          <label>
+            Story idea (optional)
+            <select
+              value={trendId}
+              onChange={(e) => {
+                setTrendId(e.target.value);
+                const found = approvedTrends.find((t) => String(t.id) === e.target.value);
+                if (found && !topic) setTopic(found.source_title || found.topic);
+              }}
+            >
+              <option value="">Write my own topic below</option>
+              {approvedTrends.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.source_title || t.topic}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+
+        <label style={{ marginBottom: 12 }}>
+          What is this video about?
+          <input
+            value={topic}
+            onChange={(e) => setTopic(e.target.value)}
+            minLength={3}
+            required
+            placeholder="e.g. 3 free AI tools that save 5 hours every week"
+          />
+        </label>
+
+        <div className="form-grid">
+          <label>
+            Video style
+            <select value={contentKind} onChange={(e) => setContentKind(e.target.value)}>
+              {CONTENT_KINDS.map((k) => (
+                <option key={k} value={k}>
+                  {k}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Target audience
+            <input value={audience} onChange={(e) => setAudience(e.target.value)} />
+          </label>
+          <label>
+            Viewer question / angle
+            <input value={angle} onChange={(e) => setAngle(e.target.value)} placeholder="e.g. Practical guide for beginners" />
+          </label>
+          <label>
+            Ending call-to-action
+            <input value={cta} onChange={(e) => setCta(e.target.value)} />
+          </label>
+          <label>
+            Language
+            <select value={language} onChange={(e) => setLanguage(e.target.value)}>
+              {['English', 'Hindi', 'Hinglish', 'Spanish'].map((x) => (
+                <option key={x}>{x}</option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Duration (seconds)
+            <input
+              type="number"
+              min={10}
+              max={180}
+              value={durationSeconds}
+              onChange={(e) => setDurationSeconds(e.target.value)}
+            />
+          </label>
+          <label>
+            Captions style
+            <select value={subtitleStyle} onChange={(e) => setSubtitleStyle(e.target.value)}>
+              <option value="Bold">Bold Shorts/Reels captions</option>
+              <option value="High Contrast">Boxed high contrast</option>
+              <option value="Minimal">Minimal clean</option>
+              <option value="None">No burned-in captions (.srt only)</option>
+            </select>
+          </label>
+          <label>
+            Voiceover speaker
+            <select
+              value={settings.tts_voice || 'Kore'}
+              disabled={busy || !includeNarration}
+              onChange={(e) =>
+                act(
+                  () =>
+                    api('/settings', {
+                      method: 'PATCH',
+                      body: JSON.stringify({ tts_provider: 'gemini', tts_voice: e.target.value }),
+                    }),
+                  `Voiceover set to ${e.target.value}`,
+                )
+              }
+            >
+              {['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr'].map((v) => (
+                <option key={v} value={v}>
+                  {v}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            AI Provider
+            <select value={provider} onChange={(e) => setProvider(e.target.value)}>
+              <option value="gemini">Google Gemini (Free Tier)</option>
+              <option value="ollama">Local Ollama</option>
+            </select>
+          </label>
+          <label>
+            AI Model
+            {models.length > 0 ? (
+              <select value={selectedModel} onChange={(e) => setSelectedModel(e.target.value)}>
+                {models.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.id}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input value={selectedModel} onChange={(e) => setSelectedModel(e.target.value)} placeholder="Default model" />
+            )}
+          </label>
+        </div>
+
+        {modelError && (
+          <div className="error-banner">
+            <AlertTriangle size={14} />
+            <span>{modelError}</span>
+          </div>
+        )}
+
+        <label className="checkbox-row" style={{ marginBottom: 14 }}>
+          <input type="checkbox" checked={includeNarration} onChange={(e) => setIncludeNarration(e.target.checked)} />
+          <span>Add natural AI voiceover + synced scene images during render</span>
+        </label>
+
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+          <button type="submit" className="button secondary" style={{ flex: 1 }} disabled={!channelId || !topic || busy}>
+            Save Script Only
+          </button>
+          <button
+            type="button"
+            className="button primary"
+            style={{ flex: 1 }}
+            disabled={!channelId || !topic || busy}
+            onClick={() => submitSingleVideo(null, true)}
+          >
+            <Video size={15} /> Create &amp; Render Video
+          </button>
+        </div>
+      </form>
+
+      <div style={{ display: 'grid', gap: 16 }}>
+        <form className="panel" onSubmit={submitWaveCampaign}>
+          <div className="panel-header">
+            <div>
+              <h2>Plan Multi-Day Wave Campaign</h2>
+              <p>Creates upcoming 3 days of videos first, then refills the next 3-day wave after 2 days.</p>
+            </div>
+          </div>
+
+          <div className="form-grid">
             <label>
-              Content kind
+              Video style
               <select value={planContentKind} onChange={(e) => setPlanContentKind(e.target.value)}>
                 {CONTENT_KINDS.map((k) => (
                   <option key={k} value={k}>
@@ -2147,22 +3384,19 @@ function ContentAndMediaManager({
               </select>
             </label>
             <label>
-              Total schedule horizon
+              Total schedule length
               <select value={planDays} onChange={(e) => setPlanDays(Number(e.target.value))}>
                 <option value={7}>7 days (1 Week)</option>
                 <option value={14}>14 days (2 Weeks)</option>
-                <option value={30}>30 days (1 Month · rolling waves)</option>
+                <option value={30}>30 days (1 Month rolling waves)</option>
               </select>
             </label>
-          </div>
-          <div className="two-col">
             <label>
-              Generation wave size
+              Days generated per wave
               <select value={planRollingWindowDays} onChange={(e) => setPlanRollingWindowDays(Number(e.target.value))}>
-                <option value={3}>Upcoming 3 days / wave (next wave after 2 days)</option>
-                <option value={2}>Upcoming 2 days / wave</option>
-                <option value={5}>Upcoming 5 days / wave</option>
-                <option value={7}>Upcoming 7 days / wave</option>
+                <option value={3}>3 days per wave (recommended)</option>
+                <option value={2}>2 days per wave</option>
+                <option value={5}>5 days per wave</option>
               </select>
             </label>
             <label>
@@ -2173,547 +3407,105 @@ function ContentAndMediaManager({
               </select>
             </label>
           </div>
-          <label>
-            What kind of content / topic focus should AI create?
+
+          <label style={{ marginBottom: 12 }}>
+            Campaign topic focus
             <input
               value={planBrief}
               onChange={(e) => setPlanBrief(e.target.value)}
-              placeholder="e.g. Daily AI coding tips, tech product updates, cricket analysis"
+              placeholder="e.g. Daily tech news and creator productivity tips"
             />
           </label>
-          <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
-            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11 }}>
+
+          <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', marginBottom: 14 }}>
+            <label className="checkbox-row">
               <input type="checkbox" checked={planAutoResearch} onChange={(e) => setPlanAutoResearch(e.target.checked)} />
-              <span>Auto-research live RSS</span>
+              <span>Find trending topics automatically</span>
             </label>
-            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11 }}>
+            <label className="checkbox-row">
               <input type="checkbox" checked={planAutoRender} onChange={(e) => setPlanAutoRender(e.target.checked)} />
-              <span>Auto-render 1080×1920 MP4</span>
+              <span>Auto-render MP4 videos</span>
             </label>
           </div>
-          <button className="button primary wide" disabled={!channelId || busy}>
-            <Sparkles size={15} /> Plan {planDays} Days (Generate First {Math.min(planDays, planRollingWindowDays)} Days Now)
+
+          <button type="submit" className="button primary wide" disabled={!channelId || busy}>
+            <Sparkles size={15} /> Launch {planDays}-Day Campaign (Start First {Math.min(planDays, planRollingWindowDays)} Days Now)
           </button>
         </form>
 
-        {activeBatches.length > 0 && (
-          <div className="checklist" style={{ marginBottom: 16 }}>
-            <b>Active Planned Batches (Flexible Cancel)</b>
-            {activeBatches.map((b) => (
-              <div className="checklist-item" key={b.batchId}>
-                <span>
-                  <code>{b.batchId}</code> · {b.activeCount} active item(s)
-                </span>
-                <button
-                  type="button"
-                  className="delete-link"
-                  disabled={busy}
-                  onClick={() => act(() => api(`/batches/${b.batchId}/cancel`, { method: 'POST' }), `Batch ${b.batchId} canceled`)}
-                >
-                  <XCircle size={13} /> Cancel Batch
-                </button>
-              </div>
-            ))}
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <h2>Optional: Upload Your Own Background Clips ({assets.length})</h2>
+              <p>Leave empty to automatically create voiceover + synced scene visuals for every script.</p>
+            </div>
           </div>
-        )}
-
-        <form onSubmit={(e) => submitDraft(e, false)}>
-          <b>Single Video Draft &amp; Guided Questions</b>
-          <label>
-            Destination channel
-            <select required value={channelId} onChange={(e) => setChannelId(e.target.value)}>
-              <option value="">Select a channel</option>
-              {channels.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name} · {c.platform}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Optional source link (Research &amp; Review)
-            <select
-              value={trendId}
-              onChange={(e) => {
-                setTrendId(e.target.value);
-                const found = approvedTrends.find((t) => String(t.id) === e.target.value);
-                if (found && !topic) setTopic(found.source_title || found.topic);
-              }}
-            >
-              <option value="">No external source attached</option>
-              {approvedTrends.map((t) => (
-                <option key={t.id} value={t.id}>
-                  [{t.review_status}] {t.source_title || t.topic}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Topic
-            <input value={topic} onChange={(e) => setTopic(e.target.value)} minLength={3} required placeholder="Topic for this short video" />
-          </label>
-          <div className="two-col">
+          <div className="form-grid" style={{ marginTop: 12 }}>
             <label>
-              AI Provider
-              <select value={provider} onChange={(e) => setProvider(e.target.value)}>
-                <option value="gemini">Google Gemini SDK</option>
-                <option value="ollama">Local Ollama</option>
+              Clip ownership
+              <select value={rights} onChange={(e) => setRights(e.target.value)}>
+                <option value="user_owned">My own footage</option>
+                <option value="licensed">Licensed stock clip</option>
+                <option value="original_ai">Original AI video</option>
               </select>
             </label>
             <label>
-              Model ID ({provider === 'gemini' ? 'GEMINI_MODEL' : 'OLLAMA_MODEL'})
-              {models.length > 0 ? (
-                <select value={selectedModel} onChange={(e) => setSelectedModel(e.target.value)}>
-                  {models.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.id}
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <input
-                  value={selectedModel}
-                  onChange={(e) => setSelectedModel(e.target.value)}
-                  placeholder={provider === 'gemini' ? 'Set GEMINI_MODEL or check API key' : 'e.g. llama3.2'}
-                />
-              )}
-            </label>
-          </div>
-          {provider === 'ollama' && (
-            <div className="checklist" style={{ marginTop: 8, marginBottom: 8 }}>
-              <b>Ollama Endpoint / Tunnel URL</b>
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                <input
-                  style={{ flex: 1, minWidth: 220 }}
-                  value={ollamaUrlInput}
-                  onChange={(e) => setOllamaUrlInput(e.target.value)}
-                  placeholder="https://your-tunnel.trycloudflare.com or http://127.0.0.1:11434"
-                />
-                <button
-                  type="button"
-                  className="button secondary"
-                  disabled={busy || !ollamaUrlInput.trim()}
-                  onClick={saveInlineOllamaUrl}
-                >
-                  <RefreshCw size={13} /> Save &amp; Load Models
-                </button>
-              </div>
-              <small className="muted">
-                Using Cloudflare Tunnel on Windows? Run: <code>cloudflared tunnel --url http://localhost:11434 --http-host-header="localhost:11434"</code>
-              </small>
-            </div>
-          )}
-          {modelError && (
-            <div className="error-banner">
-              <AlertTriangle size={14} />
-              <span>{modelError}</span>
-            </div>
-          )}
-          <div className="two-col">
-            <label>
-              Language
-              <select value={language} onChange={(e) => setLanguage(e.target.value)}>
-                {['English', 'Hindi', 'Hinglish', 'Spanish'].map((x) => (
-                  <option key={x}>{x}</option>
-                ))}
-              </select>
-            </label>
-            <label>
-              Target duration (seconds)
-              <input type="number" min={10} max={180} value={durationSeconds} onChange={(e) => setDurationSeconds(e.target.value)} />
-            </label>
-          </div>
-          <div className="checklist" style={{ marginTop: 8, marginBottom: 8 }}>
-            <b>Relevant Content Questions (shapes the script &amp; hook)</b>
-            <div className="two-col">
-              <label>
-                Format / Style
-                <select value={contentKind} onChange={(e) => setContentKind(e.target.value)}>
-                  {CONTENT_KINDS.map((k) => (
-                    <option key={k} value={k}>
-                      {k}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                Target Audience
-                <input value={audience} onChange={(e) => setAudience(e.target.value)} placeholder="Who is watching?" />
-              </label>
-            </div>
-            <label>
-              What angle or viewer question should this video answer?
+              Upload MP4 / MOV / WebM clip
               <input
-                value={angle}
-                onChange={(e) => setAngle(e.target.value)}
-                placeholder="e.g. Why this matters for beginners in 2026"
+                type="file"
+                accept=".mp4,.mov,.mkv,.webm,video/mp4,video/quicktime,video/webm,video/x-matroska"
+                onChange={async (e) => {
+                  const file = e.target.files?.[0];
+                  if (!file || !channelId) return;
+                  const form = new FormData();
+                  form.append('channel_id', channelId);
+                  form.append('rights', rights);
+                  form.append('file', file);
+                  await act(() => api('/assets/import', { method: 'POST', body: form }), 'Background clip uploaded');
+                  e.target.value = '';
+                }}
               />
             </label>
-            <div className="two-col">
-              <label>
-                Call-to-Action (CTA)
-                <input value={cta} onChange={(e) => setCta(e.target.value)} placeholder="e.g. Subscribe / Comment" />
-              </label>
-              <label>
-                Tone
-                <input value={tone} onChange={(e) => setTone(e.target.value)} />
-              </label>
-            </div>
           </div>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <button type="submit" className="button secondary" style={{ flex: 1 }} disabled={!channelId || !topic || busy}>
-              <Sparkles size={15} /> Draft Only
-            </button>
-            <button
-              type="button"
-              className="button primary"
-              style={{ flex: 1 }}
-              disabled={!channelId || !topic || busy}
-              onClick={() => submitDraft(null, true)}
-            >
-              <Video size={15} /> Create &amp; Render Video
-            </button>
-          </div>
-        </form>
-
-        <div className="asset-upload">
-          <b>Voiceover, Relatable Scene Visuals &amp; Footage (Optional Clips · {assets.length} uploaded)</b>
-          <p className="muted" style={{ fontSize: 11, margin: '4px 0' }}>
-            Upload your own clips below, or leave empty to automatically synthesize synchronous 1080×1920 relatable scene photos &amp; topic visuals synced to spoken narration.
-          </p>
-          <div className="meta-chips">
-            <span className={`meta-chip ${settings.toolchain?.ffmpegAvailable ? 'ok' : 'err'}`}>
-              {settings.toolchain?.ffmpegAvailable
-                ? `FFmpeg ready (${settings.toolchain.recommendedEncoder})`
-                : 'FFmpeg not detected'}
-            </span>
-            <span className="meta-chip ok">
-              Default Bucket: {settings.storage?.defaultBucket || defaultStorageBucket || 'None'}
-            </span>
-            <span className={`meta-chip ${includeNarration ? 'ok' : 'warn'}`}>
-              {includeNarration
-                ? `Voice + Visuals: Synced (${settings.tts_voice || 'Kore'})`
-                : 'Captions: estimated from script pacing'}
-            </span>
-          </div>
-          <div className="two-col" style={{ marginTop: 8, marginBottom: 6 }}>
-            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11 }}>
-              <input type="checkbox" checked={includeNarration} onChange={(e) => setIncludeNarration(e.target.checked)} />
-              <span>Include free Gemini 3.8 Flash-Lite TTS voiceover during render</span>
-            </label>
-            <label>
-              Voiceover Speaker (Free Tier)
-              <select
-                value={settings.tts_voice || 'Kore'}
-                disabled={busy || !includeNarration}
-                onChange={(e) =>
-                  act(
-                    () =>
-                      api('/settings', {
-                        method: 'PATCH',
-                        body: JSON.stringify({ tts_provider: 'gemini', tts_voice: e.target.value }),
-                      }),
-                    `Voiceover speaker set to ${e.target.value}`,
-                  )
-                }
-              >
-                {['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr'].map((v) => (
-                  <option key={v} value={v}>
-                    {v}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
-          <div className="two-col" style={{ marginTop: 6 }}>
-            <label>
-              Rights declaration
-              <select value={rights} onChange={(e) => setRights(e.target.value)}>
-                <option value="user_owned">User owned footage</option>
-                <option value="licensed">Licensed stock/music</option>
-                <option value="original_ai">Original AI media</option>
-              </select>
-            </label>
-            <label>
-              Burned-in &amp; .srt Subtitle Style
-              <select value={subtitleStyle} onChange={(e) => setSubtitleStyle(e.target.value)}>
-                <option value="Bold">Bold (High-visibility Shorts/Reels)</option>
-                <option value="High Contrast">High Contrast (Boxed captions)</option>
-                <option value="Minimal">Minimal Clean</option>
-                <option value="None">None (.srt file only)</option>
-              </select>
-            </label>
-          </div>
-          <input
-            type="file"
-            accept=".mp4,.mov,.mkv,.webm,video/mp4,video/quicktime,video/webm,video/x-matroska"
-            onChange={async (e) => {
-              const file = e.target.files?.[0];
-              if (!file || !channelId) return;
-              const form = new FormData();
-              form.append('channel_id', channelId);
-              form.append('rights', rights);
-              form.append('file', file);
-              const token = await getFreshIdToken(false);
-              await act(
-                () =>
-                  fetch('/api/assets/import', {
-                    method: 'POST',
-                    headers: token ? { Authorization: `Bearer ${token}` } : {},
-                    body: form,
-                  }).then(async (r) => {
-                    if (!r.ok) throw new Error((await r.json()).detail || 'Import failed');
-                    return r.json();
-                  }),
-                'Owned footage imported',
-              );
-              e.target.value = '';
-            }}
-          />
-          {assets.map((a) => (
-            <div key={a.id} className="checklist-item">
-              <span>
-                #{a.id} · {a.metadata?.filename} ({a.rights}, {a.duration_seconds ? `${a.duration_seconds}s` : 'duration n/a'})
-              </span>
-              <button
-                type="button"
-                className="delete-link"
-                onClick={() => act(() => api(`/assets/${a.id}`, { method: 'DELETE' }), 'Asset deleted')}
-              >
-                <Trash2 size={12} /> Remove
-              </button>
-            </div>
-          ))}
-        </div>
-      </section>
-
-      <section className="panel">
-        <div className="panel-header">
-          <div>
-            <h2>Drafts, fact-check review & rendering ({drafts.length})</h2>
-            <p>Review claims & cited URLs, approve content, and render vertical 1080×1920 MP4 exports.</p>
-          </div>
-        </div>
-        {drafts.length ? (
-          drafts.map((d) => (
-            <article className="draft" key={d.id} style={{ flexDirection: 'column', gap: 8 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%', gap: 8 }}>
-                <div>
-                  <b>{d.title}</b>
-                  <div style={{ fontSize: 10, color: '#8d91a3', marginTop: 2 }}>
-                    Channel #{d.channel_id} · {d.provider_name}:{d.model_id} · {d.duration_seconds}s · {d.status}
-                  </div>
-                </div>
-                <span className={`badge ${d.approval_status === 'approved' ? 'active' : 'paused'}`}>
-                  {d.approval_status}
-                </span>
-              </div>
-
-              <div className="draft-detail-box" style={{ width: '100%' }}>
-                {d.hook && (
-                  <div>
-                    <h4>Hook</h4>
-                    <span>{d.hook}</span>
-                  </div>
-                )}
-                <div>
-                  <h4>Script</h4>
-                  <span style={{ whiteSpace: 'pre-wrap' }}>{d.script}</span>
-                </div>
-                {d.sourced_facts?.length > 0 && (
-                  <div>
-                    <h4>Sourced Facts</h4>
-                    <ul>
-                      {d.sourced_facts.map((sf, idx) => (
-                        <li key={idx}>
-                          {sf.fact} ({sf.source_url})
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-                {d.creative_suggestions?.length > 0 && (
-                  <div>
-                    <h4>Creative Suggestions</h4>
-                    <ul>
-                      {d.creative_suggestions.map((cs, idx) => (
-                        <li key={idx}>{cs}</li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-                {d.claims_to_check?.length > 0 && (
-                  <div>
-                    <h4>Claims Needing Verification</h4>
-                    <ul>
-                      {d.claims_to_check.map((cl, idx) => (
-                        <li key={idx}>{cl}</li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-                {d.cited_source_urls?.length > 0 && (
-                  <div>
-                    <h4>Cited Source URLs</h4>
-                    <ul>
-                      {d.cited_source_urls.map((u, idx) => (
-                        <li key={idx}>
-                          <a className="source-link" href={u} target="_blank" rel="noreferrer">
-                            {u}
-                          </a>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-              </div>
-
-              <div className="draft-actions">
-                <button
-                  className="button primary"
-                  disabled={busy || d.approval_status === 'approved'}
-                  onClick={() =>
-                    act(
-                      () => api(`/content/${d.id}/approve`, { method: 'POST', body: JSON.stringify({ approval_status: 'approved' }) }),
-                      'Draft approved',
-                    )
-                  }
-                >
-                  <CheckCircle2 size={14} /> Approve Draft
-                </button>
-                <button
-                  className="button secondary"
-                  disabled={busy}
-                  onClick={() =>
-                    act(
-                      () => api(`/content/${d.id}/approve`, { method: 'POST', body: JSON.stringify({ approval_status: 'rejected' }) }),
-                      'Draft marked rejected',
-                    )
-                  }
-                >
-                  <XCircle size={14} /> Reject
-                </button>
-                <button
-                  className="button secondary"
-                  disabled={busy || d.status === 'canceled' || d.status === 'published' || d.status === 'rendering'}
-                  onClick={() => triggerAsyncRender(d)}
-                >
-                  <Video size={14} /> {d.status === 'rendering' ? 'Rendering…' : 'Render MP4'}
-                </button>
-                {d.status !== 'canceled' && d.status !== 'published' && (
+          {assets.length > 0 && (
+            <div className="checklist">
+              {assets.map((a) => (
+                <div key={a.id} className="checklist-item">
+                  <span>
+                    {a.metadata?.filename} ({a.duration_seconds ? `${a.duration_seconds}s` : 'clip'})
+                  </span>
                   <button
+                    type="button"
                     className="delete-link"
-                    disabled={busy}
-                    onClick={() => act(() => api(`/content/${d.id}/cancel`, { method: 'POST' }), `Canceled draft #${d.id}`)}
+                    onClick={() => act(() => api(`/assets/${a.id}`, { method: 'DELETE' }), 'Clip removed')}
                   >
-                    <XCircle size={13} /> Cancel Item
+                    <Trash2 size={13} /> Remove
                   </button>
-                )}
-                {d.subtitle_url && (
-                  <button className="button secondary" onClick={() => onDownloadSrt(d.subtitle_url, d.id)}>
-                    <Download size={13} /> .srt Subtitles
-                  </button>
-                )}
-                {(d.rendered_url || d.staged_video_url) && (
-                  <>
-                    <button
-                      type="button"
-                      className="button primary"
-                      onClick={() => onOpenPublishForDraft?.(d.id)}
-                    >
-                      <Send size={13} /> Upload / Publish
-                    </button>
-                    <button className="button secondary" onClick={() => loadVideoPreview(d)}>
-                      Preview Video
-                    </button>
-                  </>
-                )}
-                {d.staged_video_url ? (
-                  <button
-                    className="button secondary"
-                    disabled={busy}
-                    onClick={() => act(() => unstageDraftFromDefaultBucket(d), 'Removed staged MP4 from default bucket')}
-                  >
-                    Unstage Bucket File
-                  </button>
-                ) : (
-                  d.rendered_url && (
-                    <button
-                      className="button secondary"
-                      disabled={busy}
-                      onClick={() =>
-                        act(() => stageDraftToDefaultBucket(d), `Staged MP4 to default bucket (${defaultStorageBucket})`)
-                      }
-                    >
-                      Stage to Default Bucket
-                    </button>
-                  )
-                )}
-                {d.rendered_url && (
-                  <>
-                    {settings.gemini_configured && (
-                      <button
-                        className="button secondary"
-                        disabled={busy}
-                        onClick={() =>
-                          act(
-                            () => api(`/content/${d.id}/gemini-stage`, { method: 'POST' }),
-                            'Uploaded rendered MP4 to free Gemini Files bucket (48h)',
-                          )
-                        }
-                      >
-                        Stage to Gemini Files
-                      </button>
-                    )}
-                    <button
-                      className="delete-link"
-                      onClick={() => act(() => api(`/content/${d.id}/render`, { method: 'DELETE' }), 'Render export removed')}
-                    >
-                      Clean export
-                    </button>
-                  </>
-                )}
-              </div>
-              {(d.staged_video_url || d.gemini_file_uri) && (
-                <div className="meta-chips" style={{ marginTop: 4 }}>
-                  {d.staged_video_url && <span className="meta-chip ok">Default Bucket Staged (HTTPS ready)</span>}
-                  {d.gemini_file_uri && <span className="meta-chip ok">Gemini Files Staged (48h)</span>}
                 </div>
-              )}
-              {previewUrls[d.id] && (
-                <div>
-                  <video className="video-preview" controls src={previewUrls[d.id]} />
-                  <a className="text-button" href={previewUrls[d.id]} download={`content-${d.id}.mp4`}>
-                    <Download size={13} /> Download MP4
-                  </a>
-                </div>
-              )}
-            </article>
-          ))
-        ) : (
-          <Empty icon={Clapperboard} title="No drafts yet" body="Choose a channel and topic on the left to generate a structured script." />
-        )}
-      </section>
+              ))}
+            </div>
+          )}
+        </section>
+      </div>
     </div>
   );
 }
 
-function PublishingAndQueue({
+function ReviewAndUploadSection({
   channels,
   drafts,
   jobs,
-  batches,
-  focusedBatchId,
-  focusedDraftId,
-  onClearFocusedDraft,
-  onNavigatePage,
   published,
   dashboard,
   settings,
   firebaseUser,
+  focusedDraftId,
+  onClearFocusedDraft,
+  onOpenChannels,
   onDownloadSrt,
   act,
   busy,
+  setError,
 }) {
   const [selectedDraftId, setSelectedDraftId] = useState('');
   const [privacyStatus, setPrivacyStatus] = useState('private');
@@ -2721,37 +3513,34 @@ function PublishingAndQueue({
   const [confirmLive, setConfirmLive] = useState(false);
   const [publishError, setPublishError] = useState('');
   const [publishNotice, setPublishNotice] = useState('');
-  const publishControlsRef = useRef(null);
-
-  // Subtitle & Caption controls for Video / Shorts / Reels upload
   const [uploadTitle, setUploadTitle] = useState('');
   const [uploadCaption, setUploadCaption] = useState('');
   const [uploadSubtitles, setUploadSubtitles] = useState(true);
   const [subtitleLanguage, setSubtitleLanguage] = useState('English');
   const [showSrtEditor, setShowSrtEditor] = useState(false);
   const [srtDraftText, setSrtDraftText] = useState('');
+  const [previewUrls, setPreviewUrls] = useState({});
+  const uploadBoxRef = useRef(null);
 
-  const selectedDraft = drafts.find((d) => String(d.id) === selectedDraftId);
+  const selectedDraft = drafts.find((d) => String(d.id) === selectedDraftId) || null;
   const selectedChannel = selectedDraft ? channels.find((c) => c.id === selectedDraft.channel_id) : null;
 
-  function focusDraftForUpload(draftId) {
-    setSelectedDraftId(String(draftId));
-    setPublishError('');
-    setPublishNotice('');
-    setTimeout(() => {
-      try {
-        publishControlsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      } catch {
-        // ignore
-      }
-    }, 60);
-  }
-
   useEffect(() => {
-    if (!focusedDraftId) return;
-    focusDraftForUpload(focusedDraftId);
-    onClearFocusedDraft?.();
-  }, [focusedDraftId]);
+    if (focusedDraftId) {
+      setSelectedDraftId(String(focusedDraftId));
+      onClearFocusedDraft?.();
+      setTimeout(() => {
+        try {
+          uploadBoxRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        } catch {
+          // ignore
+        }
+      }, 60);
+    } else if (!selectedDraftId && drafts.length) {
+      const firstReady = drafts.find((d) => d.rendered_url || d.staged_video_url);
+      if (firstReady) setSelectedDraftId(String(firstReady.id));
+    }
+  }, [focusedDraftId, drafts.length]);
 
   useEffect(() => {
     setPublishError('');
@@ -2782,9 +3571,7 @@ function PublishingAndQueue({
     const resp = await fetch(selectedDraft.subtitle_url, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     });
-    if (resp.ok) {
-      setSrtDraftText(await resp.text());
-    }
+    if (resp.ok) setSrtDraftText(await resp.text());
     setShowSrtEditor(true);
   }
 
@@ -2800,13 +3587,33 @@ function PublishingAndQueue({
             ...(showSrtEditor && srtDraftText.trim() ? { srt_content: srtDraftText } : {}),
           }),
         }),
-      'Upload caption & subtitles saved',
+      'Caption & subtitles saved',
     );
+  }
+
+  async function loadVideoPreview(draft) {
+    try {
+      setError('');
+      if (draft.rendered_url) {
+        try {
+          const blobUrl = await fetchAuthenticatedBlobUrl(draft.rendered_url);
+          setPreviewUrls((prev) => ({ ...prev, [draft.id]: blobUrl }));
+          return;
+        } catch (localErr) {
+          if (!draft.staged_video_url) throw localErr;
+        }
+      }
+      if (draft.staged_video_url) {
+        setPreviewUrls((prev) => ({ ...prev, [draft.id]: draft.staged_video_url }));
+      }
+    } catch (err) {
+      setError(err.message);
+    }
   }
 
   async function publishInstagramWithDefaultBucket(draft) {
     if (!draft.rendered_url && !draft.staged_video_url) {
-      throw new Error('Render an MP4 video for this draft before uploading to Instagram.');
+      throw new Error('Render the video first before uploading to Instagram.');
     }
     if (
       !settings.simulation_mode &&
@@ -2817,9 +3624,7 @@ function PublishingAndQueue({
       const resp = await fetch(draft.rendered_url, {
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
-      if (!resp.ok) {
-        throw new Error('Could not read rendered MP4 before staging. Re-render the video and retry.');
-      }
+      if (!resp.ok) throw new Error('Could not read rendered video before upload.');
       const blob = await resp.blob();
       const { objectPath, downloadUrl } = await uploadVideoBlobToDefaultBucket(
         firebaseUser.uid,
@@ -2847,21 +3652,20 @@ function PublishingAndQueue({
     setPublishError('');
     setPublishNotice('');
 
-    const hasVideoReady = Boolean(selectedDraft.rendered_url || selectedDraft.staged_video_url);
-    if (!hasVideoReady) {
-      setPublishError('Render a vertical MP4 video first before uploading (click "Queue Render MP4" in the checklist above).');
+    if (!selectedDraft.rendered_url && !selectedDraft.staged_video_url) {
+      setPublishError('Render this video first before uploading.');
       return;
     }
     if (!selectedChannel.connected) {
-      setPublishError(`Connect your ${selectedChannel.platform} channel via OAuth in Channel Manager before uploading.`);
+      setPublishError(`Connect your ${selectedChannel.platform} account in Channels & Insights first.`);
       return;
     }
     if (selectedDraft.approval_status !== 'approved') {
-      setPublishError('This draft is not approved yet. Click "Approve Draft Now" in the checklist above first.');
+      setPublishError('Approve this draft first using the checklist below.');
       return;
     }
     if (!settings.simulation_mode && !confirmLive) {
-      setPublishError('Tick the confirmation checkbox above before publishing live.');
+      setPublishError('Please check the confirmation box before uploading live.');
       return;
     }
 
@@ -2887,235 +3691,37 @@ function PublishingAndQueue({
         setPublishError(err?.message || 'Upload failed.');
         throw err;
       }
-    }, settings.simulation_mode ? 'Simulation completed (not sent to platform)' : 'Video upload completed');
+    }, settings.simulation_mode ? 'Test upload completed' : 'Video uploaded!');
 
     if (res) {
-      setPublishNotice(
-        res.message ||
-          (res.platform_url
-            ? `Uploaded successfully: ${res.platform_url}`
-            : settings.simulation_mode
-              ? 'Simulation succeeded. Switch off Simulation Mode in the checklist above to upload live.'
-              : 'Video uploaded successfully.'),
-      );
+      setPublishNotice(res.message || (res.platform_url ? `Live at: ${res.platform_url}` : 'Upload finished.'));
     }
   }
 
-  const orderedBatches = useMemo(() => {
-    if (!focusedBatchId) return batches;
-    return [...batches].sort((a, b) => (a.batch_id === focusedBatchId ? -1 : b.batch_id === focusedBatchId ? 1 : 0));
-  }, [batches, focusedBatchId]);
-
-  const ytHasCaptionScope = Boolean(
-    selectedChannel?.granted_scopes?.includes('youtube.force-ssl') ||
-      selectedChannel?.granted_scopes?.includes('youtubepartner'),
-  );
   const ytHasUploadScope = Boolean(selectedChannel?.granted_scopes?.includes('youtube.upload'));
   const igHasPublishScope = Boolean(selectedChannel?.granted_scopes?.includes('instagram_business_content_publishing'));
   const draftHasMp4 = Boolean(selectedDraft?.rendered_url || selectedDraft?.staged_video_url);
 
   return (
-    <>
-      <section className="panel" style={{ marginBottom: 14 }}>
-        <div className="panel-header">
-          <div>
-            <h2>Batch-Wise Pipeline Progress (Scripts First → Video Renders)</h2>
-            <p>
-              Tracks each batch &amp; render wave live: all wave scripts generate first, then videos render with burned-in &amp; .srt subtitles.
-            </p>
-          </div>
-          <span className="meta-chip ok">{orderedBatches.length} batch / render group(s)</span>
-        </div>
-        {orderedBatches.length ? (
-          <div className="batch-list">
-            {orderedBatches.map((b) => {
-              const scriptsDone = b.scripts_completed >= b.total_items - b.canceled_count && b.total_items > b.canceled_count;
-              const videosDone = b.videos_completed >= b.total_items - b.canceled_count && b.total_items > b.canceled_count;
-              const phaseLabel =
-                b.current_phase === 'generating_scripts'
-                  ? '1/3 Generating Scripts'
-                  : b.current_phase === 'rendering_videos'
-                    ? '2/3 Rendering Videos'
-                    : b.current_phase === 'completed'
-                      ? 'Completed (Ready to Publish)'
-                      : b.current_phase === 'published'
-                        ? 'Published'
-                        : b.current_phase === 'canceled'
-                          ? 'Canceled'
-                          : b.current_phase === 'failed'
-                            ? 'Attention Needed'
-                            : 'Scripts Ready';
-
-              return (
-                <article
-                  key={b.batch_id}
-                  className={`batch-card ${focusedBatchId === b.batch_id ? 'focused' : ''}`}
-                >
-                  <div className="batch-head">
-                    <div>
-                      <b>
-                        {b.is_batch ? `Batch ${b.batch_id}` : `Video #${b.items[0]?.id}`} · {b.channel_name} ({b.platform})
-                      </b>
-                      <div className="muted" style={{ marginTop: 2 }}>
-                        {b.content_kind ? `${b.content_kind} · ` : ''}
-                        {b.videos_completed}/{b.total_items} videos completed · {b.scripts_completed}/{b.total_items} scripts done
-                        {b.failed_count > 0 ? ` · ${b.failed_count} failed` : ''}
-                      </div>
-                    </div>
-                    <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                      <span
-                        className={`badge ${
-                          b.current_phase === 'completed' || b.current_phase === 'published'
-                            ? 'active'
-                            : 'paused'
-                        }`}
-                      >
-                        {(b.current_phase === 'generating_scripts' || b.current_phase === 'rendering_videos') && (
-                          <LoaderCircle size={12} className="spin" style={{ marginRight: 4, verticalAlign: 'middle' }} />
-                        )}
-                        {phaseLabel} ({b.overall_progress}%)
-                      </span>
-                      {b.is_batch && b.current_phase !== 'canceled' && b.current_phase !== 'published' && (
-                        <button
-                          type="button"
-                          className="delete-link"
-                          disabled={busy}
-                          onClick={() =>
-                            act(() => api(`/batches/${b.batch_id}/cancel`, { method: 'POST' }), `Batch ${b.batch_id} canceled`)
-                          }
-                        >
-                          <XCircle size={13} /> Cancel Batch
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="progress-track">
-                    <div className="progress-fill" style={{ width: `${b.overall_progress}%` }} />
-                  </div>
-
-                  <div className="phase-pills">
-                    <div className={`phase-pill ${scriptsDone ? 'done' : b.current_phase === 'generating_scripts' ? 'active' : ''}`}>
-                      <span>1. Scripts Rendered</span>
-                      <b>
-                        {b.scripts_completed}/{b.total_items}
-                      </b>
-                    </div>
-                    <div className={`phase-pill ${videosDone ? 'done' : b.current_phase === 'rendering_videos' ? 'active' : ''}`}>
-                      <span>2. Videos + Subtitles</span>
-                      <b>
-                        {b.videos_completed}/{b.total_items}
-                      </b>
-                    </div>
-                    <div className={`phase-pill ${b.published_count === b.total_items ? 'done' : ''}`}>
-                      <span>3. Approved / Published</span>
-                      <b>
-                        {b.approved_count} ok · {b.published_count} live
-                      </b>
-                    </div>
-                  </div>
-
-                  {b.waves?.length > 1 && (
-                    <div className="meta-chips" style={{ margin: 0 }}>
-                      {b.waves.map((w) => (
-                        <span className="meta-chip" key={w.wave_index}>
-                          Wave {w.wave_index + 1}: {w.scripts_done}/{w.total} scripts · {w.videos_done}/{w.total} videos
-                        </span>
-                      ))}
-                    </div>
-                  )}
-
-                  <div className="batch-items-list">
-                    {b.items.map((it) => (
-                      <div className="batch-item-row" key={it.id}>
-                        <div style={{ minWidth: 200, flex: 1 }}>
-                          <b>
-                            #{it.id} · {it.title}
-                          </b>
-                          <div className="muted">
-                            Script: {it.has_script ? 'Done' : it.status === 'canceled' ? 'Canceled' : 'Pending'} · Video:{' '}
-                            {it.rendered_url || it.staged_video_url
-                              ? `${it.rendered_url ? 'Rendered' : 'Cloud Staged'} (${it.subtitle_style} captions)`
-                              : it.job_type === 'render' && it.job_status === 'running'
-                                ? `Rendering ${it.job_progress}%`
-                                : it.job_type === 'render' && it.job_status === 'pending'
-                                  ? it.job_error
-                                    ? `Retry queued (${it.job_progress}%)`
-                                    : 'Queued for render'
-                                  : it.job_type === 'render' && it.job_status === 'failed'
-                                    ? 'Failed'
-                                    : it.status}
-                            {it.job_error ? ` · ${it.job_error}` : ''}
-                          </div>
-                          {!it.rendered_url && !it.staged_video_url && it.job_type === 'render' && it.job_status === 'running' && (
-                            <div className="progress-track" style={{ marginTop: 4, height: 5 }}>
-                              <div className="progress-fill" style={{ width: `${Math.max(4, it.job_progress || 0)}%` }} />
-                            </div>
-                          )}
-                        </div>
-                        <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-                          {it.subtitle_url && (
-                            <button
-                              type="button"
-                              className="button secondary"
-                              onClick={() => onDownloadSrt(it.subtitle_url, it.id)}
-                            >
-                              <Download size={12} /> .srt
-                            </button>
-                          )}
-                          {(it.rendered_url || it.staged_video_url) && (
-                            <button
-                              type="button"
-                              className="button primary"
-                              onClick={() => focusDraftForUpload(it.id)}
-                            >
-                              Upload / Captions
-                            </button>
-                          )}
-                          {it.status !== 'canceled' && it.status !== 'published' && (
-                            <button
-                              type="button"
-                              className="delete-link"
-                              disabled={busy}
-                              onClick={() =>
-                                act(() => api(`/content/${it.id}/cancel`, { method: 'POST' }), `Canceled #${it.id}`)
-                              }
-                            >
-                              Cancel
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </article>
-              );
-            })}
-          </div>
-        ) : (
-          <p className="muted" style={{ marginTop: 10 }}>
-            No batch or render runs yet. Click "Create &amp; Render Video" or "Plan 30 Days" to start.
-          </p>
-        )}
-      </section>
-
-      <div className="two-col" ref={publishControlsRef}>
+    <div style={{ display: 'grid', gap: 18 }}>
+      <div className="two-col" ref={uploadBoxRef}>
         <section className="panel">
           <div className="panel-header">
             <div>
-              <h2>Explicit Publish Controls &amp; Subtitles / Captions</h2>
-              <p>Simulation mode is {settings.simulation_mode ? 'ON' : 'OFF'}. Review video caption, hashtags, and .srt closed captions before uploading.</p>
+              <h2>Upload Video &amp; Captions</h2>
+              <p>Review title, hashtags, and .srt captions before posting to YouTube or Instagram.</p>
             </div>
           </div>
 
           <div className="auth-form" style={{ marginTop: 14 }}>
-            <label className="auth-field">
-              Select rendered & approved draft
+            <label>
+              Choose video
               <select value={selectedDraftId} onChange={(e) => setSelectedDraftId(e.target.value)}>
-                <option value="">Choose a draft…</option>
+                <option value="">Select a video…</option>
                 {drafts.map((d) => (
                   <option key={d.id} value={d.id}>
-                    #{d.id} · {d.title} [{d.approval_status}] {d.rendered_url || d.staged_video_url ? '· MP4 ready' : '· Not rendered'}
+                    {d.title} — {d.rendered_url || d.staged_video_url ? 'Video ready' : 'Needs render'} (
+                    {d.approval_status === 'approved' ? 'Approved' : 'Needs review'})
                   </option>
                 ))}
               </select>
@@ -3124,269 +3730,192 @@ function PublishingAndQueue({
             {selectedDraft && (
               <>
                 {selectedChannel?.platform === 'youtube' && (
-                  <label className="auth-field">
-                    Upload Title (YouTube / Shorts, max 100 chars)
+                  <label>
+                    YouTube / Shorts Title
                     <input value={uploadTitle} maxLength={100} onChange={(e) => setUploadTitle(e.target.value)} />
                   </label>
                 )}
 
-                <label className="auth-field">
-                  {selectedChannel?.platform === 'youtube'
-                    ? 'YouTube Description, Caption & Hashtags'
-                    : 'Instagram Reel Caption & Hashtags'}
+                <label>
+                  Caption, Description &amp; Hashtags
                   <textarea
                     rows={4}
                     value={uploadCaption}
                     onChange={(e) => setUploadCaption(e.target.value)}
-                    placeholder="Edit caption, description, and hashtags before uploading…"
+                    placeholder="Edit description and hashtags…"
                   />
                 </label>
 
                 <div className="checklist">
-                  <div className="checklist-item" style={{ flexWrap: 'wrap', gap: 8 }}>
-                    <span>
-                      <b>Subtitles &amp; Captions (.srt)</b> — Style: <code>{selectedDraft.subtitle_style || 'Bold'}</code>
-                    </span>
-                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  <div className="checklist-item">
+                    <span>Subtitles (.srt file)</span>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                       {selectedDraft.subtitle_url && (
                         <>
                           <button
                             type="button"
-                            className="button secondary"
+                            className="button secondary sm"
                             onClick={() => (showSrtEditor ? setShowSrtEditor(false) : loadSrtForEditor())}
                           >
-                            {showSrtEditor ? 'Hide .srt' : 'Edit .srt Captions'}
+                            {showSrtEditor ? 'Hide Editor' : 'Edit .srt'}
                           </button>
                           <button
                             type="button"
-                            className="button secondary"
+                            className="button secondary sm"
                             onClick={() => onDownloadSrt(selectedDraft.subtitle_url, selectedDraft.id)}
                           >
-                            <Download size={12} /> Download .srt
+                            <Download size={13} /> Download .srt
                           </button>
                         </>
                       )}
-                      <button type="button" className="button secondary" disabled={busy} onClick={saveUploadMetadata}>
-                        Save Caption
+                      <button type="button" className="button secondary sm" disabled={busy} onClick={saveUploadMetadata}>
+                        Save Changes
                       </button>
                     </div>
                   </div>
 
-                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11 }}>
+                  {showSrtEditor && (
+                    <textarea
+                      rows={6}
+                      className="mono"
+                      value={srtDraftText}
+                      onChange={(e) => setSrtDraftText(e.target.value)}
+                    />
+                  )}
+
+                  <label className="checkbox-row">
                     <input type="checkbox" checked={uploadSubtitles} onChange={(e) => setUploadSubtitles(e.target.checked)} />
                     <span>
                       {selectedChannel?.platform === 'youtube'
-                        ? 'Upload native .srt Closed Caption track to YouTube on publish (plus burned-in captions)'
-                        : 'Include script caption transcript in Instagram Reel caption if needed'}
+                        ? 'Upload closed caption (.srt) track to YouTube'
+                        : 'Include transcript in Instagram Reel caption'}
                     </span>
                   </label>
+                </div>
 
-                  {selectedChannel?.platform === 'youtube' && uploadSubtitles && (
-                    <div className="meta-chips" style={{ margin: 0 }}>
-                      <span className={`meta-chip ${ytHasCaptionScope ? 'ok' : 'warn'}`}>
-                        {ytHasCaptionScope
-                          ? 'YouTube CC upload scope granted (youtube.force-ssl)'
-                          : 'Burned-in captions ready · Reconnect YouTube OAuth to upload native .srt CC track'}
-                      </span>
-                    </div>
-                  )}
-
-                  {selectedChannel?.platform === 'youtube' && (
-                    <label className="auth-field">
-                      Subtitle / Audio Language
-                      <select value={subtitleLanguage} onChange={(e) => setSubtitleLanguage(e.target.value)}>
-                        {['English', 'Hindi', 'Hinglish', 'Spanish'].map((x) => (
-                          <option key={x} value={x}>
-                            {x}
-                          </option>
-                        ))}
+                {selectedChannel?.platform === 'youtube' && (
+                  <div className="form-grid" style={{ margin: 0 }}>
+                    <label>
+                      YouTube Privacy
+                      <select value={privacyStatus} onChange={(e) => setPrivacyStatus(e.target.value)}>
+                        <option value="private">Private</option>
+                        <option value="unlisted">Unlisted</option>
+                        <option value="public">Public</option>
                       </select>
                     </label>
-                  )}
-
-                  {showSrtEditor && (
-                    <label className="auth-field">
-                      SRT Subtitle Cue Editor
-                      <textarea
-                        rows={6}
-                        value={srtDraftText}
-                        onChange={(e) => setSrtDraftText(e.target.value)}
-                        style={{ fontFamily: 'monospace', fontSize: 11 }}
-                      />
+                    <label>
+                      Schedule date/time (optional)
+                      <input type="datetime-local" value={publishAt} onChange={(e) => setPublishAt(e.target.value)} />
                     </label>
-                  )}
-                </div>
-              </>
-            )}
-
-            {selectedChannel?.platform === 'youtube' && (
-              <>
-                <label className="auth-field">
-                  YouTube Privacy (defaults to private)
-                  <select value={privacyStatus} onChange={(e) => setPrivacyStatus(e.target.value)}>
-                    <option value="private">Private (Recommended default)</option>
-                    <option value="unlisted">Unlisted</option>
-                    <option value="public">Public</option>
-                  </select>
-                </label>
-                <label className="auth-field">
-                  Optional Scheduled publishAt (only when privacy = private)
-                  <input type="datetime-local" value={publishAt} onChange={(e) => setPublishAt(e.target.value)} />
-                </label>
-              </>
-            )}
-
-            {selectedChannel?.platform === 'instagram' && (
-              <div className="checklist">
-                <b>Instagram Reel Default Bucket Checklist</b>
-                {(settings.storage?.items || []).map((item) => (
-                  <div className="checklist-item" key={item.key}>
-                    <span>{item.label || item.key}</span>
-                    <span className={`meta-chip ${item.configured ? 'ok' : 'warn'}`}>
-                      {item.configured ? 'Ready' : 'Optional / Missing'}
-                    </span>
-                  </div>
-                ))}
-                {selectedDraft && (
-                  <div className="checklist-item">
-                    <span>Draft staged in default bucket ({settings.storage?.defaultBucket || 'default'})</span>
-                    <span className={`meta-chip ${selectedDraft.staged_video_url ? 'ok' : 'warn'}`}>
-                      {selectedDraft.staged_video_url ? 'Staged' : 'Auto-stages on live publish'}
-                    </span>
                   </div>
                 )}
-              </div>
-            )}
 
-            {selectedDraft && selectedChannel && (
-              <div className="checklist">
-                <b>Upload Pre-Flight Checklist</b>
-                <div className="checklist-item">
-                  <span>1. Rendered MP4 Video</span>
-                  {draftHasMp4 ? (
-                    <span className="meta-chip ok">
-                      {selectedDraft.rendered_url ? 'Rendered Ready' : 'Cloud Bucket Ready'}
-                    </span>
-                  ) : (
-                    <button
-                      type="button"
-                      className="button secondary"
-                      disabled={busy}
-                      onClick={() =>
-                        act(
-                          () =>
-                            api(`/content/${selectedDraft.id}/render`, {
-                              method: 'POST',
-                              body: JSON.stringify({ async: true }),
-                            }),
-                          'Video render queued',
-                        )
-                      }
-                    >
-                      Queue Render MP4
-                    </button>
-                  )}
-                </div>
-
-                <div className="checklist-item">
-                  <span>2. Draft Review Approval</span>
-                  {selectedDraft.approval_status === 'approved' ? (
-                    <span className="meta-chip ok">Approved</span>
-                  ) : (
-                    <button
-                      type="button"
-                      className="button primary"
-                      disabled={busy}
-                      onClick={() =>
-                        act(
-                          () =>
-                            api(`/content/${selectedDraft.id}/approve`, {
-                              method: 'POST',
-                              body: JSON.stringify({ approval_status: 'approved' }),
-                            }),
-                          'Draft approved for upload',
-                        )
-                      }
-                    >
-                      <CheckCircle2 size={13} /> Approve Draft Now
-                    </button>
-                  )}
-                </div>
-
-                <div className="checklist-item">
-                  <span>3. {selectedChannel.platform === 'youtube' ? 'YouTube' : 'Instagram'} OAuth</span>
-                  {selectedChannel.connected &&
-                  ((selectedChannel.platform === 'youtube' && ytHasUploadScope) ||
-                    (selectedChannel.platform === 'instagram' && igHasPublishScope)) ? (
-                    <span className="meta-chip ok">Connected ({selectedChannel.account_label || 'OAuth'})</span>
-                  ) : (
-                    <button
-                      type="button"
-                      className="button secondary"
-                      onClick={() => onNavigatePage?.('Channel Manager')}
-                    >
-                      {selectedChannel.connected ? 'Reconnect OAuth Scopes' : 'Connect in Channel Manager'}
-                    </button>
-                  )}
-                </div>
-
-                <div className="checklist-item">
-                  <span>4. Upload Mode</span>
-                  <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-                    <span className={`meta-chip ${settings.simulation_mode ? 'warn' : 'ok'}`}>
-                      {settings.simulation_mode ? 'Simulation ON (Test Only)' : 'Live Upload Mode'}
-                    </span>
-                    <button
-                      type="button"
-                      className="button secondary"
-                      disabled={busy}
-                      onClick={() =>
-                        act(
-                          () =>
-                            api('/settings', {
-                              method: 'PATCH',
-                              body: JSON.stringify({ simulation_mode: !settings.simulation_mode }),
-                            }),
-                          settings.simulation_mode ? 'Live upload mode enabled' : 'Simulation mode enabled',
-                        )
-                      }
-                    >
-                      {settings.simulation_mode ? 'Switch to Live Upload' : 'Switch to Simulation'}
-                    </button>
+                {selectedChannel && (
+                  <div className="checklist">
+                    <div className="checklist-item">
+                      <span>1. Video File</span>
+                      {draftHasMp4 ? (
+                        <span className="status-text ok">Ready</span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="button secondary sm"
+                          disabled={busy}
+                          onClick={() =>
+                            act(
+                              () => api(`/content/${selectedDraft.id}/render`, { method: 'POST', body: JSON.stringify({ async: true }) }),
+                              'Rendering video…',
+                            )
+                          }
+                        >
+                          Render Video
+                        </button>
+                      )}
+                    </div>
+                    <div className="checklist-item">
+                      <span>2. Script Approval</span>
+                      {selectedDraft.approval_status === 'approved' ? (
+                        <span className="status-text ok">Approved</span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="button primary sm"
+                          disabled={busy}
+                          onClick={() =>
+                            act(
+                              () =>
+                                api(`/content/${selectedDraft.id}/approve`, {
+                                  method: 'POST',
+                                  body: JSON.stringify({ approval_status: 'approved' }),
+                                }),
+                              'Approved for upload',
+                            )
+                          }
+                        >
+                          Approve Now
+                        </button>
+                      )}
+                    </div>
+                    <div className="checklist-item">
+                      <span>3. Channel Sign-In</span>
+                      {selectedChannel.connected &&
+                      ((selectedChannel.platform === 'youtube' && ytHasUploadScope) ||
+                        (selectedChannel.platform === 'instagram' && igHasPublishScope)) ? (
+                        <span className="status-text ok">Connected</span>
+                      ) : (
+                        <button type="button" className="button secondary sm" onClick={onOpenChannels}>
+                          Connect in Channels
+                        </button>
+                      )}
+                    </div>
+                    <div className="checklist-item">
+                      <span>4. Upload Mode</span>
+                      <button
+                        type="button"
+                        className="button secondary sm"
+                        disabled={busy}
+                        onClick={() =>
+                          act(
+                            () =>
+                              api('/settings', {
+                                method: 'PATCH',
+                                body: JSON.stringify({ simulation_mode: !settings.simulation_mode }),
+                              }),
+                            settings.simulation_mode ? 'Live upload mode turned ON' : 'Test mode turned ON',
+                          )
+                        }
+                      >
+                        {settings.simulation_mode ? 'Test Mode (Switch to Live)' : 'Live Upload Mode'}
+                      </button>
+                    </div>
                   </div>
-                </div>
-              </div>
-            )}
+                )}
 
-            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11 }}>
-              <input type="checkbox" checked={confirmLive} onChange={(e) => setConfirmLive(e.target.checked)} />
-              <span>I confirm publishing this approved video asset with captions/subtitles to the connected platform.</span>
-            </label>
+                <label className="checkbox-row">
+                  <input type="checkbox" checked={confirmLive} onChange={(e) => setConfirmLive(e.target.checked)} />
+                  <span>I confirm this video &amp; captions are ready to publish.</span>
+                </label>
 
-            {publishError && (
-              <div className="error-banner" style={{ margin: 0 }}>
-                <AlertTriangle size={15} />
-                <span>{publishError}</span>
-              </div>
-            )}
-            {publishNotice && (
-              <div className="toast" style={{ margin: 0 }}>
-                {publishNotice}
-              </div>
-            )}
+                {publishError && (
+                  <div className="error-banner" style={{ margin: 0 }}>
+                    <AlertTriangle size={15} />
+                    <span>{publishError}</span>
+                  </div>
+                )}
+                {publishNotice && (
+                  <div className="callout" style={{ margin: 0, background: 'var(--ok-bg)', borderColor: 'var(--ok-border)', color: 'var(--ok-text)' }}>
+                    <CheckCircle2 size={15} />
+                    <span>{publishNotice}</span>
+                  </div>
+                )}
 
-            {selectedDraft && selectedChannel && (
-              <button
-                type="button"
-                className="button primary"
-                disabled={busy}
-                onClick={handlePublishSubmit}
-              >
-                <Send size={14} />{' '}
-                {settings.simulation_mode
-                  ? `Test ${selectedChannel.platform} Publish (Simulation)`
-                  : `Publish Live to ${selectedChannel.platform}`}
-              </button>
+                <button type="button" className="button primary wide" disabled={busy} onClick={handlePublishSubmit}>
+                  <Send size={15} />
+                  {settings.simulation_mode
+                    ? `Test Upload (${selectedChannel?.platform || 'Channel'})`
+                    : `Publish Live to ${selectedChannel?.platform === 'youtube' ? 'YouTube' : 'Instagram'}`}
+                </button>
+              </>
             )}
           </div>
         </section>
@@ -3394,103 +3923,62 @@ function PublishingAndQueue({
         <section className="panel">
           <div className="panel-header">
             <div>
-              <h2>Persistent Queue &amp; Batch Scheduling</h2>
+              <h2>Queue &amp; Published History</h2>
               <p>
-                Worker: {dashboard?.scheduler_paused ? 'Paused' : 'Active'} · Automation:{' '}
-                <b>{settings.automation_enabled ? 'ON' : 'OFF'}</b> · Simulation:{' '}
-                <b>{settings.simulation_mode ? 'ON' : 'OFF'}</b>
+                Scheduler: {dashboard?.scheduler_paused ? 'Paused' : 'Running'} · {published.length} live video(s)
               </p>
             </div>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', gap: 8 }}>
               <button
-                className="button secondary"
-                onClick={() => act(() => api('/scheduler/pause', { method: 'POST' }), 'Scheduler paused')}
+                type="button"
+                className="button secondary sm"
+                onClick={() => act(() => api('/scheduler/pause', { method: 'POST' }), 'Queue paused')}
               >
-                <Pause size={14} /> Pause
+                <Pause size={13} /> Pause
               </button>
               <button
-                className="button primary"
-                onClick={() => act(() => api('/scheduler/resume', { method: 'POST' }), 'Scheduler resumed')}
+                type="button"
+                className="button primary sm"
+                onClick={() => act(() => api('/scheduler/resume', { method: 'POST' }), 'Queue resumed')}
               >
-                <Play size={14} /> Resume
-              </button>
-              <button
-                className="delete-link"
-                disabled={busy || jobs.filter((j) => ['pending', 'running', 'scheduled'].includes(j.status)).length === 0}
-                onClick={() =>
-                  act(
-                    () => api('/jobs/cancel-bulk', { method: 'POST', body: JSON.stringify({}) }),
-                    'Canceled all queued & scheduled jobs',
-                  )
-                }
-              >
-                <XCircle size={14} /> Cancel Upcoming Queue
+                <Play size={13} /> Resume
               </button>
             </div>
           </div>
-          <div className="checklist" style={{ marginTop: 10, marginBottom: 10 }}>
-            <b>Batch Review &amp; Automated Publishing ({drafts.filter((d) => d.rendered_url && d.approval_status === 'pending_review').length} rendered awaiting review)</b>
-            <p className="muted" style={{ fontSize: 11, margin: 0 }}>
-              Automated publishing only runs for explicitly approved &amp; rendered drafts when Simulation Mode is OFF and Automation is ON in Settings.
-            </p>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 6 }}>
-              <button
-                className="button secondary"
-                disabled={busy || drafts.filter((d) => d.status !== 'queued' && d.script).length === 0}
-                onClick={() =>
-                  act(
-                    () =>
-                      api('/content/approve-and-schedule', {
-                        method: 'POST',
-                        body: JSON.stringify({ schedule_live: false }),
-                      }),
-                    'Ready drafts approved',
-                  )
-                }
-              >
-                <CheckCircle2 size={14} /> Approve Ready Drafts
-              </button>
-              <button
-                className="button primary"
-                disabled={busy || !confirmLive || drafts.filter((d) => d.rendered_url).length === 0}
-                title={!confirmLive ? 'Check the confirmation box on the left first' : ''}
-                onClick={() =>
-                  act(
-                    () =>
-                      api('/content/approve-and-schedule', {
-                        method: 'POST',
-                        body: JSON.stringify({ schedule_live: true, confirm_schedule: confirmLive }),
-                      }),
-                    'Approved & queued for scheduled publishing window',
-                  )
-                }
-              >
-                <Send size={14} /> Approve &amp; Schedule Batch
-              </button>
-            </div>
-          </div>
-          {jobs.length ? (
-            jobs.map((j) => (
-              <div className="job-row" key={j.id} style={{ flexDirection: 'column', alignItems: 'stretch' }}>
+
+          <div className="checklist" style={{ marginTop: 14 }}>
+            {jobs.slice(0, 8).map((j) => (
+              <div className="checklist-item" key={j.id} style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <b>
-                    #{j.id} · {j.job_type} ({j.stage}) — {j.progress}%
+                    {j.job_type.replaceAll('_', ' ')} — {j.progress}%
                   </b>
-                  <span className={`job-status ${j.status}`}>{j.status}</span>
+                  <span
+                    className={`status-text ${
+                      j.status === 'ready' || j.status === 'published'
+                        ? 'ok'
+                        : j.status === 'failed' || j.status === 'canceled'
+                          ? 'err'
+                          : 'info'
+                    }`}
+                  >
+                    {j.status}
+                  </span>
                 </div>
-                {j.error && <small style={{ color: '#ff9da3' }}>{j.error}</small>}
-                {j.logs?.length > 0 && <small>{j.logs[j.logs.length - 1]}</small>}
+                {j.error && <div className="meta-line" style={{ color: 'var(--err-text)' }}>{j.error}</div>}
                 <div className="draft-actions">
                   {['failed', 'canceled'].includes(j.status) && (
                     <button
-                      className="button secondary"
-                      onClick={() => act(() => api(`/jobs/${j.id}/retry`, { method: 'POST' }), 'Job requeued')}
+                      type="button"
+                      className="button secondary sm"
+                      onClick={() => act(() => api(`/jobs/${j.id}/retry`, { method: 'POST' }), 'Retrying job')}
                     >
                       Retry
                     </button>
                   )}
                   {['pending', 'running', 'scheduled'].includes(j.status) && (
                     <button
+                      type="button"
                       className="delete-link"
                       onClick={() => act(() => api(`/jobs/${j.id}/cancel`, { method: 'POST' }), 'Job canceled')}
                     >
@@ -3499,495 +3987,177 @@ function PublishingAndQueue({
                   )}
                 </div>
               </div>
-            ))
-          ) : (
-            <p className="muted" style={{ marginTop: 12 }}>No jobs in queue.</p>
+            ))}
+            {jobs.length === 0 && <p className="muted">No active or recent upload jobs.</p>}
+          </div>
+
+          {published.length > 0 && (
+            <div style={{ marginTop: 16 }}>
+              <b style={{ display: 'block', marginBottom: 8 }}>Published Videos</b>
+              <div className="checklist">
+                {published.slice(0, 6).map((p) => (
+                  <div className="checklist-item" key={p.id}>
+                    <span>
+                      <b>{p.platform.toUpperCase()}</b> · {new Date(p.published_at).toLocaleDateString()} ({p.privacy_status})
+                    </span>
+                    {p.platform_url && (
+                      <a className="source-link" href={p.platform_url} target="_blank" rel="noreferrer">
+                        Open Video <ArrowUpRight size={13} />
+                      </a>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
           )}
         </section>
       </div>
 
-      <section className="panel" style={{ marginTop: 14 }}>
-        <div className="panel-header">
-          <div>
-            <h2>Confirmed Platform Publications ({published.length})</h2>
-            <p>Only real API-confirmed YouTube & Instagram uploads appear here.</p>
-          </div>
-        </div>
-        {published.length ? (
-          published.map((p) => (
-            <div className="job-row" key={p.id}>
-              <div>
-                <b>
-                  {p.platform.toUpperCase()} · {p.platform_post_id} ({p.privacy_status})
-                </b>
-                <small>{new Date(p.published_at).toLocaleString()}</small>
-              </div>
-              {p.platform_url && (
-                <a className="source-link" href={p.platform_url} target="_blank" rel="noreferrer">
-                  View on {p.platform} <ArrowUpRight size={12} />
-                </a>
-              )}
-            </div>
-          ))
-        ) : (
-          <p className="muted" style={{ marginTop: 10 }}>No live uploads recorded yet.</p>
-        )}
-      </section>
-    </>
-  );
-}
-
-function AnalyticsPage({ channels }) {
-  const [selectedId, setSelectedId] = useState('');
-  const [days, setDays] = useState(28);
-  const [report, setReport] = useState(null);
-  const [loading, setLoading] = useState(false);
-
-  useEffect(() => {
-    if (channels.length && !selectedId) setSelectedId(String(channels[0].id));
-  }, [channels, selectedId]);
-
-  async function fetchReport() {
-    if (!selectedId) return;
-    setLoading(true);
-    try {
-      const data = await api(`/analytics/${selectedId}?days=${days}`);
-      setReport(data);
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  return (
-    <section className="panel">
-      <div className="panel-header" style={{ flexWrap: 'wrap', gap: 12 }}>
-        <div>
-          <h2>Official Platform Analytics</h2>
-          <p>Displays verified YouTube Data/Analytics or Meta Instagram Graph API metrics with timestamps and exact permission messages.</p>
-        </div>
-        <div className="trend-controls">
-          <select value={selectedId} onChange={(e) => setSelectedId(e.target.value)}>
-            <option value="">Choose channel</option>
-            {channels.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name} ({c.platform})
-              </option>
-            ))}
-          </select>
-          <select value={days} onChange={(e) => setDays(Number(e.target.value))}>
-            <option value={7}>Last 7 days</option>
-            <option value={28}>Last 28 days</option>
-            <option value={90}>Last 90 days</option>
-          </select>
-          <button className="button primary" disabled={!selectedId || loading} onClick={fetchReport}>
-            <RefreshCw size={14} className={loading ? 'spin' : ''} /> Fetch Real Metrics
-          </button>
-        </div>
-      </div>
-
-      {report ? (
-        <div style={{ marginTop: 14 }}>
-          <div className="meta-chips">
-            <span className="meta-chip">Source: {report.metric_source}</span>
-            <span className="meta-chip">Range: {report.time_range}</span>
-            <span className="meta-chip">Updated: {new Date(report.fetched_at).toLocaleString()}</span>
-          </div>
-          {report.unavailable_reason && (
-            <div className="callout" style={{ marginTop: 10 }}>
-              <AlertTriangle size={15} />
-              <span>{report.unavailable_reason}</span>
-            </div>
-          )}
-          {report.metrics && (
-            <div className="analytics-grid">
-              {Object.entries(report.metrics).map(([k, v]) => (
-                <div className="analytics-tile" key={k}>
-                  <small>{k.replaceAll('_', ' ')}</small>
-                  <b>{v ?? 'Unavailable'}</b>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      ) : (
-        <Empty icon={BarChart3} title="No analytics loaded" body="Select a connected channel and click Fetch Real Metrics." />
-      )}
-    </section>
-  );
-}
-
-function ProfilePage({ firebaseUser, verifiedMe, onRefreshAuth, onLogout, act, syncStateRef }) {
-  const [confirmText, setConfirmText] = useState('');
-  const [delError, setDelError] = useState('');
-  const emailVerified = Boolean(verifiedMe?.email_verified ?? firebaseUser?.emailVerified);
-
-  async function handleDeleteAccount() {
-    setDelError('');
-    try {
-      await purgeUserWorkspaceFromFirestore(firebaseUser?.uid);
-      if (syncStateRef?.current) {
-        syncStateRef.current.knownDocs.clear();
-        syncStateRef.current.hashes.clear();
-      }
-      await api('/account', {
-        method: 'DELETE',
-        body: JSON.stringify({ confirm: confirmText }),
-      });
-      await deleteCurrentFirebaseAccount();
-      await onLogout();
-    } catch (err) {
-      setDelError(mapFirebaseAuthError(err));
-    }
-  }
-
-  return (
-    <div className="two-col">
       <section className="panel">
         <div className="panel-header">
           <div>
-            <h2>Firebase Account Profile</h2>
-            <p>Verified server-side from your Firebase ID token via /api/auth/me</p>
+            <h2>All Scripts &amp; Rendered Videos ({drafts.length})</h2>
+            <p>Review scripts, check facts, preview rendered MP4s, or trigger a fresh video render.</p>
           </div>
         </div>
-        <div className="checklist" style={{ marginTop: 14 }}>
-          <div className="checklist-item">
-            <span>Firebase UID</span>
-            <code>{verifiedMe?.uid || firebaseUser.uid}</code>
-          </div>
-          <div className="checklist-item">
-            <span>Email</span>
-            <b>{verifiedMe?.email || firebaseUser.email}</b>
-          </div>
-          <div className="checklist-item">
-            <span>Verification Status</span>
-            <span className={`role-tag ${emailVerified ? 'verified' : 'unverified'}`}>
-              {emailVerified ? 'Verified' : 'Unverified'}
-            </span>
-          </div>
-        </div>
-        <div className="draft-actions">
-          {!emailVerified && (
-            <button
-              className="button secondary"
-              onClick={() => act(() => resendVerificationEmail(), 'Verification email sent')}
-            >
-              Resend Verification Email
-            </button>
-          )}
-          <button
-            className="button secondary"
-            onClick={async () => {
-              await reloadFirebaseUser();
-              await onRefreshAuth();
-            }}
-          >
-            Refresh Verification Status
-          </button>
-          <button className="button primary" onClick={onLogout}>
-            <LogOut size={14} /> Sign Out
-          </button>
-        </div>
-      </section>
+        {drafts.length ? (
+          <div className="draft-list">
+            {drafts.map((d) => (
+              <article className="draft-card" key={d.id}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, flexWrap: 'wrap' }}>
+                  <div>
+                    <b style={{ fontSize: 15 }}>{d.title}</b>
+                    <div className="meta-line">
+                      {d.duration_seconds}s · {d.status} · {d.language}
+                    </div>
+                  </div>
+                  <span
+                    className={`status-text ${
+                      d.approval_status === 'approved' ? 'ok' : d.approval_status === 'rejected' ? 'err' : 'warn'
+                    }`}
+                  >
+                    {d.approval_status === 'approved'
+                      ? 'Approved'
+                      : d.approval_status === 'rejected'
+                        ? 'Skipped'
+                        : 'Needs Review'}
+                  </span>
+                </div>
 
-      <section className="panel danger-zone">
-        <div className="panel-header">
-          <div>
-            <h2>Delete Studio Account</h2>
-            <p>Revokes platform OAuth tokens, deletes all SQLite records/media owned by your UID, and deletes your Firebase Auth user.</p>
+                <div className="draft-detail-box">
+                  {d.hook && (
+                    <div>
+                      <h4>Opening Hook</h4>
+                      <div>{d.hook}</div>
+                    </div>
+                  )}
+                  <div>
+                    <h4>Voiceover Script</h4>
+                    <div style={{ whiteSpace: 'pre-wrap' }}>{d.script}</div>
+                  </div>
+                  {d.cited_source_urls?.length > 0 && (
+                    <div>
+                      <h4>Sources Cited</h4>
+                      <ul>
+                        {d.cited_source_urls.map((u, idx) => (
+                          <li key={idx}>
+                            <a className="source-link" href={u} target="_blank" rel="noreferrer">
+                              {u}
+                            </a>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+
+                <div className="draft-actions">
+                  <button
+                    type="button"
+                    className="button primary sm"
+                    disabled={busy || d.approval_status === 'approved'}
+                    onClick={() =>
+                      act(
+                        () => api(`/content/${d.id}/approve`, { method: 'POST', body: JSON.stringify({ approval_status: 'approved' }) }),
+                        'Approved',
+                      )
+                    }
+                  >
+                    <CheckCircle2 size={14} /> Approve
+                  </button>
+                  <button
+                    type="button"
+                    className="button secondary sm"
+                    disabled={busy || d.status === 'canceled' || d.status === 'published' || d.status === 'rendering'}
+                    onClick={() =>
+                      act(
+                        () =>
+                          api(`/content/${d.id}/render`, {
+                            method: 'POST',
+                            body: JSON.stringify({ include_narration: true, async: true }),
+                          }),
+                        'Video render started',
+                      )
+                    }
+                  >
+                    <Video size={14} /> {d.status === 'rendering' ? 'Rendering…' : d.rendered_url ? 'Re-Render Video' : 'Render Video'}
+                  </button>
+                  {(d.rendered_url || d.staged_video_url) && (
+                    <>
+                      <button type="button" className="button secondary sm" onClick={() => loadVideoPreview(d)}>
+                        Watch Video
+                      </button>
+                      <button
+                        type="button"
+                        className="button subtle sm"
+                        onClick={() => setSelectedDraftId(String(d.id))}
+                      >
+                        <Send size={13} /> Select for Upload
+                      </button>
+                    </>
+                  )}
+                  {d.subtitle_url && (
+                    <button type="button" className="button secondary sm" onClick={() => onDownloadSrt(d.subtitle_url, d.id)}>
+                      <Download size={13} /> .srt
+                    </button>
+                  )}
+                  {d.status !== 'canceled' && d.status !== 'published' && (
+                    <button
+                      type="button"
+                      className="delete-link"
+                      disabled={busy}
+                      onClick={() => act(() => api(`/content/${d.id}/cancel`, { method: 'POST' }), 'Video canceled')}
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </div>
+
+                {previewUrls[d.id] && (
+                  <div>
+                    <video className="video-preview" controls src={previewUrls[d.id]} />
+                  </div>
+                )}
+              </article>
+            ))}
           </div>
-        </div>
-        {delError && (
-          <div className="error-banner" style={{ marginTop: 10 }}>
-            <AlertTriangle size={14} />
-            <span>{delError}</span>
-          </div>
+        ) : (
+          <Empty
+            icon={Clapperboard}
+            title="No videos created yet"
+            body="Switch to Create & Plan Campaign to make your first video."
+          />
         )}
-        <div className="auth-form" style={{ marginTop: 12 }}>
-          <label className="auth-field">
-            Type DELETE MY ACCOUNT to confirm
-            <input
-              value={confirmText}
-              onChange={(e) => setConfirmText(e.target.value)}
-              placeholder="DELETE MY ACCOUNT"
-            />
-          </label>
-          <button
-            className="danger-btn"
-            disabled={confirmText !== 'DELETE MY ACCOUNT'}
-            onClick={handleDeleteAccount}
-          >
-            Permanently Delete My Account & Data
-          </button>
-        </div>
       </section>
     </div>
   );
 }
 
-function AiChannelAgentManager({ channels, agentRuns, settings, act, busy, onNavigatePage }) {
-  const [selectedChannelId, setSelectedChannelId] = useState('');
-  const [agentEnabled, setAgentEnabled] = useState(false);
-  const [agentAutoApprove, setAgentAutoApprove] = useState(false);
-  const [agentGoal, setAgentGoal] = useState('');
-  const [runGoal, setRunGoal] = useState('');
-  const [allowAutoApproveRun, setAllowAutoApproveRun] = useState(false);
-  const [lastRun, setLastRun] = useState(null);
+/* ============================================================================
+   5. ACCOUNT & SETTINGS (PREFERENCES + VOICE + AI PROVIDER + PROFILE)
+   ============================================================================ */
 
-  useEffect(() => {
-    if (channels.length && !selectedChannelId) {
-      setSelectedChannelId(String(channels[0].id));
-    }
-  }, [channels, selectedChannelId]);
-
-  const selectedChannel = channels.find((c) => String(c.id) === selectedChannelId) || null;
-
-  useEffect(() => {
-    if (!selectedChannel) return;
-    setAgentEnabled(Boolean(selectedChannel.agent_enabled));
-    setAgentAutoApprove(Boolean(selectedChannel.agent_auto_approve));
-    setAgentGoal(selectedChannel.agent_goal || '');
-    setAllowAutoApproveRun(Boolean(selectedChannel.agent_auto_approve));
-  }, [
-    selectedChannel?.id,
-    selectedChannel?.agent_enabled,
-    selectedChannel?.agent_auto_approve,
-    selectedChannel?.agent_goal,
-  ]);
-
-  async function savePolicy(e) {
-    e.preventDefault();
-    if (!selectedChannelId) return;
-    await act(
-      () =>
-        api(`/channels/${selectedChannelId}/agent-policy`, {
-          method: 'PATCH',
-          body: JSON.stringify({
-            agent_enabled: agentEnabled,
-            agent_auto_approve: agentAutoApprove,
-            agent_goal: agentGoal.trim(),
-          }),
-        }),
-      'AI Channel Agent policy saved',
-    );
-  }
-
-  async function runAgentNow(e) {
-    e.preventDefault();
-    if (!selectedChannelId) return;
-    const res = await act(async () => {
-      const result = await api('/agent/run', {
-        method: 'POST',
-        body: JSON.stringify({
-          channel_id: Number(selectedChannelId),
-          goal: runGoal.trim() || agentGoal.trim() || undefined,
-          allow_auto_approve: allowAutoApproveRun,
-        }),
-      });
-      setLastRun(result);
-      return result;
-    }, 'AI Channel Agent run completed');
-    if (res?.run_id) {
-      setRunGoal('');
-    }
-  }
-
-  const visibleRuns = useMemo(() => {
-    if (!selectedChannelId) return agentRuns;
-    const matching = agentRuns.filter((r) => String(r.channel_id) === selectedChannelId);
-    return matching.length > 0 ? matching : agentRuns;
-  }, [agentRuns, selectedChannelId]);
-
-  return (
-    <>
-      <section className="panel" style={{ marginBottom: 14 }}>
-        <div className="panel-header" style={{ flexWrap: 'wrap', gap: 12 }}>
-          <div>
-            <h2>Autonomous AI Channel Manager (Free-Tier Agent)</h2>
-            <p>
-              Uses free-tier Gemini 4-Hydrogen reasoning + Search grounding + tool calling (or local Ollama fallback) to audit channels, discover trending topics, tune strategy, draft voiceover scripts, and queue synchronous visual MP4 renders.
-            </p>
-          </div>
-          <div style={{ minWidth: 220 }}>
-            <select value={selectedChannelId} onChange={(e) => setSelectedChannelId(e.target.value)} style={{ width: '100%' }}>
-              <option value="">Select channel to manage</option>
-              {channels.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name} · {c.platform}
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
-        <div className="meta-chips" style={{ marginTop: 10 }}>
-          <span className={`meta-chip ${settings.gemini_configured ? 'ok' : 'warn'}`}>
-            Agent Brain: {settings.gemini_configured ? 'Gemini 4-Hydrogen (Free Tier)' : `Ollama (${settings.ollama_model || 'fallback'})`}
-          </span>
-          <span className={`meta-chip ${settings.tts_provider === 'gemini' ? 'ok' : 'warn'}`}>
-            Voiceover: {settings.tts_provider === 'gemini' ? `Gemini 3.8 Flash-Lite TTS (${settings.tts_voice || 'Kore'})` : 'TTS Disabled'}
-          </span>
-          <span className="meta-chip ok">Visuals: Synced Scene Photos + Vector Cards (1080×1920)</span>
-          <span className={`meta-chip ${settings.automation_enabled ? 'ok' : 'warn'}`}>
-            Background Auto-Pilot: {settings.automation_enabled ? 'ON' : 'OFF (enable in Settings)'}
-          </span>
-        </div>
-      </section>
-
-      {!channels.length ? (
-        <section className="panel">
-          <Empty
-            icon={Bot}
-            title="Create a channel first"
-            body="Set up at least one YouTube or Instagram channel in Channel Manager before launching the AI Channel Agent."
-            action={() => onNavigatePage('Channel Manager')}
-          />
-        </section>
-      ) : (
-        <div className="two-col">
-          <section className="panel">
-            <div className="panel-header">
-              <div>
-                <h2>Channel Autonomy Policy</h2>
-                <p>Configure autonomous maintenance cadence and approval boundaries for {selectedChannel?.name}.</p>
-              </div>
-            </div>
-            <form className="checklist" style={{ marginTop: 12 }} onSubmit={savePolicy}>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
-                <input type="checkbox" checked={agentEnabled} onChange={(e) => setAgentEnabled(e.target.checked)} />
-                <span>Enable autonomous background agent when pipeline has &lt; 3 ready videos</span>
-              </label>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
-                <input type="checkbox" checked={agentAutoApprove} onChange={(e) => setAgentAutoApprove(e.target.checked)} />
-                <span>Allow agent to auto-approve rendered drafts that cite verified research sources</span>
-              </label>
-              <label>
-                Persistent Channel Goal / Strategy Focus
-                <input
-                  value={agentGoal}
-                  maxLength={400}
-                  onChange={(e) => setAgentGoal(e.target.value)}
-                  placeholder="e.g. Research daily trending tech breakthroughs and keep 3 days of voiceover Shorts ready"
-                />
-              </label>
-              <button type="submit" className="button secondary" disabled={busy || !selectedChannelId}>
-                <ShieldCheck size={14} /> Save Channel Agent Policy
-              </button>
-            </form>
-
-            <form className="checklist" style={{ marginTop: 14 }} onSubmit={runAgentNow}>
-              <b>Run AI Channel Agent Now</b>
-              <label>
-                Custom Mission for This Run (Optional)
-                <input
-                  value={runGoal}
-                  maxLength={400}
-                  onChange={(e) => setRunGoal(e.target.value)}
-                  placeholder="e.g. Find 2 high-retention stories today, draft voiceover scripts, and queue MP4 renders"
-                />
-              </label>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11 }}>
-                <input
-                  type="checkbox"
-                  checked={allowAutoApproveRun}
-                  onChange={(e) => setAllowAutoApproveRun(e.target.checked)}
-                />
-                <span>Allow auto-approval of verified drafts generated during this run</span>
-              </label>
-              <button type="submit" className="button primary wide" disabled={busy || !selectedChannelId}>
-                <Bot size={15} /> {busy ? 'Agent Reasoning & Executing…' : 'Launch Free-Tier AI Channel Agent'}
-              </button>
-            </form>
-
-            {lastRun && (
-              <div className="draft-detail-box" style={{ marginTop: 14 }}>
-                <div>
-                  <h4>
-                    Latest Run #{lastRun.run_id} · {lastRun.provider}:{lastRun.model} ({lastRun.status})
-                  </h4>
-                  <p style={{ margin: '6px 0' }}>{lastRun.summary}</p>
-                </div>
-                {lastRun.actions?.length > 0 && (
-                  <div>
-                    <h4>Actions Taken</h4>
-                    <ul>
-                      {lastRun.actions.map((a, idx) => (
-                        <li key={idx}>{a}</li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-                <div className="draft-actions">
-                  <button type="button" className="button secondary" onClick={() => onNavigatePage('Content & Media')}>
-                    <Clapperboard size={13} /> Inspect Drafts &amp; Videos
-                  </button>
-                  <button type="button" className="button primary" onClick={() => onNavigatePage('Publishing & Queue')}>
-                    <Send size={13} /> Open Render Queue
-                  </button>
-                </div>
-              </div>
-            )}
-          </section>
-
-          <section className="panel">
-            <div className="panel-header">
-              <div>
-                <h2>Agent Execution History ({visibleRuns.length})</h2>
-                <p>Tool calls, research lookups, strategy updates, and render jobs dispatched by the agent.</p>
-              </div>
-            </div>
-            {visibleRuns.length ? (
-              visibleRuns.map((run) => (
-                <div className="job-row" key={run.id} style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                    <b>
-                      #{run.id} · {run.channel_name || `Channel #${run.channel_id}`} ({run.trigger_type})
-                    </b>
-                    <span className={`job-status ${run.status === 'completed' ? 'ready' : run.status === 'failed' ? 'failed' : 'running'}`}>
-                      {run.status}
-                    </span>
-                  </div>
-                  <small style={{ color: '#9ea4b8' }}>
-                    {run.provider}:{run.model} · {new Date(run.created_at).toLocaleString()}
-                  </small>
-                  {run.summary && <div style={{ fontSize: 12, lineHeight: 1.45 }}>{run.summary}</div>}
-                  {run.error && <small style={{ color: '#ff9da3' }}>{run.error}</small>}
-                  {run.actions?.length > 0 && (
-                    <div className="meta-chips">
-                      {run.actions.map((actItem, idx) => (
-                        <span className="meta-chip ok" key={idx}>
-                          {actItem}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                  {run.steps?.length > 0 && (
-                    <details style={{ fontSize: 11, color: '#9ea4b8' }}>
-                      <summary style={{ cursor: 'pointer' }}>{run.steps.length} agent tool step(s)</summary>
-                      <ul style={{ margin: '6px 0 0 16px' }}>
-                        {run.steps.map((s, idx) => (
-                          <li key={idx}>
-                            <code>{s.tool}</code> — {s.resultSummary || s.resultPreview}
-                          </li>
-                        ))}
-                      </ul>
-                    </details>
-                  )}
-                </div>
-              ))
-            ) : (
-              <Empty
-                icon={Bot}
-                title="No agent runs yet"
-                body="Click Launch Free-Tier AI Channel Agent to let the agent audit, research trends, write voice+visual scripts, and queue renders."
-              />
-            )}
-          </section>
-        </div>
-      )}
-    </>
-  );
-}
-
-function SettingsPage({ settings, act, busy }) {
+function AccountSettingsPage({ firebaseUser, verifiedMe, settings, onRefreshAuth, onLogout, act, busy, syncStateRef }) {
   const [confirmAuto, setConfirmAuto] = useState(false);
   const [llmProvider, setLlmProvider] = useState(settings.llm_provider || 'gemini');
   const [ollamaUrl, setOllamaUrl] = useState(settings.ollama_url || '');
@@ -3995,6 +4165,10 @@ function SettingsPage({ settings, act, busy }) {
   const [ollamaModels, setOllamaModels] = useState([]);
   const [ollamaStatusMsg, setOllamaStatusMsg] = useState('');
   const [ollamaStatusErr, setOllamaStatusErr] = useState('');
+
+  const [confirmText, setConfirmText] = useState('');
+  const [delError, setDelError] = useState('');
+  const emailVerified = Boolean(verifiedMe?.email_verified ?? firebaseUser?.emailVerified);
 
   useEffect(() => {
     setLlmProvider(settings.llm_provider || 'gemini');
@@ -4022,143 +4196,171 @@ function SettingsPage({ settings, act, busy }) {
           setOllamaModels(list);
           if (list.length > 0 && !ollamaModel.trim()) {
             setOllamaModel(list[0].id);
-            await api('/settings', {
-              method: 'PATCH',
-              body: JSON.stringify({ ollama_model: list[0].id }),
-            });
+            await api('/settings', { method: 'PATCH', body: JSON.stringify({ ollama_model: list[0].id }) });
           }
           setOllamaStatusMsg(
             list.length
-              ? `Connected to Ollama! Found ${list.length} model(s): ${list.map((m) => m.id).join(', ')}`
-              : 'Connected to Ollama, but no models are pulled yet. Run: ollama pull llama3.2',
+              ? `Connected! Found ${list.length} model(s): ${list.map((m) => m.id).join(', ')}`
+              : 'Connected, but no models are installed yet.',
           );
         } catch (err) {
           setOllamaModels([]);
           setOllamaStatusErr(err.message);
         }
       }
-    }, 'AI & Ollama settings saved');
+    }, 'AI settings saved');
+  }
+
+  async function handleDeleteAccount() {
+    setDelError('');
+    try {
+      await purgeUserWorkspaceFromFirestore(firebaseUser?.uid);
+      if (syncStateRef?.current) {
+        syncStateRef.current.knownDocs.clear();
+        syncStateRef.current.hashes.clear();
+      }
+      await api('/account', {
+        method: 'DELETE',
+        body: JSON.stringify({ confirm: confirmText }),
+      });
+      await deleteCurrentFirebaseAccount();
+      await onLogout();
+    } catch (err) {
+      setDelError(mapFirebaseAuthError(err));
+    }
   }
 
   return (
     <div className="two-col">
-      <section className="panel">
-        <div className="panel-header">
-          <div>
-            <h2>Safety & Automation Controls</h2>
-            <p>All secrets stay server-side in environment variables / AI Studio Secrets.</p>
+      <div style={{ display: 'grid', gap: 16 }}>
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <h2>Safety, Voiceover &amp; Automation</h2>
+              <p>Control when videos can upload live and pick your AI speaker voice.</p>
+            </div>
           </div>
-        </div>
-        <div className="checklist" style={{ marginTop: 14 }}>
-          <div className="checklist-item">
-            <span>All-Free Mode (Free-Tier Gemini Models & Default Bucket Only)</span>
-            <button
-              className="button secondary"
-              disabled={busy}
-              onClick={() =>
-                act(
-                  () => api('/settings', { method: 'PATCH', body: JSON.stringify({ free_tier_only: !settings.free_tier_only }) }),
-                  `All-Free Mode ${!settings.free_tier_only ? 'enabled' : 'disabled'}`,
-                )
-              }
-            >
-              {settings.free_tier_only ? 'All-Free Active (Default)' : 'Paid Models Allowed'}
-            </button>
-          </div>
-          <div className="checklist-item">
-            <span>Free Narration Voiceover (Gemini 3.8 Flash-Lite TTS)</span>
-            <select
-              value={settings.tts_provider || 'gemini'}
-              disabled={busy}
-              onChange={(e) =>
-                act(
-                  () => api('/settings', { method: 'PATCH', body: JSON.stringify({ tts_provider: e.target.value }) }),
-                  `Narration provider set to ${e.target.value}`,
-                )
-              }
-            >
-              <option value="gemini">Gemini 3.8 Flash-Lite TTS (Free Tier · Default)</option>
-              <option value="none">Disabled (Video Audio Only)</option>
-            </select>
-          </div>
-          <div className="checklist-item">
-            <span>Voiceover Speaker Voice</span>
-            <select
-              value={settings.tts_voice || 'Kore'}
-              disabled={busy || settings.tts_provider === 'none'}
-              onChange={(e) =>
-                act(
-                  () => api('/settings', { method: 'PATCH', body: JSON.stringify({ tts_voice: e.target.value }) }),
-                  `Voiceover speaker set to ${e.target.value}`,
-                )
-              }
-            >
-              {['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr'].map((v) => (
-                <option key={v} value={v}>
-                  {v}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="checklist-item">
-            <span>Simulation Mode (blocks live YouTube/Meta uploads)</span>
-            <button
-              className="button secondary"
-              disabled={busy}
-              onClick={() =>
-                act(
-                  () => api('/settings', { method: 'PATCH', body: JSON.stringify({ simulation_mode: !settings.simulation_mode }) }),
-                  `Simulation mode ${!settings.simulation_mode ? 'enabled' : 'disabled'}`,
-                )
-              }
-            >
-              {settings.simulation_mode ? 'Enabled (Click to Disable)' : 'Disabled (Click to Enable)'}
-            </button>
-          </div>
-          <div className="checklist-item">
-            <span>Scheduled Automation (requires approval + non-simulation)</span>
-            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-              {!settings.automation_enabled && (
-                <label style={{ fontSize: 10, display: 'flex', gap: 4, alignItems: 'center' }}>
-                  <input type="checkbox" checked={confirmAuto} onChange={(e) => setConfirmAuto(e.target.checked)} />
-                  Confirm
-                </label>
-              )}
+          <div className="checklist" style={{ marginTop: 14 }}>
+            <div className="checklist-item">
+              <span>Free-Tier Models Only</span>
               <button
-                className="button secondary"
-                disabled={busy || (!settings.automation_enabled && !confirmAuto)}
+                type="button"
+                className="button secondary sm"
+                disabled={busy}
                 onClick={() =>
                   act(
-                    () =>
-                      api('/settings', {
-                        method: 'PATCH',
-                        body: JSON.stringify({
-                          automation_enabled: !settings.automation_enabled,
-                          confirm_automation: confirmAuto,
-                        }),
-                      }),
-                    `Automation ${!settings.automation_enabled ? 'enabled' : 'paused'}`,
+                    () => api('/settings', { method: 'PATCH', body: JSON.stringify({ free_tier_only: !settings.free_tier_only }) }),
+                    `Free-Tier Only ${!settings.free_tier_only ? 'enabled' : 'disabled'}`,
                   )
                 }
               >
-                {settings.automation_enabled ? 'Enabled (Turn Off)' : 'Off (Enable)'}
+                {settings.free_tier_only ? 'Free Models Only (ON)' : 'All Models Allowed'}
               </button>
             </div>
+            <div className="checklist-item">
+              <span>AI Voiceover</span>
+              <select
+                style={{ width: 'auto' }}
+                value={settings.tts_provider || 'gemini'}
+                disabled={busy}
+                onChange={(e) =>
+                  act(
+                    () => api('/settings', { method: 'PATCH', body: JSON.stringify({ tts_provider: e.target.value }) }),
+                    'Voiceover setting saved',
+                  )
+                }
+              >
+                <option value="gemini">Free Gemini Voiceover (Default)</option>
+                <option value="none">No Voiceover</option>
+              </select>
+            </div>
+            <div className="checklist-item">
+              <span>Speaker Voice</span>
+              <select
+                style={{ width: 'auto' }}
+                value={settings.tts_voice || 'Kore'}
+                disabled={busy || settings.tts_provider === 'none'}
+                onChange={(e) =>
+                  act(
+                    () => api('/settings', { method: 'PATCH', body: JSON.stringify({ tts_voice: e.target.value }) }),
+                    `Speaker changed to ${e.target.value}`,
+                  )
+                }
+              >
+                {['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr'].map((v) => (
+                  <option key={v} value={v}>
+                    {v}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="checklist-item">
+              <span>Test Mode (Blocks live platform uploads)</span>
+              <button
+                type="button"
+                className="button secondary sm"
+                disabled={busy}
+                onClick={() =>
+                  act(
+                    () => api('/settings', { method: 'PATCH', body: JSON.stringify({ simulation_mode: !settings.simulation_mode }) }),
+                    settings.simulation_mode ? 'Live uploads unlocked' : 'Test mode enabled',
+                  )
+                }
+              >
+                {settings.simulation_mode ? 'Test Mode ON (Turn Off)' : 'Test Mode OFF (Turn On)'}
+              </button>
+            </div>
+            <div className="checklist-item">
+              <span>Background Auto-Scheduling</span>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                {!settings.automation_enabled && (
+                  <label className="checkbox-row">
+                    <input type="checkbox" checked={confirmAuto} onChange={(e) => setConfirmAuto(e.target.checked)} />
+                    <span>Confirm</span>
+                  </label>
+                )}
+                <button
+                  type="button"
+                  className="button secondary sm"
+                  disabled={busy || (!settings.automation_enabled && !confirmAuto)}
+                  onClick={() =>
+                    act(
+                      () =>
+                        api('/settings', {
+                          method: 'PATCH',
+                          body: JSON.stringify({
+                            automation_enabled: !settings.automation_enabled,
+                            confirm_automation: confirmAuto,
+                          }),
+                        }),
+                      `Background automation ${!settings.automation_enabled ? 'enabled' : 'paused'}`,
+                    )
+                  }
+                >
+                  {settings.automation_enabled ? 'Enabled (Pause)' : 'Paused (Enable)'}
+                </button>
+              </div>
+            </div>
           </div>
-        </div>
+        </section>
 
-        <form className="checklist" style={{ marginTop: 14 }} onSubmit={saveAndTestOllama}>
-          <b>AI Provider &amp; Ollama Connection (Saved per Account)</b>
-          <div className="two-col">
+        <form className="panel" onSubmit={saveAndTestOllama}>
+          <div className="panel-header">
+            <div>
+              <h2>AI Brain &amp; Local Ollama Setup</h2>
+              <p>Use free-tier Gemini automatically or connect your own local Ollama server.</p>
+            </div>
+          </div>
+          <div className="form-grid">
             <label>
-              Default AI Provider
+              Preferred AI
               <select value={llmProvider} onChange={(e) => setLlmProvider(e.target.value)}>
-                <option value="gemini">Google Gemini SDK</option>
+                <option value="gemini">Google Gemini (Free Tier)</option>
                 <option value="ollama">Local Ollama / Tunnel</option>
               </select>
             </label>
             <label>
-              Default Ollama Model
+              Ollama Model Name
               {ollamaModels.length > 0 ? (
                 <select value={ollamaModel} onChange={(e) => setOllamaModel(e.target.value)}>
                   {ollamaModels.map((m) => (
@@ -4171,115 +4373,156 @@ function SettingsPage({ settings, act, busy }) {
                 <input
                   value={ollamaModel}
                   onChange={(e) => setOllamaModel(e.target.value)}
-                  placeholder="e.g. llama3.2 or qwen2.5:7b"
+                  placeholder="e.g. llama3.2"
                 />
               )}
             </label>
           </div>
-          <label>
-            Ollama Endpoint / Cloudflare Tunnel URL
+          <label style={{ marginBottom: 12 }}>
+            Ollama URL (optional)
             <input
               value={ollamaUrl}
               onChange={(e) => setOllamaUrl(e.target.value)}
-              placeholder="https://your-tunnel.trycloudflare.com or http://127.0.0.1:11434"
+              placeholder="http://127.0.0.1:11434 or Cloudflare tunnel HTTPS URL"
             />
           </label>
-          <small className="muted">
-            For Cloudflare Quick Tunnel on Windows, launch with:{' '}
-            <code>cloudflared tunnel --url http://localhost:11434 --http-host-header="localhost:11434"</code>
-          </small>
-          {ollamaStatusMsg && <div className="meta-chip ok">{ollamaStatusMsg}</div>}
+          {ollamaStatusMsg && (
+            <div className="status-text ok" style={{ marginBottom: 10 }}>
+              {ollamaStatusMsg}
+            </div>
+          )}
           {ollamaStatusErr && (
-            <div className="error-banner">
+            <div className="error-banner" style={{ marginBottom: 10 }}>
               <AlertTriangle size={14} />
               <span>{ollamaStatusErr}</span>
             </div>
           )}
-          <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
-            <button type="submit" className="button primary" disabled={busy}>
-              <RefreshCw size={14} /> Save &amp; Test Ollama
+          <button type="submit" className="button primary" disabled={busy}>
+            <RefreshCw size={14} /> Save &amp; Test AI Connection
+          </button>
+        </form>
+      </div>
+
+      <div style={{ display: 'grid', gap: 16 }}>
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <h2>Your Studio Account</h2>
+              <p>Email, backup sync status, and platform credentials readiness.</p>
+            </div>
+          </div>
+          <div className="checklist" style={{ marginTop: 14 }}>
+            <div className="checklist-item">
+              <span>Account Email</span>
+              <b>{verifiedMe?.email || firebaseUser.email}</b>
+            </div>
+            <div className="checklist-item">
+              <span>Email Verification</span>
+              <span className={`status-text ${emailVerified ? 'ok' : 'warn'}`}>
+                {emailVerified ? 'Verified' : 'Not verified'}
+              </span>
+            </div>
+            <div className="checklist-item">
+              <span>Gemini AI Key</span>
+              <span className={`status-text ${settings.gemini_configured ? 'ok' : 'warn'}`}>
+                {settings.gemini_configured ? 'Connected' : 'Not configured on server'}
+              </span>
+            </div>
+            <div className="checklist-item">
+              <span>YouTube OAuth</span>
+              <span className={`status-text ${settings.google_oauth_configured ? 'ok' : 'warn'}`}>
+                {settings.google_oauth_configured ? 'Ready' : 'Not configured'}
+              </span>
+            </div>
+            <div className="checklist-item">
+              <span>Instagram OAuth</span>
+              <span className={`status-text ${settings.meta_oauth_configured ? 'ok' : 'warn'}`}>
+                {settings.meta_oauth_configured ? 'Ready' : 'Not configured'}
+              </span>
+            </div>
+            <div className="checklist-item">
+              <span>Video Renderer (FFmpeg)</span>
+              <span className={`status-text ${settings.toolchain?.ffmpegAvailable ? 'ok' : 'err'}`}>
+                {settings.toolchain?.ffmpegAvailable ? 'Ready' : 'Missing'}
+              </span>
+            </div>
+          </div>
+          <div className="draft-actions" style={{ marginTop: 14 }}>
+            {!emailVerified && (
+              <button
+                type="button"
+                className="button secondary"
+                onClick={() => act(() => resendVerificationEmail(), 'Verification email sent')}
+              >
+                Resend Verification Email
+              </button>
+            )}
+            <button
+              type="button"
+              className="button secondary"
+              onClick={async () => {
+                await reloadFirebaseUser();
+                await onRefreshAuth();
+              }}
+            >
+              Refresh Status
+            </button>
+            <button type="button" className="button primary" onClick={onLogout}>
+              <LogOut size={14} /> Sign Out
             </button>
           </div>
-        </form>
+        </section>
 
-        <div className="checklist">
-          <b>Server Configuration Status</b>
-          <div className="checklist-item">
-            <span>Firebase Auth & Spark Free Tier</span>
-            <span className={`meta-chip ${settings.firebase_configured ? 'ok' : 'err'}`}>
-              {settings.firebase_configured ? 'Configured' : 'Missing'}
-            </span>
+        <section className="panel danger-zone">
+          <div className="panel-header">
+            <div>
+              <h2>Delete Account &amp; Data</h2>
+              <p>Permanently removes your channels, scripts, rendered videos, and login account.</p>
+            </div>
           </div>
-          <div className="checklist-item">
-            <span>Gemini API (GEMINI_API_KEY / GEMINI_MODEL)</span>
-            <span className={`meta-chip ${settings.gemini_configured ? 'ok' : 'warn'}`}>
-              {settings.gemini_configured ? settings.gemini_model || 'Key set · choose free model' : 'Not set'}
-            </span>
+          {delError && (
+            <div className="error-banner" style={{ marginTop: 10 }}>
+              <AlertTriangle size={14} />
+              <span>{delError}</span>
+            </div>
+          )}
+          <div className="auth-form" style={{ marginTop: 12 }}>
+            <label className="auth-field">
+              Type DELETE MY ACCOUNT to confirm
+              <input
+                value={confirmText}
+                onChange={(e) => setConfirmText(e.target.value)}
+                placeholder="DELETE MY ACCOUNT"
+              />
+            </label>
+            <button
+              type="button"
+              className="danger-btn"
+              disabled={confirmText !== 'DELETE MY ACCOUNT'}
+              onClick={handleDeleteAccount}
+            >
+              Permanently Delete My Account
+            </button>
           </div>
-          <div className="checklist-item">
-            <span>Ollama (100% Free Local LLM)</span>
-            <span className={`meta-chip ${settings.ollama_configured ? 'ok' : 'warn'}`}>
-              {settings.ollama_configured
-                ? `${settings.ollama_model || 'Model pending'} · ${settings.ollama_url}`
-                : 'Not set'}
-            </span>
-          </div>
-          <div className="checklist-item">
-            <span>YouTube OAuth (GOOGLE_CLIENT_ID/SECRET)</span>
-            <span className={`meta-chip ${settings.google_oauth_configured ? 'ok' : 'warn'}`}>
-              {settings.google_oauth_configured ? 'Configured' : 'Missing'}
-            </span>
-          </div>
-          <div className="checklist-item">
-            <span>Active YouTube Redirect URI</span>
-            <code>{settings.youtube_redirect_uri || `${window.location.origin}/api/oauth/youtube/callback`}</code>
-          </div>
-          <div className="checklist-item">
-            <span>Meta OAuth (META_APP_ID/SECRET)</span>
-            <span className={`meta-chip ${settings.meta_oauth_configured ? 'ok' : 'warn'}`}>
-              {settings.meta_oauth_configured ? 'Configured' : 'Missing'}
-            </span>
-          </div>
-          <div className="checklist-item">
-            <span>Active Instagram Redirect URI</span>
-            <code>{settings.meta_redirect_uri || `${window.location.origin}/api/oauth/instagram/callback`}</code>
-          </div>
-          <div className="checklist-item">
-            <span>Default Media Bucket ({settings.storage?.provider || 'firebase_default'})</span>
-            <span className={`meta-chip ${settings.storage?.ready ? 'ok' : 'warn'}`}>
-              {settings.storage?.ready ? settings.storage?.defaultBucket || 'Ready' : 'Not configured'}
-            </span>
-          </div>
-        </div>
-      </section>
+        </section>
+      </div>
+    </div>
+  );
+}
 
-      <section className="panel">
-        <div className="panel-header">
-          <div>
-            <h2>Database Backup & Recovery</h2>
-            <p>SQLite persistence + encrypted OAuth tokens</p>
-          </div>
-        </div>
-        <div className="draft-detail-box" style={{ marginTop: 14 }}>
-          <div>
-            <h4>Persistent Data Paths</h4>
-            <ul>
-              <li><code>data/studio.db</code> — SQLite database with forward schema migrations</li>
-              <li><code>data/assets/&lt;uid&gt;/</code> — Per-user imported source video assets</li>
-              <li><code>data/exports/&lt;uid&gt;/</code> — Per-user rendered 1080×1920 MP4 files</li>
-              <li>Token encryption source: <code>{settings.app_secret_source}</code></li>
-            </ul>
-          </div>
-          <div>
-            <h4>Backup & Restore Procedure</h4>
-            <ul>
-              <li>Stop the studio server before copying files so SQLite WAL journals flush cleanly.</li>
-              <li>Back up <code>data/studio.db</code>, <code>data/assets/</code>, <code>data/exports/</code>, and your <code>APP_SECRET</code> environment variable together.</li>
-              <li>Never commit <code>.env</code>, <code>data/</code>, or service account files to Git.</li>
-            </ul>
-          </div>
-        </div>
-      </section>
+function Empty({ icon: Icon, title, body, action, actionLabel = 'Open' }) {
+  return (
+    <div className="empty">
+      <div className="empty-icon">
+        <Icon size={20} />
+      </div>
+      <b>{title}</b>
+      <p>{body}</p>
+      {action && (
+        <button type="button" className="button primary sm" onClick={action}>
+          {actionLabel} <ArrowUpRight size={14} />
+        </button>
+      )}
     </div>
   );
 }

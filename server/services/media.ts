@@ -228,6 +228,23 @@ export function buildSpokenNarrationScript(params: {
     .slice(0, 2600);
 }
 
+function createTtsClient(): GoogleGenAI | null {
+  if (!config.geminiApiKey) return null;
+  return new GoogleGenAI({
+    apiKey: config.geminiApiKey,
+    apiVersion: 'v1beta',
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+}
+
+function createStandardGeminiClient(): GoogleGenAI | null {
+  if (!config.geminiApiKey) return null;
+  return new GoogleGenAI({
+    apiKey: config.geminiApiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+}
+
 export async function generateOptionalNarration(
   text: string,
   outAudioPath: string,
@@ -243,7 +260,8 @@ export async function generateOptionalNarration(
     throw new Error('Cannot synthesize narration from empty script text.');
   }
   if (provider === 'gemini') {
-    if (!config.geminiApiKey) {
+    const ttsAi = createTtsClient();
+    if (!ttsAi) {
       throw new Error('Gemini TTS selected, but GEMINI_API_KEY is not configured in server Secrets.');
     }
     const ttsModel = (config.geminiTtsModel || 'gemini-3.8-flash-lite-tts').trim();
@@ -252,16 +270,16 @@ export async function generateOptionalNarration(
     )
       ? String(options?.voiceName)
       : config.geminiTtsVoice || 'Kore';
-    const ai = new GoogleGenAI({
-      apiKey: config.geminiApiKey,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-    });
-    const response = await ai.models.generateContent({
+    const textPart: Record<string, unknown> = { text: cleanText };
+    if (options?.styleTone && options.styleTone.trim()) {
+      textPart.speechMetadata = { style: options.styleTone.trim().slice(0, 60) };
+    }
+    const response = await ttsAi.models.generateContent({
       model: ttsModel,
       contents: [
         {
           role: 'user',
-          parts: [{ text: cleanText }],
+          parts: [textPart],
         },
       ],
       config: {
@@ -271,7 +289,6 @@ export async function generateOptionalNarration(
             prebuiltVoiceConfig: { voiceName: chosenVoice },
           },
         },
-        ...(options?.styleTone ? { speechMetadata: { style: options.styleTone.slice(0, 60) } } : {}),
       },
     });
     const audioPart = response.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
@@ -308,6 +325,117 @@ export async function generateOptionalNarration(
     return;
   }
   throw new Error(`Narration provider "${provider}" is not configured with a valid voice model.`);
+}
+
+export async function synthesizeShortVoiceReply(
+  text: string,
+  voiceName?: string,
+): Promise<{ base64Audio: string; mimeType: 'audio/wav' } | null> {
+  const cleanText = String(text || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/[*_`#]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 750);
+  if (!cleanText) return null;
+  const ttsAi = createTtsClient();
+  if (!ttsAi) return null;
+  try {
+    const ttsModel = (config.geminiTtsModel || 'gemini-3.8-flash-lite-tts').trim();
+    const chosenVoice = VALID_GEMINI_TTS_VOICES.includes(
+      String(voiceName || '') as (typeof VALID_GEMINI_TTS_VOICES)[number],
+    )
+      ? String(voiceName)
+      : config.geminiTtsVoice || 'Kore';
+    const response = await ttsAi.models.generateContent({
+      model: ttsModel,
+      contents: [
+        {
+          role: 'user',
+          parts: [{ text: cleanText, speechMetadata: { style: 'Warm, conversational, clear' } }],
+        },
+      ],
+      config: {
+        responseModalities: ['AUDIO'],
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: { voiceName: chosenVoice },
+          },
+        },
+      },
+    });
+    const audioPart = response.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+    const rawBase64 = audioPart?.inlineData?.data;
+    if (!rawBase64) return null;
+    const wavBuf = ensureValidWavBuffer(Buffer.from(rawBase64, 'base64'), 24000, 1, 16);
+    return { base64Audio: wavBuf.toString('base64'), mimeType: 'audio/wav' };
+  } catch {
+    return null;
+  }
+}
+
+export async function transcribeAudioBuffer(
+  audioBuffer: Buffer,
+  mimeType = 'audio/webm',
+): Promise<{ text: string; model: string }> {
+  if (!audioBuffer || audioBuffer.length === 0) {
+    throw Object.assign(new Error('Audio payload is empty.'), { status: 400 });
+  }
+  if (audioBuffer.length > 15 * 1024 * 1024) {
+    throw Object.assign(new Error('Audio clip must be under 15 MB.'), { status: 413 });
+  }
+  const cleanMime = String(mimeType || 'audio/webm').split(';')[0].trim().toLowerCase();
+  const allowedMimes = new Set([
+    'audio/webm',
+    'audio/ogg',
+    'audio/wav',
+    'audio/wave',
+    'audio/x-wav',
+    'audio/mp4',
+    'audio/m4a',
+    'audio/aac',
+    'audio/mpeg',
+    'audio/mp3',
+    'audio/flac',
+    'video/webm',
+  ]);
+  if (!allowedMimes.has(cleanMime)) {
+    throw Object.assign(new Error(`Unsupported audio mime type: ${cleanMime}`), { status: 415 });
+  }
+
+  const ai = createStandardGeminiClient();
+  if (!ai) {
+    throw Object.assign(
+      new Error('Voice transcription requires GEMINI_API_KEY in server Secrets (or use browser voice / typing).'),
+      { status: 422 },
+    );
+  }
+  const model = 'gemini-3.5-transcribe';
+  const normalizedMime = cleanMime === 'video/webm' ? 'audio/webm' : cleanMime;
+  const response = await ai.models.generateContent({
+    model,
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          {
+            inlineData: {
+              mimeType: normalizedMime,
+              data: audioBuffer.toString('base64'),
+            },
+          },
+          {
+            text: 'Transcribe the creator voice command verbatim in plain text. Return only the spoken words without extra commentary.',
+          },
+        ],
+      },
+    ],
+  });
+  const transcript = (response.text || '').trim();
+  if (!transcript) {
+    throw Object.assign(new Error('Could not detect speech in audio clip. Try speaking closer to your mic.'), { status: 422 });
+  }
+  return { text: transcript, model };
 }
 
 function formatAssTime(totalSeconds: number): string {

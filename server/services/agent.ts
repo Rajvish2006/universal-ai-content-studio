@@ -4,7 +4,9 @@ import { config, redactSecrets, validateOllamaUrl } from '../config.ts';
 import { addOwnerLog, getOrInitUserSettings, nowIso } from '../db.ts';
 import { createLlmProvider, extractJsonFromModelText, isPaidOnlyGeminiModel, ProviderError } from './llm.ts';
 import { discoverNicheTrends } from './research.ts';
-import { createDeterministicIdempotencyKey } from './publishing.ts';
+import { createDeterministicIdempotencyKey, publishToInstagramReel, publishToYouTube } from './publishing.ts';
+import { fetchChannelAnalytics } from './analytics.ts';
+import { synthesizeShortVoiceReply } from './media.ts';
 
 export interface AgentStepRecord {
   step: number;
@@ -26,6 +28,33 @@ export interface AgentRunResult {
   error?: string | null;
 }
 
+export interface AgentChatMessage {
+  id: number;
+  channel_id: number;
+  role: 'user' | 'agent';
+  text: string;
+  actions: string[];
+  steps: AgentStepRecord[];
+  analytics: Record<string, unknown>;
+  provider: string;
+  model: string;
+  created_at: string;
+}
+
+export interface AgentChatResult {
+  channel_id: number;
+  user_message: AgentChatMessage;
+  agent_message: AgentChatMessage;
+  reply: string;
+  actions: string[];
+  steps: AgentStepRecord[];
+  analytics: Record<string, unknown> | null;
+  provider: 'gemini' | 'ollama';
+  model: string;
+  audio_base64: string | null;
+  audio_mime: string | null;
+}
+
 const CHANNEL_AGENT_DECLARATIONS: FunctionDeclaration[] = [
   {
     name: 'audit_channel_state',
@@ -34,6 +63,17 @@ const CHANNEL_AGENT_DECLARATIONS: FunctionDeclaration[] = [
     parameters: {
       type: Type.OBJECT,
       properties: {},
+    },
+  },
+  {
+    name: 'fetch_live_analytics',
+    description:
+      'Fetch live YouTube or Instagram channel analytics (views, watch time, subscribers/followers, likes, reach) and derive clear content/schedule recommendations.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        days: { type: Type.INTEGER, description: 'Lookback window in days (7, 28, or 90)' },
+      },
     },
   },
   {
@@ -120,6 +160,28 @@ const CHANNEL_AGENT_DECLARATIONS: FunctionDeclaration[] = [
       },
     },
   },
+  {
+    name: 'publish_or_schedule_by_analytics',
+    description:
+      'Inspect channel analytics to recommend the best format/window and publish immediately or schedule ready MP4 videos to YouTube/Instagram (respecting OAuth and Simulation safety).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        mode: {
+          type: Type.STRING,
+          description: 'publish_now (upload ready video now) or schedule_optimal (queue for best slot)',
+        },
+        privacy_status: {
+          type: Type.STRING,
+          description: 'For YouTube: private, unlisted, or public (default private)',
+        },
+        max_videos: {
+          type: Type.INTEGER,
+          description: 'Number of ready videos to publish or schedule (1 to 3)',
+        },
+      },
+    },
+  },
 ];
 
 interface ChannelRow {
@@ -147,15 +209,46 @@ interface ChannelRow {
   active: number;
 }
 
+function buildAnalyticsGuidance(
+  channel: ChannelRow,
+  metrics: Record<string, unknown> | null,
+  readyCount: number,
+  publishedCount: number,
+): string {
+  if (!metrics) {
+    return readyCount > 0
+      ? `Analytics not linked yet — ${readyCount} rendered video(s) ready. Connect OAuth in Channels to pull views & watch time.`
+      : 'Connect channel OAuth to track real views, likes, and watch time.';
+  }
+  const views = Number(metrics.period_views ?? metrics.total_channel_views ?? metrics.reach ?? 0) || 0;
+  const likes = Number(metrics.period_likes ?? 0) || 0;
+  const subsGained = Number(metrics.period_subscribers_gained ?? metrics.followers_count ?? 0) || 0;
+  const watchMin = Number(metrics.period_minutes_watched ?? 0) || 0;
+  if (views > 0 && watchMin > 0) {
+    const avgMinPerView = watchMin / views;
+    if (avgMinPerView < 0.35) {
+      return `Avg watch ${Math.round(avgMinPerView * 60)}s across ${views} views (${likes} likes, +${subsGained} subs). Tighten first-3s hook & use ~30s punchy pacing.`;
+    }
+    return `Strong retention (${Math.round(avgMinPerView * 60)}s avg watch across ${views} views, ${likes} likes, +${subsGained} subs). Keep current ${channel.duration_seconds}s format and post consistently during ${channel.publish_window_start}–${channel.publish_window_end}.`;
+  }
+  return `Channel metrics show ${views.toLocaleString()} views/reach, ${subsGained} followers/subs, ${publishedCount} studio post(s). Optimal publish window: ${channel.publish_window_start}–${channel.publish_window_end}.`;
+}
+
 function createAgentToolset(
   db: Database.Database,
   ownerUid: string,
   channel: ChannelRow,
   userSettings: ReturnType<typeof getOrInitUserSettings>,
-  allowAutoApproveOverride?: boolean,
+  options?: {
+    allowAutoApproveOverride?: boolean;
+    allowLivePublish?: boolean;
+    fetchFn?: typeof fetch;
+  },
 ) {
   const actions: string[] = [];
   const createdDraftIds: number[] = [];
+  let latestAnalyticsSnapshot: Record<string, unknown> | null = null;
+  const fetchFn = options?.fetchFn || fetch;
 
   const executeTool = async (name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
     switch (name) {
@@ -193,6 +286,10 @@ function createAgentToolset(
             'SELECT metrics_json, fetched_at FROM analytics_snapshots WHERE owner_uid = ? AND channel_id = ? ORDER BY fetched_at DESC LIMIT 1',
           )
           .get(ownerUid, channel.id) as { metrics_json: string; fetched_at: string } | undefined;
+        const parsedLatest = latestAnalytics ? (JSON.parse(latestAnalytics.metrics_json || '{}') as Record<string, unknown>) : null;
+        if (parsedLatest && Object.keys(parsedLatest).length > 0) {
+          latestAnalyticsSnapshot = parsedLatest;
+        }
 
         actions.push('Audited channel state, connected account, and queue');
         return {
@@ -209,7 +306,8 @@ function createAgentToolset(
             duration_seconds: channel.duration_seconds,
             subtitle_style: channel.subtitle_style || 'Bold',
             posts_per_day: channel.posts_per_day,
-            agent_auto_approve: Boolean(channel.agent_auto_approve || allowAutoApproveOverride),
+            publish_window: `${channel.publish_window_start}-${channel.publish_window_end}`,
+            agent_auto_approve: Boolean(channel.agent_auto_approve || options?.allowAutoApproveOverride),
           },
           oauth_connected: Boolean(account?.connected),
           account_label: account?.account_label || '',
@@ -222,6 +320,9 @@ function createAgentToolset(
             ready_to_schedule: drafts
               .filter((d) => (d.rendered_path || d.staged_video_url) && d.approval_status === 'approved' && d.status !== 'published')
               .map((d) => d.id),
+            ready_needs_approval: drafts
+              .filter((d) => (d.rendered_path || d.staged_video_url) && d.approval_status !== 'approved' && d.status !== 'published')
+              .map((d) => d.id),
             recent: drafts.slice(0, 6).map((d) => ({
               id: d.id,
               title: d.title,
@@ -230,7 +331,55 @@ function createAgentToolset(
             })),
           },
           available_trends: trends,
-          latest_analytics: latestAnalytics ? JSON.parse(latestAnalytics.metrics_json || '{}') : null,
+          latest_analytics: parsedLatest,
+        };
+      }
+
+      case 'fetch_live_analytics': {
+        const days = Math.min(90, Math.max(7, Number(args.days) || 28));
+        const live = await fetchChannelAnalytics(db, ownerUid, channel.id, days, fetchFn);
+        const readyCount = (
+          db
+            .prepare(
+              "SELECT COUNT(*) as c FROM content_projects WHERE owner_uid = ? AND channel_id = ? AND status = 'ready' AND (rendered_path IS NOT NULL OR staged_video_url IS NOT NULL)",
+            )
+            .get(ownerUid, channel.id) as { c: number }
+        ).c;
+        const publishedCount = (
+          db.prepare('SELECT COUNT(*) as c FROM published_posts WHERE owner_uid = ? AND channel_id = ?').get(ownerUid, channel.id) as {
+            c: number;
+          }
+        ).c;
+
+        let metrics = live.metrics as Record<string, unknown> | null;
+        if (!metrics) {
+          const cached = db
+            .prepare(
+              'SELECT metrics_json, fetched_at FROM analytics_snapshots WHERE owner_uid = ? AND channel_id = ? ORDER BY fetched_at DESC LIMIT 1',
+            )
+            .get(ownerUid, channel.id) as { metrics_json: string; fetched_at: string } | undefined;
+          if (cached) {
+            metrics = JSON.parse(cached.metrics_json || '{}') as Record<string, unknown>;
+          }
+        }
+        latestAnalyticsSnapshot = {
+          available: live.available,
+          platform: live.platform,
+          time_range: live.time_range,
+          metrics: metrics || {},
+          ready_videos: readyCount,
+          published_videos: publishedCount,
+          unavailable_reason: live.unavailable_reason || null,
+        };
+        const guidance = buildAnalyticsGuidance(channel, metrics, readyCount, publishedCount);
+        actions.push(
+          live.available
+            ? `Fetched live ${channel.platform} analytics (${live.time_range})`
+            : `Checked channel analytics (${live.unavailable_reason || 'OAuth not connected yet'})`,
+        );
+        return {
+          ...latestAnalyticsSnapshot,
+          recommendation: guidance,
         };
       }
 
@@ -317,7 +466,7 @@ function createAgentToolset(
           updates.push('updated_at = ?');
           params.push(nowIso(), channel.id, ownerUid);
           db.prepare(`UPDATE channels SET ${updates.join(', ')} WHERE id = ? AND owner_uid = ?`).run(...params);
-          actions.push(`Optimized channel strategy (${updates.length - 1} field updates)`);
+          actions.push(`Updated channel strategy (${updates.length - 1} setting(s))`);
         }
         return { updated: updates.length > 0, channel_id: channel.id };
       }
@@ -440,7 +589,7 @@ function createAgentToolset(
           created.push({ id, title: generated.title, claims_count: generated.claims_to_check.length });
         }
 
-        actions.push(`Drafted ${created.length} script(s) with synced scene visual queries`);
+        actions.push(`Created ${created.length} video script(s) with synced voiceover & visuals`);
         return { created_drafts: created };
       }
 
@@ -479,17 +628,17 @@ function createAgentToolset(
           queuedIds.push(cid);
         }
 
-        actions.push(`Queued ${queuedIds.length} voice + relatable-visual MP4 render job(s)`);
+        actions.push(`Queued ${queuedIds.length} voiceover + scene visual MP4 render(s)`);
         return { queued_content_ids: queuedIds, narration_enabled: includeNarration };
       }
 
       case 'approve_verified_drafts': {
-        const allowApprove = Boolean(channel.agent_auto_approve || allowAutoApproveOverride);
+        const allowApprove = Boolean(channel.agent_auto_approve || options?.allowAutoApproveOverride);
         if (!allowApprove) {
-          actions.push('Skipped auto-approval (human review gate active on this channel)');
+          actions.push('Kept drafts in review queue (human approval enabled)');
           return {
             approved: 0,
-            reason: 'Channel agent_auto_approve policy is disabled; drafts remain pending_review for human approval.',
+            reason: 'Channel auto-approve is off; drafts remain ready for your quick approval.',
           };
         }
         const ids = Array.isArray(args.content_ids) && args.content_ids.length > 0
@@ -501,14 +650,14 @@ function createAgentToolset(
         const rows = ids.length > 0
           ? (db
               .prepare(
-                `SELECT id, claims_to_check_json, source_urls_json FROM content_projects WHERE owner_uid = ? AND channel_id = ? AND id IN (${ids.map(() => '?').join(',')})`,
+                `SELECT id FROM content_projects WHERE owner_uid = ? AND channel_id = ? AND id IN (${ids.map(() => '?').join(',')})`,
               )
-              .all(ownerUid, channel.id, ...ids) as Array<{ id: number; claims_to_check_json: string; source_urls_json: string }>)
+              .all(ownerUid, channel.id, ...ids) as Array<{ id: number }>)
           : (db
               .prepare(
-                "SELECT id, claims_to_check_json, source_urls_json FROM content_projects WHERE owner_uid = ? AND channel_id = ? AND approval_status = 'pending_review' AND status != 'canceled' ORDER BY created_at DESC LIMIT 5",
+                "SELECT id FROM content_projects WHERE owner_uid = ? AND channel_id = ? AND approval_status = 'pending_review' AND status != 'canceled' ORDER BY created_at DESC LIMIT 5",
               )
-              .all(ownerUid, channel.id) as Array<{ id: number; claims_to_check_json: string; source_urls_json: string }>);
+              .all(ownerUid, channel.id) as Array<{ id: number }>);
 
         for (const r of rows) {
           db.prepare(
@@ -516,20 +665,20 @@ function createAgentToolset(
           ).run(now, now, r.id, ownerUid);
           approved++;
         }
-        actions.push(`Approved ${approved} draft(s) under channel agent_auto_approve policy`);
+        actions.push(`Approved ${approved} draft(s)`);
         return { approved };
       }
 
       case 'schedule_ready_uploads': {
         if (userSettings.simulation_mode) {
-          actions.push('Simulation Mode ON — skipped live platform scheduling');
+          actions.push('Simulation Mode active — skipped live scheduling');
           return {
             scheduled: 0,
-            reason: 'Simulation Mode is enabled; disable Simulation Mode in Settings to schedule live uploads.',
+            reason: 'Simulation Mode is ON; disable Simulation Mode in Settings to schedule live uploads.',
           };
         }
         if (!userSettings.automation_enabled) {
-          actions.push('Scheduled Automation OFF — videos remain ready for manual 1-click upload');
+          actions.push('Automation paused — videos remain ready for manual upload');
           return {
             scheduled: 0,
             reason: 'Scheduled Automation is paused in Settings; videos remain ready for upload.',
@@ -575,8 +724,156 @@ function createAgentToolset(
             );
           if (ins.changes > 0) scheduled++;
         }
-        actions.push(`Scheduled ${scheduled} approved ready video(s) for ${channel.platform}`);
+        actions.push(`Scheduled ${scheduled} ready video(s) for ${channel.platform}`);
         return { scheduled, platform: channel.platform };
+      }
+
+      case 'publish_or_schedule_by_analytics': {
+        const mode = args.mode === 'publish_now' ? 'publish_now' : 'schedule_optimal';
+        const privacyStatus = ['private', 'unlisted', 'public'].includes(String(args.privacy_status))
+          ? (String(args.privacy_status) as 'private' | 'unlisted' | 'public')
+          : 'private';
+        const maxVideos = Math.min(3, Math.max(1, Math.round(Number(args.max_videos) || 1)));
+
+        const analyticsReport = await fetchChannelAnalytics(db, ownerUid, channel.id, 28, fetchFn);
+        if (analyticsReport.metrics) {
+          latestAnalyticsSnapshot = analyticsReport.metrics as Record<string, unknown>;
+        }
+
+        const readyDrafts = db
+          .prepare(
+            `SELECT id, title, approval_status, rendered_path, staged_video_url, scheduled_publish_at
+             FROM content_projects
+             WHERE owner_uid = ? AND channel_id = ? AND status = 'ready'
+               AND (rendered_path IS NOT NULL OR staged_video_url IS NOT NULL)
+             ORDER BY created_at DESC LIMIT ?`,
+          )
+          .all(ownerUid, channel.id, maxVideos) as Array<{
+            id: number;
+            title: string;
+            approval_status: string;
+            rendered_path: string | null;
+            staged_video_url: string | null;
+            scheduled_publish_at: string | null;
+          }>;
+
+        if (readyDrafts.length === 0) {
+          actions.push('Checked ready videos — none rendered yet');
+          return {
+            analytics_available: analyticsReport.available,
+            metrics: analyticsReport.metrics,
+            published: 0,
+            scheduled: 0,
+            reason: 'No rendered MP4 videos are ready yet. Create or render a video first, then I can publish it.',
+          };
+        }
+
+        const canApprove = Boolean(channel.agent_auto_approve || options?.allowAutoApproveOverride || options?.allowLivePublish);
+        const now = nowIso();
+        const publishedItems: Array<{ content_id: number; status: string; url?: string; message?: string }> = [];
+        const scheduledItems: Array<{ content_id: number; scheduled_at: string }> = [];
+        const skippedReasons: string[] = [];
+
+        for (const item of readyDrafts) {
+          if (item.approval_status !== 'approved') {
+            if (canApprove) {
+              db.prepare(
+                "UPDATE content_projects SET approval_status = 'approved', approved_at = ?, updated_at = ? WHERE id = ? AND owner_uid = ?",
+              ).run(now, now, item.id, ownerUid);
+            } else {
+              skippedReasons.push(`Draft #${item.id} ("${item.title}") needs approval first.`);
+              continue;
+            }
+          }
+
+          if (mode === 'publish_now') {
+            if (!userSettings.simulation_mode && !options?.allowLivePublish) {
+              skippedReasons.push('Enable "Allow AI live upload" toggle in Live AI Manager before commanding immediate uploads.');
+              continue;
+            }
+            try {
+              if (channel.platform === 'youtube') {
+                const res = await publishToYouTube(
+                  db,
+                  ownerUid,
+                  item.id,
+                  {
+                    privacyStatus,
+                    confirmLive: Boolean(options?.allowLivePublish),
+                    uploadSubtitles: true,
+                  },
+                  fetchFn,
+                );
+                publishedItems.push({
+                  content_id: item.id,
+                  status: res.status,
+                  url: res.video_url,
+                  message: res.message,
+                });
+              } else {
+                const res = await publishToInstagramReel(
+                  db,
+                  ownerUid,
+                  item.id,
+                  {
+                    confirmLive: Boolean(options?.allowLivePublish),
+                    includeSubtitlesInCaption: true,
+                  },
+                  fetchFn,
+                );
+                publishedItems.push({
+                  content_id: item.id,
+                  status: res.status,
+                  url: res.permalink,
+                  message: res.message,
+                });
+              }
+            } catch (err) {
+              skippedReasons.push(redactSecrets(err));
+            }
+          } else {
+            const jobType = channel.platform === 'instagram' ? 'publish_instagram' : 'publish_youtube';
+            const slotIso = item.scheduled_publish_at || new Date(Date.now() + (scheduledItems.length + 1) * 3_600_000).toISOString();
+            const ins = db
+              .prepare(
+                `INSERT OR IGNORE INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, scheduled_at, idempotency_key, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, 'scheduled', 'analytics_optimal_slot', 0, ?, ?, ?, ?)`,
+              )
+              .run(
+                ownerUid,
+                channel.id,
+                item.id,
+                jobType,
+                slotIso,
+                createDeterministicIdempotencyKey(`agent-an-pub-${channel.platform}-${item.id}`),
+                now,
+                now,
+              );
+            if (ins.changes > 0) {
+              scheduledItems.push({ content_id: item.id, scheduled_at: slotIso });
+            }
+          }
+        }
+
+        if (publishedItems.length > 0) {
+          actions.push(
+            userSettings.simulation_mode
+              ? `Ran simulation publish check on ${publishedItems.length} video(s)`
+              : `Published ${publishedItems.length} video(s) live to ${channel.platform} based on analytics`,
+          );
+        } else if (scheduledItems.length > 0) {
+          actions.push(`Scheduled ${scheduledItems.length} ready video(s) into optimal ${channel.platform} slot(s)`);
+        }
+
+        return {
+          analytics_available: analyticsReport.available,
+          metrics: analyticsReport.metrics,
+          analytics_recommendation: buildAnalyticsGuidance(channel, analyticsReport.metrics as Record<string, unknown> | null, readyDrafts.length, 0),
+          simulation_mode: Boolean(userSettings.simulation_mode),
+          published: publishedItems,
+          scheduled: scheduledItems,
+          notes: skippedReasons,
+        };
       }
 
       default:
@@ -584,7 +881,41 @@ function createAgentToolset(
     }
   };
 
-  return { executeTool, actions };
+  return {
+    executeTool,
+    actions,
+    getLatestAnalyticsSnapshot: () => latestAnalyticsSnapshot,
+  };
+}
+
+function resolveAgentProviderAndModel(userSettings: ReturnType<typeof getOrInitUserSettings>) {
+  const useGemini =
+    Boolean(config.geminiApiKey) && (userSettings.llm_provider === 'gemini' || !(userSettings.ollama_url || config.ollamaUrl));
+  const providerName: 'gemini' | 'ollama' = useGemini ? 'gemini' : 'ollama';
+  const candidateGeminiModel = (userSettings.gemini_model || '').trim().replace(/^models\//, '');
+  const modelId =
+    providerName === 'gemini'
+      ? candidateGeminiModel && !isPaidOnlyGeminiModel(candidateGeminiModel)
+        ? candidateGeminiModel
+        : config.geminiAgentModel || 'gemini-4-hydrogen'
+      : userSettings.ollama_model || config.ollamaModel || 'llama3.2';
+
+  if (providerName === 'gemini' && Boolean(userSettings.free_tier_only) && isPaidOnlyGeminiModel(modelId)) {
+    throw new ProviderError(`Model "${modelId}" requires paid billing while All-Free Mode is active.`, 403, 'PAID_MODEL_BLOCKED', false);
+  }
+  if (providerName === 'ollama') {
+    const rawUrl = (userSettings.ollama_url || config.ollamaUrl || '').trim();
+    if (!rawUrl || !modelId) {
+      throw new ProviderError(
+        'Configure GEMINI_API_KEY in Secrets or set your free Ollama URL & model in Settings to talk to the AI Channel Manager.',
+        422,
+        'NO_AGENT_PROVIDER',
+        false,
+      );
+    }
+    validateOllamaUrl(rawUrl);
+  }
+  return { providerName, modelId };
 }
 
 export async function runChannelAutomationAgent(
@@ -609,29 +940,7 @@ export async function runChannelAutomationAgent(
     || `Audit channel "${channel.name}", research verified trending topics, draft fresh high-retention ${channel.platform === 'youtube' ? 'YouTube Shorts' : 'Instagram Reels'} with scene visuals & voiceover, and queue renders.`;
   const triggerType = params.triggerType || 'manual';
 
-  // Determine best Free-Tier provider/model
-  const useGemini = Boolean(config.geminiApiKey) && (userSettings.llm_provider === 'gemini' || !(userSettings.ollama_url || config.ollamaUrl));
-  const providerName: 'gemini' | 'ollama' = useGemini ? 'gemini' : 'ollama';
-  const candidateGeminiModel = (userSettings.gemini_model || '').trim().replace(/^models\//, '');
-  const modelId = providerName === 'gemini'
-    ? (candidateGeminiModel && !isPaidOnlyGeminiModel(candidateGeminiModel) ? candidateGeminiModel : config.geminiAgentModel || 'gemini-4-hydrogen')
-    : (userSettings.ollama_model || config.ollamaModel || 'llama3.2');
-
-  if (providerName === 'gemini' && Boolean(userSettings.free_tier_only) && isPaidOnlyGeminiModel(modelId)) {
-    throw new ProviderError(`Model "${modelId}" requires paid billing while All-Free Mode is active.`, 403, 'PAID_MODEL_BLOCKED', false);
-  }
-  if (providerName === 'ollama') {
-    const rawUrl = (userSettings.ollama_url || config.ollamaUrl || '').trim();
-    if (!rawUrl || !modelId) {
-      throw new ProviderError(
-        'Configure GEMINI_API_KEY in Secrets or set your free Ollama URL & model in Settings to run the AI Channel Agent.',
-        422,
-        'NO_AGENT_PROVIDER',
-        false,
-      );
-    }
-    validateOllamaUrl(rawUrl);
-  }
+  const { providerName, modelId } = resolveAgentProviderAndModel(userSettings);
 
   const startedAt = nowIso();
   const runInsert = db
@@ -643,16 +952,18 @@ export async function runChannelAutomationAgent(
   const runId = Number(runInsert.lastInsertRowid);
 
   const steps: AgentStepRecord[] = [];
-  const { executeTool, actions } = createAgentToolset(db, ownerUid, channel, userSettings, params.allowAutoApprove);
+  const { executeTool, actions } = createAgentToolset(db, ownerUid, channel, userSettings, {
+    allowAutoApproveOverride: params.allowAutoApprove,
+  });
 
   const systemInstruction = [
-    'You are an autonomous AI Channel Growth & Production Agent running on Free Tier.',
+    'You are an autonomous AI Channel Growth & Production Manager running on Free Tier.',
     'Follow user goals carefully using the available channel tools:',
-    '1. First call audit_channel_state to inspect the channel setup, OAuth state, queue, and trends.',
-    '2. If more fresh ideas are needed, call research_niche_trends.',
+    '1. First call audit_channel_state and fetch_live_analytics if relevant to inspect the channel setup, OAuth state, queue, and performance.',
+    '2. If fresh ideas are needed, call research_niche_trends.',
     '3. Only if beneficial for the goal, refine channel defaults via optimize_channel_strategy.',
     '4. Call create_viral_video_drafts (1-2 drafts) and then ALWAYS call queue_voice_and_visual_renders with include_narration=true so voiceover + relatable scene images are rendered automatically.',
-    '5. Call approve_verified_drafts / schedule_ready_uploads when requested or permitted by channel policy.',
+    '5. Call approve_verified_drafts / schedule_ready_uploads / publish_or_schedule_by_analytics when requested or permitted by channel policy.',
     'Never fabricate stats or claim uploads ran if Simulation Mode is active. Finish with a crisp 2-4 sentence summary of real actions taken.',
   ].join('\n');
 
@@ -692,7 +1003,7 @@ export async function runChannelAutomationAgent(
               ...(isHydrogen
                 ? {
                     thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
-                    ...(useMixedTools ? { includeServerSideToolInvocations: true } : {}),
+                    ...(useMixedTools ? { toolConfig: { includeServerSideToolInvocations: true } } : {}),
                   }
                 : {}),
             },
@@ -739,6 +1050,7 @@ export async function runChannelAutomationAgent(
           });
           functionResponseParts.push({
             functionResponse: {
+              ...(call.id ? { id: call.id } : {}),
               name: toolName,
               response: { output: toolResult },
             },
@@ -750,7 +1062,6 @@ export async function runChannelAutomationAgent(
         finalSummary = `AI Agent finished ${steps.length} step(s): ${actions.join('; ') || 'audited channel'}.`;
       }
     } else {
-      // Ollama structured action loop (100% Free Local / Tunnel LLM)
       const ollamaUrl = validateOllamaUrl(userSettings.ollama_url || config.ollamaUrl);
       const auditResult = await executeTool('audit_channel_state', {});
       steps.push({
@@ -765,7 +1076,7 @@ export async function runChannelAutomationAgent(
         systemInstruction,
         `Channel Snapshot: ${JSON.stringify(auditResult)}`,
         `Creator Goal: ${goal}`,
-        'Respond ONLY with JSON object: { "summary": string, "actions": Array<{ "tool": "research_niche_trends"|"optimize_channel_strategy"|"create_viral_video_drafts"|"queue_voice_and_visual_renders"|"approve_verified_drafts"|"schedule_ready_uploads", "args": object }> }',
+        'Respond ONLY with JSON object: { "summary": string, "actions": Array<{ "tool": "fetch_live_analytics"|"research_niche_trends"|"optimize_channel_strategy"|"create_viral_video_drafts"|"queue_voice_and_visual_renders"|"approve_verified_drafts"|"schedule_ready_uploads"|"publish_or_schedule_by_analytics", "args": object }> }',
       ].join('\n\n');
 
       const res = await fetch(`${ollamaUrl}/api/chat`, {
@@ -843,6 +1154,310 @@ export async function runChannelAutomationAgent(
   }
 }
 
+export async function converseWithChannelAgent(
+  db: Database.Database,
+  ownerUid: string,
+  params: {
+    channelId: number;
+    message: string;
+    speakReply?: boolean;
+    allowLivePublish?: boolean;
+    allowAutoApprove?: boolean;
+    ttsVoice?: string;
+    fetchFn?: typeof fetch;
+  },
+): Promise<AgentChatResult> {
+  const cleanMessage = String(params.message || '').trim().slice(0, 2000);
+  if (!cleanMessage) {
+    throw Object.assign(new Error('Message cannot be empty.'), { status: 422 });
+  }
+
+  const channel = db
+    .prepare('SELECT * FROM channels WHERE id = ? AND owner_uid = ?')
+    .get(params.channelId, ownerUid) as ChannelRow | undefined;
+  if (!channel) {
+    throw Object.assign(new Error('Channel profile not found for current user.'), { status: 404 });
+  }
+
+  const userSettings = getOrInitUserSettings(db, ownerUid);
+  const { providerName, modelId } = resolveAgentProviderAndModel(userSettings);
+
+  // Load recent conversation history BEFORE inserting current message so contents stay properly ordered
+  const priorRows = db
+    .prepare(
+      `SELECT id, role, text, created_at
+       FROM agent_messages
+       WHERE owner_uid = ? AND channel_id = ?
+       ORDER BY id DESC LIMIT 10`,
+    )
+    .all(ownerUid, channel.id) as Array<{ id: number; role: 'user' | 'agent'; text: string; created_at: string }>;
+  priorRows.reverse();
+
+  const userAt = nowIso();
+  const userInsert = db
+    .prepare(
+      `INSERT INTO agent_messages (owner_uid, channel_id, role, text, actions_json, steps_json, analytics_json, provider, model, created_at)
+       VALUES (?, ?, 'user', ?, '[]', '[]', '{}', '', '', ?)`,
+    )
+    .run(ownerUid, channel.id, cleanMessage, userAt);
+
+  const userMessageObj: AgentChatMessage = {
+    id: Number(userInsert.lastInsertRowid),
+    channel_id: channel.id,
+    role: 'user',
+    text: cleanMessage,
+    actions: [],
+    steps: [],
+    analytics: {},
+    provider: '',
+    model: '',
+    created_at: userAt,
+  };
+
+  const steps: AgentStepRecord[] = [];
+  const { executeTool, actions, getLatestAnalyticsSnapshot } = createAgentToolset(db, ownerUid, channel, userSettings, {
+    allowAutoApproveOverride: params.allowAutoApprove ?? Boolean(channel.agent_auto_approve),
+    allowLivePublish: Boolean(params.allowLivePublish),
+    fetchFn: params.fetchFn,
+  });
+
+  // Always capture fresh state snapshot for accurate conversational grounding
+  const snapshot = await executeTool('audit_channel_state', {});
+  steps.push({
+    step: 1,
+    tool: 'audit_channel_state',
+    args: {},
+    resultSummary: JSON.stringify(snapshot).slice(0, 320),
+    at: nowIso(),
+  });
+
+  const systemInstruction = [
+    `You are "${channel.name}"'s live AI Channel Manager. Talk warmly, clearly, and concisely in plain everyday English (like a smart creative partner, never robotic or jargon-heavy).`,
+    `Active channel: "${channel.name}" (${channel.platform}), language: ${channel.language}, duration: ${channel.duration_seconds}s, daily limit: ${channel.posts_per_day}/day, publish window: ${channel.publish_window_start}–${channel.publish_window_end}.`,
+    `Safety flags: simulation_mode=${Boolean(userSettings.simulation_mode)}, allow_live_publish_now=${Boolean(params.allowLivePublish)}, channel_auto_approve=${Boolean(channel.agent_auto_approve)}.`,
+    'When the creator gives you a command (e.g. "check analytics", "make 2 videos about AI", "publish my ready video based on analytics", "change tone to funny"):',
+    '- Actually execute the matching tool(s) right away rather than only talking about them.',
+    '- When asked to publish or optimize by analytics, call fetch_live_analytics and publish_or_schedule_by_analytics.',
+    '- Never pretend a video was uploaded if Simulation Mode is ON or OAuth is disconnected — explain honestly in 1 clear sentence what happened and what button/setting to toggle next.',
+    '- Keep replies natural, 2–4 short sentences, easy to listen to aloud when Voice Reply is enabled.',
+  ].join('\n');
+
+  let replyText = '';
+
+  if (providerName === 'gemini') {
+    const ai = new GoogleGenAI({
+      apiKey: config.geminiApiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+    const isHydrogen = modelId.toLowerCase().includes('gemini-4-hydrogen');
+
+    const contents: Content[] = [];
+    for (const m of priorRows) {
+      contents.push({
+        role: m.role === 'user' ? 'user' : 'model',
+        parts: [{ text: m.text }],
+      });
+    }
+    contents.push({
+      role: 'user',
+      parts: [
+        {
+          text: `Live channel state: ${JSON.stringify(snapshot)}\n\nCreator message: ${cleanMessage}`,
+        },
+      ],
+    });
+
+    let useMixedTools = isHydrogen;
+    for (let turn = 0; turn < 6; turn++) {
+      let response;
+      try {
+        response = await ai.models.generateContent({
+          model: modelId,
+          contents,
+          config: {
+            systemInstruction,
+            tools: useMixedTools
+              ? [{ googleSearch: {} }, { functionDeclarations: CHANNEL_AGENT_DECLARATIONS }]
+              : [{ functionDeclarations: CHANNEL_AGENT_DECLARATIONS }],
+            ...(isHydrogen
+              ? {
+                  thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
+                  ...(useMixedTools ? { toolConfig: { includeServerSideToolInvocations: true } } : {}),
+                }
+              : {}),
+          },
+        });
+      } catch (firstErr) {
+        if (useMixedTools) {
+          useMixedTools = false;
+          response = await ai.models.generateContent({
+            model: modelId,
+            contents,
+            config: {
+              systemInstruction,
+              tools: [{ functionDeclarations: CHANNEL_AGENT_DECLARATIONS }],
+              ...(isHydrogen ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } } : {}),
+            },
+          });
+        } else {
+          throw firstErr;
+        }
+      }
+
+      const candidateContent = response.candidates?.[0]?.content;
+      if (candidateContent) {
+        contents.push(candidateContent);
+      }
+
+      const fnCalls = response.functionCalls;
+      if (!fnCalls || fnCalls.length === 0) {
+        replyText = (response.text || '').trim();
+        break;
+      }
+
+      const functionResponseParts = [];
+      for (const call of fnCalls) {
+        const toolName = String(call.name || '');
+        if (toolName === 'audit_channel_state') {
+          functionResponseParts.push({
+            functionResponse: {
+              ...(call.id ? { id: call.id } : {}),
+              name: toolName,
+              response: { output: snapshot },
+            },
+          });
+          continue;
+        }
+        const toolArgs = (call.args || {}) as Record<string, unknown>;
+        const toolResult = await executeTool(toolName, toolArgs);
+        steps.push({
+          step: steps.length + 1,
+          tool: toolName,
+          args: toolArgs,
+          resultSummary: JSON.stringify(toolResult).slice(0, 320),
+          at: nowIso(),
+        });
+        functionResponseParts.push({
+          functionResponse: {
+            ...(call.id ? { id: call.id } : {}),
+            name: toolName,
+            response: { output: toolResult },
+          },
+        });
+      }
+      contents.push({ role: 'user', parts: functionResponseParts });
+    }
+    if (!replyText) {
+      replyText = `Done! ${actions.slice(1).join('. ') || 'I checked your channel and everything is up to date.'}`;
+    }
+  } else {
+    const ollamaUrl = validateOllamaUrl(userSettings.ollama_url || config.ollamaUrl);
+    const historyTranscript = priorRows
+      .map((m) => `${m.role === 'user' ? 'Creator' : 'Manager'}: ${m.text}`)
+      .join('\n');
+
+    const plannerPrompt = [
+      systemInstruction,
+      historyTranscript ? `Recent conversation:\n${historyTranscript}` : '',
+      `Live Channel State:\n${JSON.stringify(snapshot)}`,
+      `Creator just said: "${cleanMessage}"`,
+      'Respond ONLY with a JSON object: { "reply": string (clear friendly human reply), "actions": Array<{ "tool": "fetch_live_analytics"|"research_niche_trends"|"optimize_channel_strategy"|"create_viral_video_drafts"|"queue_voice_and_visual_renders"|"approve_verified_drafts"|"schedule_ready_uploads"|"publish_or_schedule_by_analytics", "args": object }> }',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const res = await fetch(`${ollamaUrl}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: modelId,
+        messages: [
+          { role: 'system', content: 'Respond only with a valid JSON object containing reply and actions.' },
+          { role: 'user', content: plannerPrompt },
+        ],
+        format: 'json',
+        stream: false,
+      }),
+    });
+    if (!res.ok) {
+      throw new ProviderError(`Ollama chat failed with HTTP ${res.status}`, 502, 'PROVIDER_ERROR', true);
+    }
+    const body = (await res.json()) as { message?: { content?: string }; response?: string };
+    const parsed = extractJsonFromModelText(body.message?.content || body.response || '{}') as {
+      reply?: string;
+      actions?: Array<{ tool?: string; args?: Record<string, unknown> }>;
+    };
+
+    const planned = Array.isArray(parsed.actions) ? parsed.actions.slice(0, 6) : [];
+    for (const act of planned) {
+      if (!act?.tool || act.tool === 'audit_channel_state') continue;
+      const toolResult = await executeTool(act.tool, act.args || {});
+      steps.push({
+        step: steps.length + 1,
+        tool: act.tool,
+        args: act.args || {},
+        resultSummary: JSON.stringify(toolResult).slice(0, 320),
+        at: nowIso(),
+      });
+    }
+    replyText = String(parsed.reply || '').trim() || `Done! ${actions.slice(1).join('. ') || 'Channel checked.'}`;
+  }
+
+  const analyticsObj = getLatestAnalyticsSnapshot() || {};
+  const visibleActions = actions.filter((a) => !a.startsWith('Audited channel state'));
+  const agentAt = nowIso();
+  const agentInsert = db
+    .prepare(
+      `INSERT INTO agent_messages (owner_uid, channel_id, role, text, actions_json, steps_json, analytics_json, provider, model, created_at)
+       VALUES (?, ?, 'agent', ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      ownerUid,
+      channel.id,
+      replyText.slice(0, 3000),
+      JSON.stringify(visibleActions),
+      JSON.stringify(steps),
+      JSON.stringify(analyticsObj),
+      providerName,
+      modelId,
+      agentAt,
+    );
+
+  const agentMessageObj: AgentChatMessage = {
+    id: Number(agentInsert.lastInsertRowid),
+    channel_id: channel.id,
+    role: 'agent',
+    text: replyText.slice(0, 3000),
+    actions: visibleActions,
+    steps,
+    analytics: analyticsObj,
+    provider: providerName,
+    model: modelId,
+    created_at: agentAt,
+  };
+
+  let voiceAudio: { base64Audio: string; mimeType: 'audio/wav' } | null = null;
+  if (params.speakReply) {
+    voiceAudio = await synthesizeShortVoiceReply(replyText, params.ttsVoice || userSettings.tts_voice);
+  }
+
+  addOwnerLog(db, ownerUid, 'ai-agent', `Live chat (${channel.name}): "${cleanMessage.slice(0, 80)}" -> ${visibleActions.length} action(s)`, channel.id);
+
+  return {
+    channel_id: channel.id,
+    user_message: userMessageObj,
+    agent_message: agentMessageObj,
+    reply: agentMessageObj.text,
+    actions: visibleActions,
+    steps,
+    analytics: Object.keys(analyticsObj).length > 0 ? analyticsObj : null,
+    provider: providerName,
+    model: modelId,
+    audio_base64: voiceAudio?.base64Audio || null,
+    audio_mime: voiceAudio?.mimeType || null,
+  };
+}
+
 let agentSweepRunning = false;
 
 /**
@@ -895,3 +1510,4 @@ export async function runDueChannelAgents(db: Database.Database): Promise<number
     agentSweepRunning = false;
   }
 }
+

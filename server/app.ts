@@ -26,8 +26,9 @@ import {
   getOwnerAssetDir,
   probeMediaDuration,
   runPersistentRenderJob,
+  transcribeAudioBuffer,
 } from './services/media.ts';
-import { runChannelAutomationAgent } from './services/agent.ts';
+import { converseWithChannelAgent, runChannelAutomationAgent } from './services/agent.ts';
 import {
   disconnectChannelAccount,
   getRedirectUri,
@@ -131,6 +132,11 @@ export function createStudioApp(
     limits: { fileSize: 512 * 1024 * 1024 },
   });
 
+  const uploadAudio = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 15 * 1024 * 1024 },
+  });
+
   // --- Public Health Route ---
   app.get('/api/health', async (_req, res) => {
     const toolchain = await detectMediaToolchain();
@@ -212,6 +218,8 @@ export function createStudioApp(
 
     const tx = db.transaction(() => {
       db.prepare('DELETE FROM analytics_snapshots WHERE owner_uid = ?').run(uid);
+      db.prepare('DELETE FROM agent_messages WHERE owner_uid = ?').run(uid);
+      db.prepare('DELETE FROM agent_runs WHERE owner_uid = ?').run(uid);
       db.prepare('DELETE FROM published_posts WHERE owner_uid = ?').run(uid);
       db.prepare('DELETE FROM publishing_jobs WHERE owner_uid = ?').run(uid);
       db.prepare('DELETE FROM media_assets WHERE owner_uid = ?').run(uid);
@@ -2038,6 +2046,114 @@ export function createStudioApp(
       const status = (err as { status?: number })?.status || 500;
       res.status(status).json({ detail: redactSecrets(err) });
     }
+  });
+
+  // --- Live Conversational AI Manager (Text + Voice + Analytics Commands) ---
+  app.get('/api/agent/chat', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const channelId = req.query.channel_id ? Number(req.query.channel_id) : null;
+    const rows = (
+      channelId
+        ? db
+            .prepare(
+              `SELECT * FROM agent_messages
+               WHERE owner_uid = ? AND channel_id = ?
+               ORDER BY id DESC LIMIT 60`,
+            )
+            .all(uid, channelId)
+        : db
+            .prepare(
+              `SELECT * FROM agent_messages
+               WHERE owner_uid = ?
+               ORDER BY id DESC LIMIT 60`,
+            )
+            .all(uid)
+    ) as Array<Record<string, unknown>>;
+    rows.reverse();
+
+    res.json(
+      rows.map((r) => ({
+        id: Number(r.id),
+        channel_id: Number(r.channel_id),
+        role: String(r.role),
+        text: String(r.text || ''),
+        actions: JSON.parse(String(r.actions_json || '[]')),
+        steps: JSON.parse(String(r.steps_json || '[]')),
+        analytics: JSON.parse(String(r.analytics_json || '{}')),
+        provider: String(r.provider || ''),
+        model: String(r.model || ''),
+        created_at: String(r.created_at),
+      })),
+    );
+  });
+
+  app.post('/api/agent/chat', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const channelId = Number(req.body?.channel_id);
+    if (!Number.isInteger(channelId) || channelId <= 0) {
+      return res.status(422).json({ detail: 'channel_id is required' });
+    }
+    const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+    if (!message) {
+      return res.status(422).json({ detail: 'Message is required' });
+    }
+    try {
+      const result = await converseWithChannelAgent(db, uid, {
+        channelId,
+        message,
+        speakReply: Boolean(req.body?.speak_reply),
+        allowLivePublish: Boolean(req.body?.allow_live_publish),
+        allowAutoApprove: typeof req.body?.allow_auto_approve === 'boolean' ? req.body.allow_auto_approve : undefined,
+        ttsVoice: typeof req.body?.tts_voice === 'string' ? req.body.tts_voice : undefined,
+        fetchFn,
+      });
+      void processNextPendingJob(db);
+      res.status(200).json(result);
+    } catch (err) {
+      if (err instanceof ProviderError) {
+        return res.status(err.status).json({ detail: err.message, code: err.code });
+      }
+      const status = (err as { status?: number })?.status || 500;
+      res.status(status).json({ detail: redactSecrets(err) });
+    }
+  });
+
+  app.delete('/api/agent/chat', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const channelId = req.query.channel_id ? Number(req.query.channel_id) : null;
+    const info = channelId
+      ? db.prepare('DELETE FROM agent_messages WHERE owner_uid = ? AND channel_id = ?').run(uid, channelId)
+      : db.prepare('DELETE FROM agent_messages WHERE owner_uid = ?').run(uid);
+    res.json({ cleared: info.changes });
+  });
+
+  app.post('/api/agent/transcribe', requireAuth, (req: AuthedRequest, res) => {
+    uploadAudio.single('file')(req, res, async (uploadErr) => {
+      if (uploadErr) {
+        const msg = uploadErr instanceof Error ? uploadErr.message : 'Audio upload failed';
+        const status = /File too large/i.test(msg) ? 413 : 400;
+        return res.status(status).json({ detail: msg });
+      }
+      try {
+        let buf: Buffer | null = null;
+        let mimeType = 'audio/webm';
+        if (req.file?.buffer) {
+          buf = req.file.buffer;
+          mimeType = req.file.mimetype || 'audio/webm';
+        } else if (typeof req.body?.audio_base64 === 'string' && req.body.audio_base64.trim()) {
+          buf = Buffer.from(req.body.audio_base64.trim(), 'base64');
+          mimeType = typeof req.body?.mime_type === 'string' ? req.body.mime_type : 'audio/webm';
+        }
+        if (!buf || buf.length === 0) {
+          return res.status(400).json({ detail: 'Audio file or audio_base64 is required.' });
+        }
+        const result = await transcribeAudioBuffer(buf, mimeType);
+        res.json(result);
+      } catch (err) {
+        const status = (err as { status?: number })?.status || 500;
+        res.status(status).json({ detail: redactSecrets(err) });
+      }
+    });
   });
 
   app.get('/api/logs', requireAuth, (req: AuthedRequest, res) => {

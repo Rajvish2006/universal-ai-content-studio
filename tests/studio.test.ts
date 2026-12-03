@@ -36,6 +36,7 @@ import {
   probeMediaDuration,
   resolveFfmpegBinary,
   runPersistentRenderJob,
+  synthesizeShortVoiceReply,
 } from '../server/services/media.ts';
 import { buildSceneSearchQuery } from '../server/services/visuals.ts';
 
@@ -1938,6 +1939,232 @@ test('Free-Tier AI Channel Automation Agent: policy control, tool plan execution
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Live AI Manager Chat: persists conversation, reads live YouTube analytics, executes live publish, and isolates per-user chat', async () => {
+  setSchedulerPaused(true);
+  const { db, tmpDir } = makeTempDb();
+  const safeExportDir = path.join(EXPORTS_DIR, 'user_a_uid', 'live-agent-chat-ch');
+  fs.mkdirSync(safeExportDir, { recursive: true });
+  const mp4File = path.join(safeExportDir, 'ready-video.mp4');
+  fs.writeFileSync(mp4File, Buffer.from('mock-mp4-video-bytes-live-chat'));
+
+  const mockOllamaServer = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => {
+      body += c.toString('utf8');
+    });
+    req.on('end', () => {
+      if (req.url === '/api/tags') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ models: [{ name: 'llama3.2:latest' }] }));
+        return;
+      }
+      if (req.url === '/api/chat') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            message: {
+              content: JSON.stringify({
+                reply: 'I checked your live YouTube analytics (12,400 views) and uploaded your ready video right now.',
+                actions: [
+                  { tool: 'fetch_live_analytics', args: { days: 28 } },
+                  { tool: 'publish_or_schedule_by_analytics', args: { max_items: 1, mode: 'publish_now', privacy_status: 'private' } },
+                ],
+              }),
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+  await new Promise<void>((resolve) => mockOllamaServer.listen(0, '127.0.0.1', resolve));
+  const ollamaPort = (mockOllamaServer.address() as { port: number }).port;
+  const mockOllamaUrl = `http://127.0.0.1:${ollamaPort}`;
+
+  const mockYtFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    if (url.startsWith('https://www.googleapis.com/youtube/v3/channels')) {
+      return new Response(
+        JSON.stringify({
+          items: [{ statistics: { viewCount: '12400', subscriberCount: '840', videoCount: '14' } }],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    if (url.startsWith('https://youtubeanalytics.googleapis.com/v2/reports')) {
+      return new Response(
+        JSON.stringify({ rows: [[3200, 4800, 290, 45]] }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    if (url.includes('uploadType=resumable')) {
+      assert.equal(init?.method, 'POST');
+      return new Response(null, {
+        status: 200,
+        headers: { location: 'https://upload.youtube.mock/session/live-agent-99' },
+      });
+    }
+    if (url === 'https://upload.youtube.mock/session/live-agent-99') {
+      assert.equal(init?.method, 'PUT');
+      return new Response(JSON.stringify({ id: 'ytAgentLive99' }), { status: 200 });
+    }
+    throw new Error(`Unexpected fetch URL in live chat test: ${url}`);
+  };
+
+  const srv = await startTestServer(db, mockYtFetch);
+  try {
+    // 1. User A switches to Ollama + live publish mode (simulation_mode = false)
+    const setRes = await fetch(srv.baseUrl + '/api/settings', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        llm_provider: 'ollama',
+        ollama_url: mockOllamaUrl,
+        ollama_model: 'llama3.2',
+        simulation_mode: false,
+      }),
+    });
+    assert.equal(setRes.status, 200);
+
+    // 2. Create User A YouTube channel, connect mocked OAuth token, and seed ready approved MP4 video
+    const chRes = await fetch(srv.baseUrl + '/api/channels', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ name: 'Live AI YouTube', platform: 'youtube', niche_id: 1 }),
+    });
+    assert.equal(chRes.status, 201);
+    const channel = await chRes.json();
+
+    const now = new Date().toISOString();
+    const enc = encryptJson({ access_token: 'yt-live-token', obtained_at: now });
+    db.prepare(
+      `UPDATE platform_accounts
+       SET connected = 1, account_id = 'UC_LIVE', account_label = 'Live AI YouTube',
+           granted_scopes = 'https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/yt-analytics.readonly',
+           token_ciphertext = ?, updated_at = ?
+       WHERE channel_id = ? AND owner_uid = 'user_a_uid'`,
+    ).run(enc, now, channel.id);
+
+    const draftIns = db
+      .prepare(
+        `INSERT INTO content_projects (owner_uid, channel_id, title, hook, topic, script, description, hashtags_json, approval_status, rendered_path, status, created_at, updated_at)
+         VALUES ('user_a_uid', ?, 'Analytics Driven Short', 'Hook', 'AI', 'Spoken script body', 'Video desc', '["#ai"]', 'approved', ?, 'ready', ?, ?)`,
+      )
+      .run(channel.id, mp4File, now, now);
+    const draftId = Number(draftIns.lastInsertRowid);
+
+    // 3. Send live command to AI Manager
+    const chatRes = await fetch(srv.baseUrl + '/api/agent/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        channel_id: channel.id,
+        message: 'Check my analytics and publish my ready video right now',
+        speak_reply: false,
+        allow_live_publish: true,
+      }),
+    });
+    assert.equal(chatRes.status, 200);
+    const chatJson = await chatRes.json();
+    assert.ok(chatJson.reply.includes('12,400'));
+    assert.equal(chatJson.analytics.total_channel_views, 12400);
+    assert.equal(chatJson.analytics.period_views, 3200);
+    assert.ok(chatJson.steps.some((s: { tool: string }) => s.tool === 'fetch_live_analytics'));
+    assert.ok(chatJson.steps.some((s: { tool: string }) => s.tool === 'publish_or_schedule_by_analytics'));
+
+    // 4. Confirm YouTube video was published via mocked endpoint & recorded
+    const publishedA = await (await fetch(srv.baseUrl + '/api/published', { headers: { Authorization: 'Bearer token-user-a' } })).json();
+    assert.equal(publishedA.length, 1);
+    assert.equal(publishedA[0].content_id, draftId);
+    assert.equal(publishedA[0].platform_post_id, 'ytAgentLive99');
+
+    // 5. Confirm persisted chat history for User A and complete isolation for User B
+    const histA = await (await fetch(`${srv.baseUrl}/api/agent/chat?channel_id=${channel.id}`, {
+      headers: { Authorization: 'Bearer token-user-a' },
+    })).json();
+    assert.equal(histA.length, 2);
+    assert.equal(histA[0].role, 'user');
+    assert.equal(histA[1].role, 'agent');
+
+    const histB = await (await fetch(`${srv.baseUrl}/api/agent/chat?channel_id=${channel.id}`, {
+      headers: { Authorization: 'Bearer token-user-b' },
+    })).json();
+    assert.equal(histB.length, 0);
+
+    const chatForbiddenB = await fetch(srv.baseUrl + '/api/agent/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-b' },
+      body: JSON.stringify({ channel_id: channel.id, message: 'Hijack channel' }),
+    });
+    assert.equal(chatForbiddenB.status, 404);
+
+    // 6. User A can clear chat history cleanly
+    const delRes = await fetch(`${srv.baseUrl}/api/agent/chat?channel_id=${channel.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(delRes.status, 200);
+    assert.equal((await delRes.json()).cleared, 2);
+  } finally {
+    setSchedulerPaused(false);
+    await srv.close();
+    await new Promise<void>((resolve) => mockOllamaServer.close(() => resolve()));
+    fs.rmSync(mp4File, { force: true });
+    fs.rmSync(safeExportDir, { recursive: true, force: true });
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Voice Transcription & Spoken Reply Safety: validates audio payload, MIME allowlist, and missing API key gracefully', async () => {
+  const { db, tmpDir } = makeTempDb();
+  const srv = await startTestServer(db);
+  const origKey = config.geminiApiKey;
+  try {
+    // 1. Missing audio returns 400
+    const missingRes = await fetch(srv.baseUrl + '/api/agent/transcribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(missingRes.status, 400);
+
+    // 2. Unsupported mime type is rejected cleanly when Gemini key present
+    config.geminiApiKey = 'test-fake-key';
+    const badMimeForm = new FormData();
+    badMimeForm.append('file', new Blob([Buffer.from('not-audio')], { type: 'application/x-msdownload' }), 'bad.exe');
+    const badMimeRes = await fetch(srv.baseUrl + '/api/agent/transcribe', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-user-a' },
+      body: badMimeForm,
+    });
+    assert.equal(badMimeRes.status, 415);
+
+    // 3. When Gemini key is unset, /api/agent/transcribe responds 422 instructing browser fallback & synthesizeShortVoiceReply returns null
+    config.geminiApiKey = '';
+    const noKeyRes = await fetch(srv.baseUrl + '/api/agent/transcribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        audio_base64: Buffer.from('RIFF\x00\x00\x00\x00WAVEfmt ').toString('base64'),
+        mime_type: 'audio/wav',
+      }),
+    });
+    assert.equal(noKeyRes.status, 422);
+
+    const ttsFallback = await synthesizeShortVoiceReply('Hello creator!', 'Kore');
+    assert.equal(ttsFallback, null);
+  } finally {
+    config.geminiApiKey = origKey;
+    await srv.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
 
 
