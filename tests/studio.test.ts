@@ -2837,8 +2837,8 @@ test('Script & Scene Richness, Full Voiceover Sync, Scheduler Non-Starvation, & 
         { timestamp_range: '0-5s', visual_cue: 'B', narration_line: 'Conclusion' },
       ],
     });
-    assert.ok(richCaptions.some((c) => c.text.includes('Companies are moving workloads fast')));
-    assert.ok(!richCaptions.some((c) => c.text === 'Tech Shift'));
+    assert.ok(richCaptions.some((c) => c.main.includes('Companies are moving workloads fast')));
+    assert.ok(!richCaptions.some((c) => c.main === 'Tech Shift'));
 
     // 3. Verify OllamaProvider automatically runs depth expansion when initial output is too short
     const ollama = new OllamaProvider(mockOllamaUrl, 'llama3.2:latest');
@@ -2977,6 +2977,205 @@ test('Script & Scene Richness, Full Voiceover Sync, Scheduler Non-Starvation, & 
   } finally {
     globalThis.fetch = origFetch;
     setSchedulerPaused(false);
+    await new Promise<void>((resolve) => mockOllama.close(() => resolve()));
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Regression: Scene synthesis, unclipped captions, graceful TTS render fallback, and autonomous follow-through without 6h lockout', async () => {
+  // 1. validateStructuredDraftPayload synthesizes sequential scenes if omitted and preserves >150-char narration in extractCaptionSegments
+  const synthesized = validateStructuredDraftPayload(
+    {
+      title: 'Deep Autonomous Production Pipeline',
+      hook: 'Most creators stop after writing a two-line script, missing ninety percent of watch-time.',
+      script:
+        'First, build a crisp three-second hook that creates curiosity immediately. Second, deliver three concrete technical insights with real benchmark numbers instead of vague advice. Third, sync full spoken narration lines directly to scene transitions so captions never clip mid-sentence. Finally, invite viewers to share their own workflow in the comments.',
+      description: '',
+      hashtags: ['#creator', '#automation', '#shorts', '#workflow', '#video'],
+      suggested_scenes: [],
+    },
+    'gemini',
+    'gemini-2.5-flash',
+    undefined,
+    40,
+  );
+  assert.ok(synthesized.suggested_scenes.length >= 4, `Expected >=4 synthesized scenes, got ${synthesized.suggested_scenes.length}`);
+  assert.ok(synthesized.description.length > 150);
+
+  const longLine =
+    'This complete spoken narration line intentionally exceeds one hundred and fifty characters so that burned subtitles and downloadable SRT caption files retain the entire explanation smoothly.';
+  const segs = extractCaptionSegments({
+    duration: 20,
+    title: 'Long Caption Test',
+    suggestedScenes: [{ timestamp_range: '0-20s', visual_cue: 'Studio desk', narration_line: longLine }],
+  });
+  assert.ok(segs[0].main.includes('entire explanation smoothly'), 'Captions must not be truncated at 150 chars');
+
+  // 2. Render fallback when TTS provider fails, plus autonomous agent follow-through <6h after prior run & channel wakeup
+  const { db, tmpDir } = makeTempDb();
+  const cleanupFiles: string[] = [];
+  const origFetch = globalThis.fetch;
+
+  const mockOllama = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => {
+      body += c.toString();
+    });
+    req.on('end', () => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (req.url === '/api/tags') {
+        res.end(JSON.stringify({ models: [{ name: 'llama3.2:latest' }] }));
+        return;
+      }
+      if (req.url === '/api/chat') {
+        res.end(
+          JSON.stringify({
+            message: {
+              content: JSON.stringify({
+                summary: 'Approved ready video and kept autonomous pipeline moving.',
+                actions: [],
+              }),
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  await new Promise<void>((resolve) => mockOllama.listen(0, '127.0.0.1', resolve));
+  const mockOllamaUrl = `http://127.0.0.1:${(mockOllama.address() as { port: number }).port}`;
+
+  try {
+    let wakeupCount = 0;
+    const verifier: TokenVerifier = async (token) => {
+      if (token === 'token-user-a') {
+        return { uid: 'user_a_uid', email: 'alice@example.com', emailVerified: true, name: 'Alice', authProvider: 'google.com' };
+      }
+      throw new Error('Invalid token');
+    };
+    const app = createStudioApp(db, {
+      tokenVerifier: verifier,
+      onAutomationWakeup: () => {
+        wakeupCount++;
+      },
+    });
+    const srv = http.createServer(app);
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const baseUrl = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+
+    try {
+      await fetch(baseUrl + '/api/settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+        body: JSON.stringify({
+          llm_provider: 'ollama',
+          ollama_url: mockOllamaUrl,
+          ollama_model: 'llama3.2:latest',
+          automation_enabled: true,
+          confirm_automation: true,
+          simulation_mode: false,
+        }),
+      });
+      assert.ok(wakeupCount >= 1, 'Enabling automation_enabled should trigger onAutomationWakeup');
+
+      const ch = await (
+        await fetch(baseUrl + '/api/channels', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+          body: JSON.stringify({ name: 'Independent Auto Channel', platform: 'youtube', niche_id: 1 }),
+        })
+      ).json();
+
+      const beforeWake = wakeupCount;
+      const patchRes = await fetch(`${baseUrl}/api/channels/${ch.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+        body: JSON.stringify({
+          agent_enabled: true,
+          agent_auto_approve: true,
+          automation_mode: 'auto',
+          subtitle_style: 'High Contrast',
+        }),
+      });
+      assert.equal(patchRes.status, 200);
+      const patchedCh = await patchRes.json();
+      assert.equal(patchedCh.agent_enabled, 1);
+      assert.equal(patchedCh.agent_auto_approve, 1);
+      assert.equal(patchedCh.subtitle_style, 'High Contrast');
+      assert.ok(wakeupCount > beforeWake, 'PATCH /api/channels enabling agent/auto mode should trigger onAutomationWakeup');
+
+      const now = new Date().toISOString();
+      const projRes = db
+        .prepare(
+          `INSERT INTO content_projects (owner_uid, channel_id, title, hook, topic, duration_seconds, script, description, hashtags_json, scenes_json, approval_status, status, created_at, updated_at)
+           VALUES ('user_a_uid', ?, 'TTS Fallback Render', 'Hook line', 'Tech automation', 6, 'First sentence plays captions cleanly. Second sentence completes render.', 'Desc', '[]', '[]', 'pending_review', 'draft', ?, ?)`,
+        )
+        .run(ch.id, now, now);
+      const contentId = Number(projRes.lastInsertRowid);
+      const jobRes = db
+        .prepare(
+          `INSERT INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, idempotency_key, created_at, updated_at)
+           VALUES ('user_a_uid', ?, ?, 'render', 'running', 'ffmpeg_render', 0, 'k-tts-fallback-1', ?, ?)`,
+        )
+        .run(ch.id, contentId, now, now);
+      const jobId = Number(jobRes.lastInsertRowid);
+
+      // Force TTS failure (elevenlabs without keys) and verify render falls back cleanly to visual + burned subtitle MP4
+      const rendered = await runPersistentRenderJob(db, {
+        jobId,
+        ownerUid: 'user_a_uid',
+        channelId: ch.id,
+        contentId,
+        durationSeconds: 6,
+        includeNarration: true,
+        ttsProvider: 'elevenlabs',
+        subtitleStyle: 'High Contrast',
+        title: 'TTS Fallback Render',
+        hook: 'Hook line',
+        topic: 'Tech automation',
+        scriptText: 'First sentence plays captions cleanly. Second sentence completes render.',
+        enableExternalPhotoSearch: false,
+      });
+      cleanupFiles.push(rendered.outputPath, rendered.subtitlePath);
+      assert.ok(fs.existsSync(rendered.outputPath), 'Video render should still produce MP4 when TTS fails');
+      assert.equal(rendered.narrationIncluded, false);
+
+      db.prepare("UPDATE content_projects SET rendered_path = ?, subtitle_path = ?, status = 'ready', updated_at = ? WHERE id = ?").run(
+        rendered.outputPath,
+        rendered.subtitlePath,
+        now,
+        contentId,
+      );
+
+      // Simulate channel having already run 90 seconds ago (well inside old 6-hour lockout!)
+      const ninetySecsAgo = new Date(Date.now() - 90_000).toISOString();
+      db.prepare('UPDATE channels SET agent_last_run_at = ? WHERE id = ?').run(ninetySecsAgo, ch.id);
+
+      // Add 2 more ready approved items so upcomingReady >= 3; actionable unapprovedPending on contentId should STILL trigger autonomous follow-through!
+      for (let i = 0; i < 2; i++) {
+        db.prepare(
+          `INSERT INTO content_projects (owner_uid, channel_id, title, hook, topic, script, description, hashtags_json, approval_status, status, rendered_path, created_at, updated_at)
+           VALUES ('user_a_uid', ?, ?, 'Hook', 'Topic', 'Script body', 'Desc', '[]', 'approved', 'ready', ?, ?, ?)`,
+        ).run(ch.id, `Scheduled Ready ${i}`, rendered.outputPath, now, now);
+      }
+
+      const ran = await runDueChannelAgents(db);
+      assert.equal(ran, 1, 'runDueChannelAgents must follow through on pending approval/scheduling without a 6-hour lockout');
+      const updatedProj = db.prepare('SELECT approval_status FROM content_projects WHERE id = ?').get(contentId) as { approval_status: string };
+      assert.equal(updatedProj.approval_status, 'approved', 'Autonomous follow-through should approve newly rendered ready item');
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    setSchedulerPaused(false);
+    for (const f of cleanupFiles) {
+      if (f && fs.existsSync(f)) fs.rmSync(f, { force: true });
+    }
     await new Promise<void>((resolve) => mockOllama.close(() => resolve()));
     db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import { config } from '../config.ts';
 import { addOwnerLog, getOrInitUserSettings, nowIso } from '../db.ts';
 import { createLlmProvider } from './llm.ts';
 import { runPersistentRenderJob } from './media.ts';
@@ -156,8 +157,7 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
         job = cand;
         channel = check.channel;
         break;
-      }
-      if (check.missingChannel) {
+      } else if ('missingChannel' in check && check.missingChannel) {
         db.prepare("UPDATE publishing_jobs SET status = 'failed', error = 'Channel no longer exists', updated_at = ? WHERE id = ?").run(
           nowIso(),
           cand.id,
@@ -226,8 +226,9 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
 
         const userSettings = getOrInitUserSettings(db, job.owner_uid);
         const providerName = (project.provider_name || userSettings.llm_provider || 'gemini') as 'gemini' | 'ollama';
+        const fallbackGeminiModel = (userSettings.gemini_model || config.geminiModel || config.geminiAgentModel || 'gemini-4-hydrogen').trim();
         const provider = createLlmProvider(providerName, {
-          geminiModel: userSettings.gemini_model,
+          geminiModel: fallbackGeminiModel,
           ollamaUrl: userSettings.ollama_url,
           ollamaModel: userSettings.ollama_model,
         });
@@ -255,7 +256,7 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
                 }
               : null,
           },
-          project.model_id || undefined,
+          project.model_id || (providerName === 'gemini' ? fallbackGeminiModel : undefined),
           { freeTierOnly: Boolean(userSettings.free_tier_only) },
         );
 
@@ -400,7 +401,7 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
           job.id,
         );
 
-        const autoPublishWanted = project.auto_publish === 1 || channel.automation_mode === 'auto';
+        const autoPublishWanted = project.auto_publish === 1 || channel.automation_mode === 'auto' || Boolean(channel.agent_auto_approve);
         if (autoPublishWanted && project.approval_status === 'approved') {
           if (channel.platform === 'youtube') {
             db.prepare(
@@ -415,7 +416,7 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
               ts,
               ts,
             );
-          } else if (channel.platform === 'instagram' && project.staged_video_url) {
+          } else if (channel.platform === 'instagram' && (project.staged_video_url || config.mediaStorageProvider === 's3')) {
             db.prepare(
               `INSERT OR IGNORE INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, scheduled_at, idempotency_key, created_at, updated_at)
                VALUES (?, ?, ?, 'publish_instagram', 'scheduled', 'awaiting_publish_window', 0, ?, ?, ?, ?)`,

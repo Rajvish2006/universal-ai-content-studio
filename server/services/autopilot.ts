@@ -136,7 +136,9 @@ function validateProviderConfigForBatch(
   const providerName = (providerOverride || userSettings.llm_provider || 'gemini') as 'gemini' | 'ollama';
   const modelId = (
     modelOverride ||
-    (providerName === 'gemini' ? userSettings.gemini_model || config.geminiModel : userSettings.ollama_model || config.ollamaModel)
+    (providerName === 'gemini'
+      ? userSettings.gemini_model || config.geminiModel || config.geminiAgentModel || 'gemini-4-hydrogen'
+      : userSettings.ollama_model || config.ollamaModel)
   ).trim();
 
   if (providerName === 'gemini') {

@@ -498,11 +498,7 @@ function createAgentToolset(
             verified: number;
           }>;
 
-        const llmProviderName = (userSettings.llm_provider || 'gemini') as 'gemini' | 'ollama';
-        const effectiveModel =
-          llmProviderName === 'gemini'
-            ? userSettings.gemini_model || config.geminiModel || config.geminiAgentModel || 'gemini-4-hydrogen'
-            : userSettings.ollama_model || config.ollamaModel;
+        const { providerName: llmProviderName, modelId: effectiveModel } = resolveAgentProviderAndModel(userSettings);
 
         const provider = createLlmProvider(llmProviderName, {
           geminiModel: effectiveModel,
@@ -552,14 +548,15 @@ function createAgentToolset(
             angle,
             created_by_agent: true,
           });
+          const autoPublishFlag = channel.automation_mode === 'auto' || Boolean(channel.agent_auto_approve) ? 1 : 0;
           const ins = db
             .prepare(
               `INSERT INTO content_projects (
                  owner_uid, channel_id, trend_id, title, hook, topic, language, duration_seconds, tone,
                  script, description, hashtags_json, scenes_json, claims_to_check_json, source_urls_json,
                  sourced_facts_json, creative_suggestions_json, provider_name, model_id,
-                 subtitle_style, include_narration, production_brief_json, approval_status, status, created_at, updated_at
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'pending_review', 'draft', ?, ?)`,
+                 subtitle_style, include_narration, auto_render, auto_publish, production_brief_json, approval_status, status, created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, 'pending_review', 'draft', ?, ?)`,
             )
             .run(
               ownerUid,
@@ -582,6 +579,7 @@ function createAgentToolset(
               generated.provider,
               generated.model,
               channel.subtitle_style || 'Bold',
+              autoPublishFlag,
               briefJson,
               ts,
               ts,
@@ -620,9 +618,10 @@ function createAgentToolset(
             .prepare("SELECT id, status FROM content_projects WHERE id = ? AND channel_id = ? AND owner_uid = ? AND status IN ('draft', 'failed')")
             .get(cid, channel.id, ownerUid) as { id: number; status: string } | undefined;
           if (!exists) continue;
+          const shouldAutoPub = channel.automation_mode === 'auto' || Boolean(channel.agent_auto_approve) ? 1 : 0;
           db.prepare(
-            "UPDATE content_projects SET include_narration = ?, subtitle_style = ?, status = 'rendering', updated_at = ? WHERE id = ? AND owner_uid = ?",
-          ).run(includeNarration ? 1 : 0, channel.subtitle_style || 'Bold', ts, cid, ownerUid);
+            "UPDATE content_projects SET include_narration = ?, auto_render = 1, auto_publish = CASE WHEN ? = 1 THEN 1 ELSE auto_publish END, subtitle_style = ?, status = 'rendering', updated_at = ? WHERE id = ? AND owner_uid = ?",
+          ).run(includeNarration ? 1 : 0, shouldAutoPub, channel.subtitle_style || 'Bold', ts, cid, ownerUid);
           db.prepare(
             `INSERT INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, attempts, idempotency_key, created_at, updated_at)
              VALUES (?, ?, ?, 'render', 'pending', 'queued_agent_render', 0, 0, ?, ?, ?)`,
@@ -1153,7 +1152,7 @@ export async function runChannelAutomationAgent(
           .get(channel.id, ownerUid) as { c: number }
       ).c;
 
-      if (pipelineActive < 2 && !steps.some((s) => s.tool === 'create_viral_video_drafts')) {
+      if (pipelineActive < 3 && !steps.some((s) => s.tool === 'create_viral_video_drafts')) {
         const trendCount = (
           db
             .prepare("SELECT COUNT(*) as c FROM trends WHERE owner_uid = ? AND niche_id = ? AND review_status != 'rejected'")
@@ -1223,12 +1222,13 @@ export async function runChannelAutomationAgent(
               `SELECT COUNT(*) as c FROM content_projects cp
                WHERE cp.owner_uid = ? AND cp.channel_id = ? AND cp.approval_status = 'approved'
                  AND cp.status = 'ready' AND (cp.rendered_path IS NOT NULL OR cp.staged_video_url IS NOT NULL)
+                 AND (? != 'instagram' OR cp.staged_video_url IS NOT NULL OR ? = 's3')
                  AND NOT EXISTS (
                    SELECT 1 FROM publishing_jobs pj
                    WHERE pj.content_id = cp.id AND pj.job_type LIKE 'publish_%' AND pj.status IN ('pending', 'running', 'scheduled', 'published')
                  )`,
             )
-            .get(ownerUid, channel.id) as { c: number }
+            .get(ownerUid, channel.id, channel.platform, config.mediaStorageProvider) as { c: number }
         ).c;
         if (unscheduledCount > 0) {
           const schedRes = await executeTool('schedule_ready_uploads', {
@@ -1584,11 +1584,11 @@ export async function runDueChannelAgents(db: Database.Database): Promise<number
   if (agentSweepRunning || !db.open) return 0;
   agentSweepRunning = true;
   try {
-    const successCutoff = new Date(Date.now() - 6 * 3_600_000).toISOString();
+    const antiSpinCutoff = new Date(Date.now() - 60_000).toISOString();
     const failureCooldownCutoff = new Date(Date.now() - 15 * 60_000).toISOString();
     const dueChannels = db
       .prepare(
-        `SELECT c.id, c.owner_uid, c.agent_goal, c.agent_auto_approve, c.automation_mode
+        `SELECT c.id, c.owner_uid, c.platform, c.agent_goal, c.agent_auto_approve, c.automation_mode, c.agent_last_run_at
          FROM channels c
          JOIN user_settings us ON us.owner_uid = c.owner_uid
          WHERE c.active = 1
@@ -1602,14 +1602,17 @@ export async function runDueChannelAgents(db: Database.Database): Promise<number
                AND ar.status = 'failed'
                AND ar.created_at > ?
            )
-         LIMIT 2`,
+         ORDER BY COALESCE(c.agent_last_run_at, '') ASC
+         LIMIT 20`,
       )
-      .all(successCutoff, failureCooldownCutoff) as Array<{
+      .all(antiSpinCutoff, failureCooldownCutoff) as Array<{
         id: number;
         owner_uid: string;
+        platform: 'youtube' | 'instagram';
         agent_goal: string;
         agent_auto_approve: number;
         automation_mode: string;
+        agent_last_run_at: string | null;
       }>;
 
     let executed = 0;
@@ -1625,7 +1628,12 @@ export async function runDueChannelAgents(db: Database.Database): Promise<number
       const unrenderedDrafts = (
         db
           .prepare(
-            "SELECT COUNT(*) as c FROM content_projects WHERE channel_id = ? AND owner_uid = ? AND status = 'draft' AND rendered_path IS NULL AND approval_status != 'rejected'",
+            `SELECT COUNT(*) as c FROM content_projects cp
+             WHERE cp.channel_id = ? AND cp.owner_uid = ? AND cp.status = 'draft' AND cp.rendered_path IS NULL AND cp.approval_status != 'rejected'
+               AND NOT EXISTS (
+                 SELECT 1 FROM publishing_jobs pj
+                 WHERE pj.content_id = cp.id AND pj.job_type = 'render' AND pj.status IN ('pending', 'running')
+               )`,
           )
           .get(ch.id, ch.owner_uid) as { c: number }
       ).c;
@@ -1650,17 +1658,25 @@ export async function runDueChannelAgents(db: Database.Database): Promise<number
                 `SELECT COUNT(*) as c FROM content_projects cp
                  WHERE cp.channel_id = ? AND cp.owner_uid = ? AND cp.approval_status = 'approved'
                    AND cp.status = 'ready' AND (cp.rendered_path IS NOT NULL OR cp.staged_video_url IS NOT NULL)
+                   AND (? != 'instagram' OR cp.staged_video_url IS NOT NULL OR ? = 's3')
                    AND NOT EXISTS (
                      SELECT 1 FROM publishing_jobs pj
                      WHERE pj.content_id = cp.id AND pj.job_type LIKE 'publish_%' AND pj.status IN ('pending', 'running', 'scheduled', 'published')
                    )`,
               )
-              .get(ch.id, ch.owner_uid) as { c: number }
+              .get(ch.id, ch.owner_uid, ch.platform, config.mediaStorageProvider) as { c: number }
           ).c
         : 0;
 
-      if (upcomingReady >= 3 && unrenderedDrafts === 0 && unapprovedPending === 0 && unscheduledReady === 0) {
+      const hasActionableWork = unrenderedDrafts > 0 || unapprovedPending > 0 || unscheduledReady > 0;
+      if (upcomingReady >= 3 && !hasActionableWork) {
         continue;
+      }
+      if (!hasActionableWork && ch.agent_last_run_at) {
+        const lastRunMs = Date.parse(ch.agent_last_run_at);
+        if (Number.isFinite(lastRunMs) && Date.now() - lastRunMs < 3 * 60_000) {
+          continue;
+        }
       }
 
       try {
@@ -1671,6 +1687,7 @@ export async function runDueChannelAgents(db: Database.Database): Promise<number
           allowAutoApprove: canAutoApprove,
         });
         executed++;
+        if (executed >= 2) break;
       } catch {
         // Error already logged in agent_runs & system_logs; 15m cooldown prevents log spam
       }

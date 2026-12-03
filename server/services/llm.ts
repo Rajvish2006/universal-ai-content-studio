@@ -102,10 +102,10 @@ export interface LLMProvider {
 
 function buildDraftPrompt(input: DraftGenerationInput): string {
   const durationSec = Math.min(180, Math.max(10, Number(input.durationSeconds) || 35));
-  const targetWords = Math.max(55, Math.round(durationSec * 2.5));
-  const minWords = Math.max(45, Math.round(targetWords * 0.8));
-  const maxWords = Math.round(targetWords * 1.2);
-  const sceneCount = Math.min(7, Math.max(4, Math.round(durationSec / 7)));
+  const targetWords = Math.max(70, Math.round(durationSec * 2.6));
+  const minWords = Math.max(55, Math.round(targetWords * 0.85));
+  const maxWords = Math.round(targetWords * 1.25);
+  const sceneCount = Math.min(8, Math.max(4, Math.round(durationSec / 7)));
 
   const sourceBlock = input.sourceMaterial
     ? [
@@ -134,19 +134,19 @@ function buildDraftPrompt(input: DraftGenerationInput): string {
     '',
     'Strict quality & output rules:',
     '- Return valid JSON matching the requested schema.',
-    `- "hook": 1-2 curiosity-driven spoken sentences (12-25 words) engineered to stop scrolling in the first 3 seconds.`,
-    `- "script": Write a complete, detailed spoken voiceover (${minWords}-${maxWords} words) formatted as natural spoken sentences (NO stage directions, NO brackets, NO timestamps). Cover 4 clear narrative beats: (1) Attention-grabbing hook, (2) Why it matters right now, (3) 3 specific concrete insights, facts, numbers, steps, or real-world examples (never vague filler), and (4) Punchy takeaway + clear CTA.`,
-    `- "description": Write a helpful 3-4 sentence social caption (at least 160 characters) summarizing the key takeaways, asking a viewer engagement question, and reinforcing the CTA.`,
+    '- "hook": 1-2 curiosity-driven spoken sentences (12-25 words) engineered to stop scrolling in the first 3 seconds.',
+    `- "script": Write a complete, detailed spoken voiceover (${minWords}-${maxWords} words) formatted as natural spoken sentences (NO stage directions, NO brackets, NO timestamps). Cover 4 clear narrative beats: (1) Attention-grabbing hook, (2) Why it matters right now with concrete stakes, (3) 3 specific insights, numbers, steps, or real-world examples (never vague filler or single-sentence summaries), and (4) Punchy takeaway + clear CTA.`,
+    '- "description": Write a helpful 3-4 sentence social caption (at least 160 characters) summarizing the concrete takeaways, asking a viewer engagement question, and reinforcing the CTA.',
     '- "hashtags": Provide 5 to 8 relevant topic + niche hashtags.',
-    `- "suggested_scenes": Provide ${sceneCount} sequential scenes spanning 0-${durationSec}s cleanly (e.g. "0-6s", "6-13s", ... — NEVER repeat "0-5s" on every scene). Each scene MUST have:`,
-    '    * "timestamp_range": sequential non-overlapping time slice covering 0-' + durationSec + 's',
-    '    * "narration_line": the ACTUAL full spoken sentence(s) from the script for that scene (12-28 words — NEVER a 2-word heading or title!)',
+    `- "suggested_scenes": Provide ${sceneCount} sequential scenes spanning 0-${durationSec}s cleanly (e.g. "0-7s", "7-14s", ... — NEVER repeat "0-5s" on every scene). Each scene MUST have:`,
+    `    * "timestamp_range": sequential non-overlapping time slice covering 0-${durationSec}s`,
+    '    * "narration_line": the ACTUAL full spoken sentence(s) from the script for that scene (14-28 words — NEVER a 2-word heading or title!)',
     '    * "visual_cue": concrete visual action or graphic to show on screen',
     '    * "image_search_query": 2-5 specific English search words for sourcing a matching real scene photo',
     '    * "visual_motif": concise 1-3 word motif label',
     '- "sourced_facts": ONLY facts directly grounded in the provided source material with its exact source_url (empty array if no source material).',
     '- "creative_suggestions": Provide 3 to 5 specific visual, pacing, caption emphasis, or retention suggestions (never leave this empty).',
-    '- "claims_to_check": List concrete stats, dates, figures, or claims the creator should verify before uploading.',
+    '- "claims_to_check": List concrete stats, dates, figures, or factual claims the creator should verify before uploading.',
     '- "cited_source_urls": ONLY URLs actually present in the source material (empty array if none were provided). Never invent URLs.',
     '- Do not include internal reasoning or chain-of-thought.',
   ].join('\n');
@@ -232,6 +232,22 @@ export function validateStructuredDraftPayload(
         }))
     : [];
 
+  // Synthesize sequential scenes if model omitted suggested_scenes completely
+  if (suggested_scenes.length === 0 && script) {
+    const defaultCount = Math.min(6, Math.max(4, Math.round(durationSec / 8)));
+    const lines = splitScriptIntoSceneLines([hook, script].filter(Boolean).join(' '), defaultCount).filter(Boolean);
+    suggested_scenes = lines.map((line, idx) => {
+      const startSec = Math.round((idx * durationSec) / lines.length);
+      const endSec = Math.max(startSec + 1, Math.round(((idx + 1) * durationSec) / lines.length));
+      return {
+        timestamp_range: `${startSec}-${endSec}s`,
+        visual_cue: idx === 0 ? `Bold hook visual for "${title.slice(0, 60)}"` : `Visual illustration supporting scene ${idx + 1}: ${line.slice(0, 80)}`,
+        narration_line: line.slice(0, 500),
+        image_search_query: title.replace(/[^a-zA-Z0-9\s]/g, ' ').trim().split(/\s+/).slice(0, 4).join(' ') || 'creator studio technology',
+      };
+    });
+  }
+
   // Normalize duplicate or missing timestamps (e.g. small models repeating "0-5s" on every scene)
   if (suggested_scenes.length > 0) {
     const uniqueRanges = new Set(suggested_scenes.map((s) => s.timestamp_range.trim()).filter(Boolean));
@@ -287,7 +303,7 @@ export function validateStructuredDraftPayload(
   }
 
   if (!description && script) {
-    description = [hook, script].filter(Boolean).join(' ').slice(0, 320);
+    description = [hook, script].filter(Boolean).join(' ').slice(0, 480);
   }
 
   const claims_to_check = Array.isArray(obj.claims_to_check)
@@ -417,98 +433,149 @@ export class GeminiProvider implements LLMProvider {
       );
     }
 
-    const prompt = buildDraftPrompt(input);
-    const maxAttempts = 2;
-    let lastError: ProviderError | null = null;
-
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      try {
-        const response = await withTimeout(
-          this.client.models.generateContent({
-            model: modelId,
-            contents: prompt,
-            config: {
-              systemInstruction:
-                'You are a factual, careful short-form video script editor. Output strict JSON only. Do not invent facts or URLs. Never output reasoning steps.',
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  title: { type: Type.STRING },
-                  hook: { type: Type.STRING },
-                  script: { type: Type.STRING },
-                  description: { type: Type.STRING },
-                  hashtags: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  suggested_scenes: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        timestamp_range: { type: Type.STRING },
-                        visual_cue: { type: Type.STRING },
-                        narration_line: { type: Type.STRING },
-                        image_search_query: { type: Type.STRING },
-                        visual_motif: { type: Type.STRING },
-                      },
-                      required: ['timestamp_range', 'visual_cue', 'narration_line', 'image_search_query'],
-                    },
-                  },
-                  sourced_facts: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        fact: { type: Type.STRING },
-                        source_url: { type: Type.STRING },
-                      },
-                      required: ['fact', 'source_url'],
-                    },
-                  },
-                  creative_suggestions: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  claims_to_check: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  cited_source_urls: { type: Type.ARRAY, items: { type: Type.STRING } },
-                },
-                required: [
-                  'title',
-                  'hook',
-                  'script',
-                  'description',
-                  'hashtags',
-                  'suggested_scenes',
-                  'sourced_facts',
-                  'creative_suggestions',
-                  'claims_to_check',
-                  'cited_source_urls',
-                ],
-              },
-            },
-          }),
-          35000,
-          `Gemini request timed out using model "${modelId}".`,
-        );
-
-        const text = (response.text ?? '').trim();
-        if (!text) {
-          throw new ProviderError('Gemini returned an empty response body.', 502, 'EMPTY_OUTPUT', true);
-        }
-        let parsed: unknown;
+    const requestStructuredJson = async (promptText: string): Promise<StructuredDraftOutput> => {
+      const maxAttempts = 2;
+      let lastError: ProviderError | null = null;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
-          parsed = JSON.parse(text);
-        } catch {
-          throw new ProviderError('Gemini returned malformed JSON output.', 502, 'MALFORMED_OUTPUT', true);
+          const response = await withTimeout(
+            this.client!.models.generateContent({
+              model: modelId,
+              contents: promptText,
+              config: {
+                systemInstruction:
+                  'You are an expert short-form video writer, storyteller, and creative director. Write rich, detailed spoken scripts with concrete facts/examples, comprehensive multi-sentence descriptions, full spoken scene narration lines, and practical creative notes. Output strict JSON only. Do not invent facts or URLs. Never output reasoning steps.',
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    title: { type: Type.STRING },
+                    hook: { type: Type.STRING },
+                    script: { type: Type.STRING },
+                    description: { type: Type.STRING },
+                    hashtags: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    suggested_scenes: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          timestamp_range: { type: Type.STRING },
+                          visual_cue: { type: Type.STRING },
+                          narration_line: { type: Type.STRING },
+                          image_search_query: { type: Type.STRING },
+                          visual_motif: { type: Type.STRING },
+                        },
+                        required: ['timestamp_range', 'visual_cue', 'narration_line', 'image_search_query'],
+                      },
+                    },
+                    sourced_facts: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          fact: { type: Type.STRING },
+                          source_url: { type: Type.STRING },
+                        },
+                        required: ['fact', 'source_url'],
+                      },
+                    },
+                    creative_suggestions: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    claims_to_check: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    cited_source_urls: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  },
+                  required: [
+                    'title',
+                    'hook',
+                    'script',
+                    'description',
+                    'hashtags',
+                    'suggested_scenes',
+                    'sourced_facts',
+                    'creative_suggestions',
+                    'claims_to_check',
+                    'cited_source_urls',
+                  ],
+                },
+              },
+            }),
+            35000,
+            `Gemini request timed out using model "${modelId}".`,
+          );
+
+          const text = (response.text ?? '').trim();
+          if (!text) {
+            throw new ProviderError('Gemini returned an empty response body.', 502, 'EMPTY_OUTPUT', true);
+          }
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(text);
+          } catch {
+            throw new ProviderError('Gemini returned malformed JSON output.', 502, 'MALFORMED_OUTPUT', true);
+          }
+          return validateStructuredDraftPayload(parsed, 'gemini', modelId, input.sourceMaterial?.url, input.durationSeconds);
+        } catch (err) {
+          const classified = err instanceof ProviderError ? err : this.classifyGeminiError(err, modelId);
+          lastError = classified;
+          if (!classified.retryable || attempt === maxAttempts) {
+            throw classified;
+          }
+          await new Promise((r) => setTimeout(r, 800 * attempt));
         }
-        return validateStructuredDraftPayload(parsed, 'gemini', modelId, input.sourceMaterial?.url, input.durationSeconds);
-      } catch (err) {
-        const classified = err instanceof ProviderError ? err : this.classifyGeminiError(err, modelId);
-        lastError = classified;
-        if (!classified.retryable || attempt === maxAttempts) {
-          throw classified;
-        }
-        await new Promise((r) => setTimeout(r, 800 * attempt));
+      }
+      throw lastError || new ProviderError('Gemini draft generation failed.', 502, 'PROVIDER_ERROR', false);
+    };
+
+    const baseDraft = await requestStructuredJson(buildDraftPrompt(input));
+    const durationSec = Math.min(180, Math.max(10, Number(input.durationSeconds) || 35));
+    const targetWords = Math.max(70, Math.round(durationSec * 2.6));
+    const currentWords = countWords(baseDraft.script);
+    const needsExpansion =
+      currentWords < Math.max(55, Math.round(targetWords * 0.72)) ||
+      baseDraft.suggested_scenes.length < 4 ||
+      baseDraft.description.length < 120 ||
+      baseDraft.hashtags.length < 4;
+
+    if (needsExpansion) {
+      try {
+        const expandPrompt = [
+          `Expand and enrich this short-form video JSON draft so it is deep, concrete, and full-length for a ${durationSec}-second video (~${targetWords} spoken words).`,
+          'Rules:',
+          `- Expand "script" to ${Math.round(targetWords * 0.85)}-${Math.round(targetWords * 1.25)} natural spoken words covering: strong hook, why it matters, 3 specific concrete insights/steps/examples, and clear CTA.`,
+          `- Provide ${Math.min(7, Math.max(4, Math.round(durationSec / 7)))} sequential "suggested_scenes" spanning 0-${durationSec}s (e.g. 0-7s, 7-14s, ...), with full spoken sentences in "narration_line" (14-28 words each, NOT short headings), specific "visual_cue", and 2-5 word English "image_search_query" phrases.`,
+          '- Write a detailed 3-4 sentence "description" (>= 160 characters), 5-8 relevant "hashtags", 3-5 practical "creative_suggestions", and concrete "claims_to_check".',
+          `Preserve exact source URLs only: ${JSON.stringify(baseDraft.cited_source_urls)}`,
+          '',
+          `Current thin draft JSON:\n${JSON.stringify(baseDraft)}`,
+        ].join('\n');
+
+        const enriched = await requestStructuredJson(expandPrompt);
+        return {
+          ...enriched,
+          hook: enriched.hook.length >= baseDraft.hook.length ? enriched.hook : baseDraft.hook,
+          script: countWords(enriched.script) >= currentWords ? enriched.script : baseDraft.script,
+          description: enriched.description.length >= baseDraft.description.length ? enriched.description : baseDraft.description,
+          hashtags: enriched.hashtags.length >= baseDraft.hashtags.length ? enriched.hashtags : baseDraft.hashtags,
+          suggested_scenes:
+            enriched.suggested_scenes.length >= baseDraft.suggested_scenes.length
+              ? enriched.suggested_scenes
+              : baseDraft.suggested_scenes,
+          creative_suggestions:
+            enriched.creative_suggestions.length >= baseDraft.creative_suggestions.length
+              ? enriched.creative_suggestions
+              : baseDraft.creative_suggestions,
+          claims_to_check:
+            enriched.claims_to_check.length >= baseDraft.claims_to_check.length
+              ? enriched.claims_to_check
+              : baseDraft.claims_to_check,
+          sourced_facts: enriched.sourced_facts.length >= baseDraft.sourced_facts.length ? enriched.sourced_facts : baseDraft.sourced_facts,
+          cited_source_urls: Array.from(new Set([...baseDraft.cited_source_urls, ...enriched.cited_source_urls])),
+        };
+      } catch {
+        // Preserve valid baseDraft if enrichment fails (e.g. transient rate limit)
       }
     }
 
-    throw lastError || new ProviderError('Gemini draft generation failed.', 502, 'PROVIDER_ERROR', false);
+    return baseDraft;
   }
 
   private classifyGeminiError(err: unknown, modelId: string): ProviderError {
@@ -998,23 +1065,24 @@ export class OllamaProvider implements LLMProvider {
         input.durationSeconds,
       );
 
-      // If a small local model returned a thin script or too few scenes/details, run one quick enrichment pass
+      // If a local model returned a thin script or too few scenes/details, run one quick enrichment pass
       const durationSec = Math.min(180, Math.max(10, Number(input.durationSeconds) || 35));
-      const targetWords = Math.max(55, Math.round(durationSec * 2.5));
+      const targetWords = Math.max(70, Math.round(durationSec * 2.6));
       const currentWords = countWords(baseDraft.script);
       const needsExpansion =
-        currentWords < Math.max(45, Math.round(targetWords * 0.65)) ||
+        currentWords < Math.max(55, Math.round(targetWords * 0.72)) ||
         baseDraft.suggested_scenes.length < 4 ||
-        baseDraft.description.length < 80;
+        baseDraft.description.length < 120 ||
+        baseDraft.hashtags.length < 4;
 
       if (needsExpansion) {
         try {
           const expandPrompt = [
             `Expand and enrich this short-form video JSON draft so it is deep, concrete, and full-length for a ${durationSec}-second video (~${targetWords} spoken words).`,
             'Rules:',
-            `- Expand "script" to ${Math.round(targetWords * 0.85)}-${Math.round(targetWords * 1.15)} natural spoken words covering: strong hook, context, 3 concrete facts/examples/steps, and clear CTA.`,
-            `- Provide 5 sequential "suggested_scenes" spanning 0-${durationSec}s (e.g. 0-7s, 7-14s, ...), with full spoken sentences in "narration_line" (12-24 words each, NOT short headings) and concrete 2-5 word English "image_search_query" phrases.`,
-            '- Write a detailed 3-4 sentence "description", 5-7 "hashtags", and 3-5 practical "creative_suggestions".',
+            `- Expand "script" to ${Math.round(targetWords * 0.85)}-${Math.round(targetWords * 1.25)} natural spoken words covering: strong hook, context, 3 concrete facts/examples/steps, and clear CTA.`,
+            `- Provide ${Math.min(7, Math.max(4, Math.round(durationSec / 7)))} sequential "suggested_scenes" spanning 0-${durationSec}s (e.g. 0-7s, 7-14s, ...), with full spoken sentences in "narration_line" (14-28 words each, NOT short headings) and concrete 2-5 word English "image_search_query" phrases.`,
+            '- Write a detailed 3-4 sentence "description" (>= 160 characters), 5-8 "hashtags", 3-5 practical "creative_suggestions", and concrete "claims_to_check".',
             `Preserve exact source URLs only: ${JSON.stringify(baseDraft.cited_source_urls)}`,
             '',
             `Current thin draft JSON:\n${JSON.stringify(baseDraft)}`,
@@ -1030,12 +1098,27 @@ export class OllamaProvider implements LLMProvider {
               input.sourceMaterial?.url,
               input.durationSeconds,
             );
-            if (
-              countWords(enriched.script) > currentWords ||
-              enriched.suggested_scenes.length > baseDraft.suggested_scenes.length
-            ) {
-              return enriched;
-            }
+            return {
+              ...enriched,
+              hook: enriched.hook.length >= baseDraft.hook.length ? enriched.hook : baseDraft.hook,
+              script: countWords(enriched.script) >= currentWords ? enriched.script : baseDraft.script,
+              description: enriched.description.length >= baseDraft.description.length ? enriched.description : baseDraft.description,
+              hashtags: enriched.hashtags.length >= baseDraft.hashtags.length ? enriched.hashtags : baseDraft.hashtags,
+              suggested_scenes:
+                enriched.suggested_scenes.length >= baseDraft.suggested_scenes.length
+                  ? enriched.suggested_scenes
+                  : baseDraft.suggested_scenes,
+              creative_suggestions:
+                enriched.creative_suggestions.length >= baseDraft.creative_suggestions.length
+                  ? enriched.creative_suggestions
+                  : baseDraft.creative_suggestions,
+              claims_to_check:
+                enriched.claims_to_check.length >= baseDraft.claims_to_check.length
+                  ? enriched.claims_to_check
+                  : baseDraft.claims_to_check,
+              sourced_facts: enriched.sourced_facts.length >= baseDraft.sourced_facts.length ? enriched.sourced_facts : baseDraft.sourced_facts,
+              cited_source_urls: Array.from(new Set([...baseDraft.cited_source_urls, ...enriched.cited_source_urls])),
+            };
           }
         } catch {
           // Keep valid baseDraft if enrichment fails

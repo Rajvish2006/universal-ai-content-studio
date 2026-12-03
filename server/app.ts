@@ -96,7 +96,7 @@ function renderOAuthPopupResultHtml(ok: boolean, platform: string, message: stri
 
 export function createStudioApp(
   db: Database.Database,
-  options?: { tokenVerifier?: TokenVerifier; fetchFn?: typeof fetch },
+  options?: { tokenVerifier?: TokenVerifier; fetchFn?: typeof fetch; onAutomationWakeup?: () => void },
 ) {
   const app = express();
   app.set('trust proxy', 1);
@@ -1004,8 +1004,9 @@ export function createStudioApp(
     }
     try {
       const freeTierOnly = Boolean(userSettings.free_tier_only);
+      const effectiveGeminiModel = (userSettings.gemini_model || config.geminiModel || config.geminiAgentModel || 'gemini-4-hydrogen').trim();
       const provider = createLlmProvider(providerName, {
-        geminiModel: userSettings.gemini_model,
+        geminiModel: effectiveGeminiModel,
         ollamaUrl: userSettings.ollama_url,
         ollamaModel: userSettings.ollama_model,
       });
@@ -1013,7 +1014,7 @@ export function createStudioApp(
       res.json({
         provider: providerName,
         free_tier_only: freeTierOnly,
-        configured_model: providerName === 'gemini' ? userSettings.gemini_model || config.geminiModel : userSettings.ollama_model || config.ollamaModel,
+        configured_model: providerName === 'gemini' ? effectiveGeminiModel : userSettings.ollama_model || config.ollamaModel,
         ollama_url: userSettings.ollama_url || config.ollamaUrl,
         models,
       });
@@ -1279,6 +1280,9 @@ export function createStudioApp(
     ).run(uid, channelId, platform, now);
 
     addOwnerLog(db, uid, 'channels', `Created ${platform} channel profile "${name}".`, channelId);
+    if (agentEnabled === 1 || automationMode === 'auto') {
+      options?.onAutomationWakeup?.();
+    }
     const created = db.prepare('SELECT * FROM channels WHERE id = ? AND owner_uid = ?').get(channelId, uid);
     res.status(201).json(created);
   });
@@ -1300,10 +1304,12 @@ export function createStudioApp(
       ['content_brief', 300],
       ['preferred_feed_url', 300],
       ['tone', 80],
+      ['subtitle_style', 40],
       ['timezone', 80],
       ['publish_window_start', 5],
       ['publish_window_end', 5],
       ['automation_mode', 30],
+      ['agent_goal', 400],
     ];
     for (const [field, maxLen] of stringFields) {
       if (typeof req.body?.[field] === 'string') {
@@ -1323,10 +1329,21 @@ export function createStudioApp(
       updates.push('active = ?');
       params.push(req.body.active ? 1 : 0);
     }
+    if (typeof req.body?.agent_enabled === 'boolean') {
+      updates.push('agent_enabled = ?');
+      params.push(req.body.agent_enabled ? 1 : 0);
+    }
+    if (typeof req.body?.agent_auto_approve === 'boolean') {
+      updates.push('agent_auto_approve = ?');
+      params.push(req.body.agent_auto_approve ? 1 : 0);
+    }
     if (updates.length > 0) {
       updates.push('updated_at = ?');
       params.push(nowIso(), channelId, uid);
       db.prepare(`UPDATE channels SET ${updates.join(', ')} WHERE id = ? AND owner_uid = ?`).run(...params);
+    }
+    if (req.body?.agent_enabled === true || req.body?.automation_mode === 'auto') {
+      options?.onAutomationWakeup?.();
     }
     res.json(db.prepare('SELECT * FROM channels WHERE id = ? AND owner_uid = ?').get(channelId, uid));
   });
@@ -1592,8 +1609,9 @@ export function createStudioApp(
       : channel.style;
 
     try {
+      const effectiveGeminiModel = (userSettings.gemini_model || config.geminiModel || config.geminiAgentModel || 'gemini-4-hydrogen').trim();
       const provider = createLlmProvider(providerName, {
-        geminiModel: userSettings.gemini_model,
+        geminiModel: effectiveGeminiModel,
         ollamaUrl: userSettings.ollama_url,
         ollamaModel: userSettings.ollama_model,
       });
@@ -2798,6 +2816,7 @@ export function createStudioApp(
     const updatedSettings = getOrInitUserSettings(db, uid);
     if (req.body?.automation_enabled === true) {
       void processNextPendingJob(db);
+      options?.onAutomationWakeup?.();
     }
     res.json(updatedSettings);
   });
@@ -2865,6 +2884,9 @@ export function createStudioApp(
       updates.push('updated_at = ?');
       params.push(nowIso(), channelId, uid);
       db.prepare(`UPDATE channels SET ${updates.join(', ')} WHERE id = ? AND owner_uid = ?`).run(...params);
+    }
+    if (req.body?.agent_enabled === true || req.body?.automation_mode === 'auto') {
+      options?.onAutomationWakeup?.();
     }
     const updated = db.prepare('SELECT * FROM channels WHERE id = ? AND owner_uid = ?').get(channelId, uid) as Record<string, unknown>;
     res.json({

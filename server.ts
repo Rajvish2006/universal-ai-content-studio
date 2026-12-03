@@ -17,7 +17,16 @@ async function startServer() {
     console.log(`Recovered ${recovered} interrupted persistent job(s) on startup.`);
   }
 
-  const app = createStudioApp(db);
+  const wakeAutomation = () => {
+    setImmediate(() => {
+      void runDueChannelAgents(db).then((ran) => {
+        if (ran > 0) void processNextPendingJob(db);
+        else void processNextPendingJob(db);
+      });
+    });
+  };
+
+  const app = createStudioApp(db, { onAutomationWakeup: wakeAutomation });
 
   const distDir = path.resolve(__dirname, 'frontend/dist');
   const hasDist = fs.existsSync(path.join(distDir, 'index.html'));

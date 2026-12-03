@@ -209,9 +209,10 @@ export function ensureValidWavBuffer(rawBuf: Buffer, sampleRate = 24000, channel
 }
 
 export function buildSpokenNarrationScript(params: {
+  title?: string;
   hook?: string;
   scriptText?: string;
-  suggestedScenes?: Array<{ narration_line?: string }>;
+  suggestedScenes?: SuggestedRenderScene[];
 }): string {
   const sceneNarration = (params.suggestedScenes || [])
     .map((s) => String(s.narration_line || '').trim())
@@ -284,27 +285,42 @@ export async function generateOptionalNarration(
     )
       ? String(options?.voiceName)
       : config.geminiTtsVoice || 'Kore';
-    const textPart: Record<string, unknown> = { text: cleanText };
-    if (options?.styleTone && options.styleTone.trim()) {
-      textPart.speechMetadata = { style: options.styleTone.trim().slice(0, 60) };
-    }
-    const response = await ttsAi.models.generateContent({
-      model: ttsModel,
-      contents: [
-        {
-          role: 'user',
-          parts: [textPart],
-        },
-      ],
-      config: {
-        responseModalities: ['AUDIO'],
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: { voiceName: chosenVoice },
+    const invokeGeminiTts = (withStyleMetadata: boolean) => {
+      const textPart: Record<string, unknown> = { text: cleanText };
+      if (withStyleMetadata && options?.styleTone && options.styleTone.trim()) {
+        textPart.speechMetadata = { style: options.styleTone.trim().slice(0, 60) };
+      }
+      return ttsAi.models.generateContent({
+        model: ttsModel,
+        contents: [
+          {
+            role: 'user',
+            parts: [textPart],
+          },
+        ],
+        config: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: chosenVoice },
+            },
           },
         },
-      },
-    });
+      });
+    };
+
+    const hasStyle = Boolean(options?.styleTone && options.styleTone.trim());
+    let response;
+    try {
+      response = await invokeGeminiTts(hasStyle);
+    } catch (firstErr) {
+      if (hasStyle) {
+        response = await invokeGeminiTts(false);
+      } else {
+        throw firstErr;
+      }
+    }
+
     const audioPart = response.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
     const base64Audio = audioPart?.inlineData?.data;
     if (!base64Audio) {
@@ -361,23 +377,30 @@ export async function synthesizeShortVoiceReply(
     )
       ? String(voiceName)
       : config.geminiTtsVoice || 'Kore';
-    const response = await ttsAi.models.generateContent({
-      model: ttsModel,
-      contents: [
-        {
-          role: 'user',
-          parts: [{ text: cleanText, speechMetadata: { style: 'Warm, conversational, clear' } }],
-        },
-      ],
-      config: {
-        responseModalities: ['AUDIO'],
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: { voiceName: chosenVoice },
+    const callVoice = (withMeta: boolean) =>
+      ttsAi.models.generateContent({
+        model: ttsModel,
+        contents: [
+          {
+            role: 'user',
+            parts: [withMeta ? { text: cleanText, speechMetadata: { style: 'Warm, conversational, clear' } } : { text: cleanText }],
+          },
+        ],
+        config: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: chosenVoice },
+            },
           },
         },
-      },
-    });
+      });
+    let response;
+    try {
+      response = await callVoice(true);
+    } catch {
+      response = await callVoice(false);
+    }
     const audioPart = response.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
     const rawBase64 = audioPart?.inlineData?.data;
     if (!rawBase64) return null;
@@ -461,13 +484,32 @@ function formatAssTime(totalSeconds: number): string {
   return `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
 }
 
-function escapeAssText(raw: string, maxChars = 140): string {
+function escapeAssText(raw: string, maxChars = 360): string {
   return raw
     .replace(/\r?\n+/g, ' ')
     .replace(/[{}]/g, '')
     .replace(/\\/g, '/')
     .trim()
     .slice(0, maxChars);
+}
+
+function wrapAssLines(text: string, maxLineLen = 42): string {
+  const words = text.split(/\s+/).filter(Boolean);
+  if (words.length === 0) return '';
+  const lines: string[] = [];
+  let current = '';
+  for (const w of words) {
+    if (!current) {
+      current = w;
+    } else if (current.length + 1 + w.length <= maxLineLen) {
+      current += ` ${w}`;
+    } else {
+      lines.push(current);
+      current = w;
+    }
+  }
+  if (current) lines.push(current);
+  return lines.slice(0, 4).join('\\N');
 }
 
 function formatSrtTime(totalSeconds: number): string {
@@ -547,14 +589,14 @@ export function extractCaptionSegments(params: {
             }
           }
           return {
-            main: escapeAssText(mainLine || s.visual_cue || '', 150),
-            cue: escapeAssText(s.visual_cue || '', 110),
+            main: escapeAssText(mainLine || s.visual_cue || '', 360),
+            cue: escapeAssText(s.visual_cue || '', 140),
             imageSearchQuery: s.image_search_query,
             visualMotif: s.visual_motif,
           };
         })
       : combinedLines.slice(0, 8).map((line) => ({
-          main: escapeAssText(line, 150),
+          main: escapeAssText(line, 360),
           cue: '',
         }));
 
@@ -643,7 +685,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
   const segments = params.segments || extractCaptionSegments(params);
   segments.forEach((seg) => {
-    lines.push(`Dialogue: 0,${formatAssTime(seg.start)},${formatAssTime(seg.end)},Scene,,0,0,0,,${seg.main}`);
+    lines.push(`Dialogue: 0,${formatAssTime(seg.start)},${formatAssTime(seg.end)},Scene,,0,0,0,,${wrapAssLines(seg.main)}`);
   });
 
   return header + lines.join('\n') + '\n';
@@ -837,8 +879,13 @@ export async function runPersistentRenderJob(
           22,
         );
       } catch (ttsErr) {
-        appendJobLog(`Voiceover error (${activeTtsProvider}): ${redactSecrets(ttsErr)}`, 20);
-        throw ttsErr;
+        const errMsg = redactSecrets(ttsErr);
+        narrationPath = null;
+        audioDuration = null;
+        appendJobLog(`Voiceover unavailable (${activeTtsProvider}): ${errMsg}. Continuing render with synced visuals & burned captions.`, 20);
+        if (db.open) {
+          addOwnerLog(db, params.ownerUid, 'media', `Voiceover fallback for content #${params.contentId} (${activeTtsProvider}): ${errMsg.slice(0, 220)}`, params.channelId, 'WARN');
+        }
       }
     } else if (activeTtsProvider === 'none') {
       appendJobLog('Voiceover skipped: no TTS provider key configured (configure GEMINI_API_KEY for Free Gemini TTS).', 15);
