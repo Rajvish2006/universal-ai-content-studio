@@ -3,12 +3,23 @@ import { auth } from './firebase';
 const BASE = '/api';
 
 let onSessionExpiredCallback = null;
+// Strictly kept in React/JS memory only — never written to localStorage or sessionStorage
+let customSessionToken = null;
+
+export function setCustomAuthToken(token) {
+  customSessionToken = token || null;
+}
+
+export function getCustomAuthToken() {
+  return customSessionToken;
+}
 
 export function setSessionExpiredHandler(fn) {
   onSessionExpiredCallback = fn;
 }
 
 export async function getFreshIdToken(forceRefresh = false) {
+  if (customSessionToken) return customSessionToken;
   if (!auth.currentUser) return null;
   return auth.currentUser.getIdToken(forceRefresh);
 }
@@ -27,8 +38,8 @@ export async function api(path, options = {}) {
 
   let res = await fetch(BASE + path, { ...options, headers });
 
-  // Retry once with refreshed Firebase ID token if 401 occurs while user is still signed in
-  if (res.status === 401 && auth.currentUser) {
+  // Retry once with refreshed Firebase ID token if 401 occurs while using Firebase Auth
+  if (res.status === 401 && !customSessionToken && auth.currentUser) {
     try {
       const refreshedToken = await getFreshIdToken(true);
       if (refreshedToken) {
@@ -40,8 +51,11 @@ export async function api(path, options = {}) {
     }
   }
 
-  if (res.status === 401 && onSessionExpiredCallback) {
-    onSessionExpiredCallback('Your Firebase session expired or was invalid. Please sign in again.');
+  if (res.status === 401 && onSessionExpiredCallback && !options.skipAuthExpiredHandler) {
+    if (customSessionToken) {
+      customSessionToken = null;
+    }
+    onSessionExpiredCallback('Your session expired or was reset. Please sign in again.');
   }
 
   if (!res.ok) {

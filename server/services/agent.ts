@@ -2,7 +2,7 @@ import { GoogleGenAI, ThinkingLevel, Type, type Content, type FunctionDeclaratio
 import type Database from 'better-sqlite3';
 import { config, redactSecrets, validateOllamaUrl } from '../config.ts';
 import { addOwnerLog, getOrInitUserSettings, nowIso } from '../db.ts';
-import { createLlmProvider, extractJsonFromModelText, isPaidOnlyGeminiModel, ProviderError } from './llm.ts';
+import { createLlmProvider, isPaidOnlyGeminiModel, OllamaProvider, ProviderError } from './llm.ts';
 import { discoverNicheTrends } from './research.ts';
 import { createDeterministicIdempotencyKey, publishToInstagramReel, publishToYouTube } from './publishing.ts';
 import { fetchChannelAnalytics } from './analytics.ts';
@@ -203,6 +203,7 @@ interface ChannelRow {
   publish_window_start: string;
   publish_window_end: string;
   timezone: string;
+  automation_mode?: string;
   agent_enabled?: number;
   agent_goal?: string;
   agent_auto_approve?: number;
@@ -307,7 +308,8 @@ function createAgentToolset(
             subtitle_style: channel.subtitle_style || 'Bold',
             posts_per_day: channel.posts_per_day,
             publish_window: `${channel.publish_window_start}-${channel.publish_window_end}`,
-            agent_auto_approve: Boolean(channel.agent_auto_approve || options?.allowAutoApproveOverride),
+            automation_mode: channel.automation_mode || 'manual',
+            agent_auto_approve: Boolean(channel.agent_auto_approve || channel.automation_mode === 'auto' || options?.allowAutoApproveOverride),
           },
           oauth_connected: Boolean(account?.connected),
           account_label: account?.account_label || '',
@@ -633,7 +635,7 @@ function createAgentToolset(
       }
 
       case 'approve_verified_drafts': {
-        const allowApprove = Boolean(channel.agent_auto_approve || options?.allowAutoApproveOverride);
+        const allowApprove = Boolean(channel.agent_auto_approve || channel.automation_mode === 'auto' || options?.allowAutoApproveOverride);
         if (!allowApprove) {
           actions.push('Kept drafts in review queue (human approval enabled)');
           return {
@@ -687,11 +689,17 @@ function createAgentToolset(
         const maxSched = Math.min(3, Math.max(1, Math.round(Number(args.max_to_schedule) || channel.posts_per_day || 1)));
         const ready = db
           .prepare(
-            `SELECT id, rendered_path, staged_video_url, scheduled_publish_at
-             FROM content_projects
-             WHERE owner_uid = ? AND channel_id = ? AND approval_status = 'approved'
-               AND status = 'ready' AND (rendered_path IS NOT NULL OR staged_video_url IS NOT NULL)
-             ORDER BY created_at ASC LIMIT ?`,
+            `SELECT cp.id, cp.rendered_path, cp.staged_video_url, cp.scheduled_publish_at
+             FROM content_projects cp
+             WHERE cp.owner_uid = ? AND cp.channel_id = ? AND cp.approval_status = 'approved'
+               AND cp.status = 'ready' AND (cp.rendered_path IS NOT NULL OR cp.staged_video_url IS NOT NULL)
+               AND NOT EXISTS (
+                 SELECT 1 FROM publishing_jobs pj
+                 WHERE pj.content_id = cp.id
+                   AND pj.job_type LIKE 'publish_%'
+                   AND pj.status IN ('pending', 'running', 'scheduled', 'published')
+               )
+             ORDER BY cp.created_at ASC LIMIT ?`,
           )
           .all(ownerUid, channel.id, maxSched) as Array<{
             id: number;
@@ -722,7 +730,14 @@ function createAgentToolset(
               now,
               now,
             );
-          if (ins.changes > 0) scheduled++;
+          if (ins.changes > 0) {
+            db.prepare('UPDATE content_projects SET auto_publish = 1, updated_at = ? WHERE id = ? AND owner_uid = ?').run(
+              now,
+              r.id,
+              ownerUid,
+            );
+            scheduled++;
+          }
         }
         actions.push(`Scheduled ${scheduled} ready video(s) for ${channel.platform}`);
         return { scheduled, platform: channel.platform };
@@ -1079,29 +1094,16 @@ export async function runChannelAutomationAgent(
         'Respond ONLY with JSON object: { "summary": string, "actions": Array<{ "tool": "fetch_live_analytics"|"research_niche_trends"|"optimize_channel_strategy"|"create_viral_video_drafts"|"queue_voice_and_visual_renders"|"approve_verified_drafts"|"schedule_ready_uploads"|"publish_or_schedule_by_analytics", "args": object }> }',
       ].join('\n\n');
 
-      const res = await fetch(`${ollamaUrl}/api/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: modelId,
-          messages: [
-            { role: 'system', content: 'Respond only with a valid JSON action plan.' },
-            { role: 'user', content: plannerPrompt },
-          ],
-          format: 'json',
-          stream: false,
-        }),
-      });
-      if (!res.ok) {
-        throw new ProviderError(`Ollama agent planner failed with HTTP ${res.status}`, 502, 'PROVIDER_ERROR', true);
-      }
-      const body = (await res.json()) as { message?: { content?: string }; response?: string };
-      const plan = extractJsonFromModelText(body.message?.content || body.response || '{}') as {
-        summary?: string;
-        actions?: Array<{ tool?: string; args?: Record<string, unknown> }>;
-      };
+      const ollama = new OllamaProvider(ollamaUrl, modelId);
+      const { data: plan, model: usedModel } = await ollama.generateJson(
+        'Respond only with a valid JSON action plan.',
+        plannerPrompt,
+        modelId,
+      );
 
-      const plannedActions = Array.isArray(plan.actions) ? plan.actions.slice(0, 6) : [];
+      const plannedActions = Array.isArray(plan.actions)
+        ? (plan.actions as Array<{ tool?: string; args?: Record<string, unknown> }>).slice(0, 6)
+        : [];
       for (const act of plannedActions) {
         if (!act?.tool || act.tool === 'audit_channel_state') continue;
         const result = await executeTool(act.tool, act.args || {});
@@ -1113,7 +1115,134 @@ export async function runChannelAutomationAgent(
           at: nowIso(),
         });
       }
-      finalSummary = String(plan.summary || `Completed ${steps.length} channel automation steps via ${modelId}.`).slice(0, 1200);
+      finalSummary = String(plan.summary || `Completed ${steps.length} channel automation steps via ${usedModel}.`).slice(0, 1200);
+    }
+
+    // Deterministic independent follow-through:
+    // Ensures created or leftover drafts actually render, auto-approve (when permitted), and schedule without getting stuck.
+    const unrenderedIds = (
+      db
+        .prepare(
+          `SELECT id FROM content_projects
+           WHERE owner_uid = ? AND channel_id = ? AND status = 'draft' AND rendered_path IS NULL AND approval_status != 'rejected'
+           ORDER BY created_at DESC LIMIT 3`,
+        )
+        .all(ownerUid, channel.id) as Array<{ id: number }>
+    ).map((r) => r.id);
+
+    if (unrenderedIds.length > 0) {
+      const renderRes = await executeTool('queue_voice_and_visual_renders', {
+        content_ids: unrenderedIds,
+        include_narration: true,
+      });
+      steps.push({
+        step: steps.length + 1,
+        tool: 'queue_voice_and_visual_renders',
+        args: { content_ids: unrenderedIds, include_narration: true },
+        resultSummary: JSON.stringify(renderRes).slice(0, 320),
+        at: nowIso(),
+      });
+    }
+
+    if (triggerType === 'autonomous') {
+      const pipelineActive = (
+        db
+          .prepare(
+            "SELECT COUNT(*) as c FROM content_projects WHERE channel_id = ? AND owner_uid = ? AND status IN ('draft', 'rendering', 'ready') AND approval_status != 'rejected'",
+          )
+          .get(channel.id, ownerUid) as { c: number }
+      ).c;
+
+      if (pipelineActive < 2 && !steps.some((s) => s.tool === 'create_viral_video_drafts')) {
+        const trendCount = (
+          db
+            .prepare("SELECT COUNT(*) as c FROM trends WHERE owner_uid = ? AND niche_id = ? AND review_status != 'rejected'")
+            .get(ownerUid, channel.niche_id) as { c: number }
+        ).c;
+        if (trendCount < 2) {
+          try {
+            const trRes = await executeTool('research_niche_trends', { auto_approve_verified: true });
+            steps.push({
+              step: steps.length + 1,
+              tool: 'research_niche_trends',
+              args: { auto_approve_verified: true },
+              resultSummary: JSON.stringify(trRes).slice(0, 320),
+              at: nowIso(),
+            });
+          } catch {
+            // proceed with topic prompt if external RSS is temporarily unreachable
+          }
+        }
+        const draftRes = await executeTool('create_viral_video_drafts', { count: 1 });
+        steps.push({
+          step: steps.length + 1,
+          tool: 'create_viral_video_drafts',
+          args: { count: 1 },
+          resultSummary: JSON.stringify(draftRes).slice(0, 320),
+          at: nowIso(),
+        });
+        const queueRes = await executeTool('queue_voice_and_visual_renders', { include_narration: true });
+        steps.push({
+          step: steps.length + 1,
+          tool: 'queue_voice_and_visual_renders',
+          args: { include_narration: true },
+          resultSummary: JSON.stringify(queueRes).slice(0, 320),
+          at: nowIso(),
+        });
+      }
+
+      const allowAutoApprove = Boolean(channel.agent_auto_approve || params.allowAutoApprove || channel.automation_mode === 'auto');
+      if (allowAutoApprove) {
+        const unapprovedCount = (
+          db
+            .prepare(
+              "SELECT COUNT(*) as c FROM content_projects WHERE owner_uid = ? AND channel_id = ? AND approval_status = 'pending_review' AND status != 'canceled'",
+            )
+            .get(ownerUid, channel.id) as { c: number }
+        ).c;
+        if (unapprovedCount > 0) {
+          const appRes = await executeTool('approve_verified_drafts', {});
+          steps.push({
+            step: steps.length + 1,
+            tool: 'approve_verified_drafts',
+            args: {},
+            resultSummary: JSON.stringify(appRes).slice(0, 320),
+            at: nowIso(),
+          });
+        }
+      }
+
+      if (
+        Boolean(userSettings.automation_enabled) &&
+        !Boolean(userSettings.simulation_mode) &&
+        (channel.automation_mode === 'auto' || Boolean(channel.agent_auto_approve))
+      ) {
+        const unscheduledCount = (
+          db
+            .prepare(
+              `SELECT COUNT(*) as c FROM content_projects cp
+               WHERE cp.owner_uid = ? AND cp.channel_id = ? AND cp.approval_status = 'approved'
+                 AND cp.status = 'ready' AND (cp.rendered_path IS NOT NULL OR cp.staged_video_url IS NOT NULL)
+                 AND NOT EXISTS (
+                   SELECT 1 FROM publishing_jobs pj
+                   WHERE pj.content_id = cp.id AND pj.job_type LIKE 'publish_%' AND pj.status IN ('pending', 'running', 'scheduled', 'published')
+                 )`,
+            )
+            .get(ownerUid, channel.id) as { c: number }
+        ).c;
+        if (unscheduledCount > 0) {
+          const schedRes = await executeTool('schedule_ready_uploads', {
+            max_to_schedule: Math.min(3, Math.max(1, channel.posts_per_day || 1)),
+          });
+          steps.push({
+            step: steps.length + 1,
+            tool: 'schedule_ready_uploads',
+            args: { max_to_schedule: Math.min(3, Math.max(1, channel.posts_per_day || 1)) },
+            resultSummary: JSON.stringify(schedRes).slice(0, 320),
+            at: nowIso(),
+          });
+        }
+      }
     }
 
     const doneAt = nowIso();
@@ -1366,29 +1495,16 @@ export async function converseWithChannelAgent(
       .filter(Boolean)
       .join('\n\n');
 
-    const res = await fetch(`${ollamaUrl}/api/chat`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: modelId,
-        messages: [
-          { role: 'system', content: 'Respond only with a valid JSON object containing reply and actions.' },
-          { role: 'user', content: plannerPrompt },
-        ],
-        format: 'json',
-        stream: false,
-      }),
-    });
-    if (!res.ok) {
-      throw new ProviderError(`Ollama chat failed with HTTP ${res.status}`, 502, 'PROVIDER_ERROR', true);
-    }
-    const body = (await res.json()) as { message?: { content?: string }; response?: string };
-    const parsed = extractJsonFromModelText(body.message?.content || body.response || '{}') as {
-      reply?: string;
-      actions?: Array<{ tool?: string; args?: Record<string, unknown> }>;
-    };
+    const ollama = new OllamaProvider(ollamaUrl, modelId);
+    const { data: parsed } = await ollama.generateJson(
+      'Respond only with a valid JSON object containing reply and actions.',
+      plannerPrompt,
+      modelId,
+    );
 
-    const planned = Array.isArray(parsed.actions) ? parsed.actions.slice(0, 6) : [];
+    const planned = Array.isArray(parsed.actions)
+      ? (parsed.actions as Array<{ tool?: string; args?: Record<string, unknown> }>).slice(0, 6)
+      : [];
     for (const act of planned) {
       if (!act?.tool || act.tool === 'audit_channel_state') continue;
       const toolResult = await executeTool(act.tool, act.args || {});
@@ -1462,25 +1578,39 @@ let agentSweepRunning = false;
 
 /**
  * Periodic autonomous channel check invoked gently in background when user opted in
- * (`channels.agent_enabled = 1` AND `user_settings.automation_enabled = 1`).
+ * (`(channels.agent_enabled = 1 OR channels.automation_mode = 'auto')` AND `user_settings.automation_enabled = 1`).
  */
 export async function runDueChannelAgents(db: Database.Database): Promise<number> {
   if (agentSweepRunning || !db.open) return 0;
   agentSweepRunning = true;
   try {
-    const cutoff = new Date(Date.now() - 6 * 3_600_000).toISOString();
+    const successCutoff = new Date(Date.now() - 6 * 3_600_000).toISOString();
+    const failureCooldownCutoff = new Date(Date.now() - 15 * 60_000).toISOString();
     const dueChannels = db
       .prepare(
-        `SELECT c.id, c.owner_uid, c.agent_goal, c.agent_auto_approve
+        `SELECT c.id, c.owner_uid, c.agent_goal, c.agent_auto_approve, c.automation_mode
          FROM channels c
          JOIN user_settings us ON us.owner_uid = c.owner_uid
          WHERE c.active = 1
-           AND c.agent_enabled = 1
            AND us.automation_enabled = 1
+           AND (c.agent_enabled = 1 OR c.automation_mode = 'auto')
            AND (c.agent_last_run_at IS NULL OR c.agent_last_run_at <= ?)
+           AND NOT EXISTS (
+             SELECT 1 FROM agent_runs ar
+             WHERE ar.channel_id = c.id
+               AND ar.trigger_type = 'autonomous'
+               AND ar.status = 'failed'
+               AND ar.created_at > ?
+           )
          LIMIT 2`,
       )
-      .all(cutoff) as Array<{ id: number; owner_uid: string; agent_goal: string; agent_auto_approve: number }>;
+      .all(successCutoff, failureCooldownCutoff) as Array<{
+        id: number;
+        owner_uid: string;
+        agent_goal: string;
+        agent_auto_approve: number;
+        automation_mode: string;
+      }>;
 
     let executed = 0;
     for (const ch of dueChannels) {
@@ -1491,18 +1621,58 @@ export async function runDueChannelAgents(db: Database.Database): Promise<number
           )
           .get(ch.id, ch.owner_uid) as { c: number }
       ).c;
-      if (upcomingReady >= 3) continue;
+
+      const unrenderedDrafts = (
+        db
+          .prepare(
+            "SELECT COUNT(*) as c FROM content_projects WHERE channel_id = ? AND owner_uid = ? AND status = 'draft' AND rendered_path IS NULL AND approval_status != 'rejected'",
+          )
+          .get(ch.id, ch.owner_uid) as { c: number }
+      ).c;
+
+      const canAutoApprove = Boolean(ch.agent_auto_approve || ch.automation_mode === 'auto');
+      const unapprovedPending = canAutoApprove
+        ? (
+            db
+              .prepare(
+                "SELECT COUNT(*) as c FROM content_projects WHERE channel_id = ? AND owner_uid = ? AND approval_status = 'pending_review' AND status != 'canceled'",
+              )
+              .get(ch.id, ch.owner_uid) as { c: number }
+          ).c
+        : 0;
+
+      const userSettings = getOrInitUserSettings(db, ch.owner_uid);
+      const canAutoSchedule = Boolean(userSettings.automation_enabled && !userSettings.simulation_mode && (ch.automation_mode === 'auto' || ch.agent_auto_approve));
+      const unscheduledReady = canAutoSchedule
+        ? (
+            db
+              .prepare(
+                `SELECT COUNT(*) as c FROM content_projects cp
+                 WHERE cp.channel_id = ? AND cp.owner_uid = ? AND cp.approval_status = 'approved'
+                   AND cp.status = 'ready' AND (cp.rendered_path IS NOT NULL OR cp.staged_video_url IS NOT NULL)
+                   AND NOT EXISTS (
+                     SELECT 1 FROM publishing_jobs pj
+                     WHERE pj.content_id = cp.id AND pj.job_type LIKE 'publish_%' AND pj.status IN ('pending', 'running', 'scheduled', 'published')
+                   )`,
+              )
+              .get(ch.id, ch.owner_uid) as { c: number }
+          ).c
+        : 0;
+
+      if (upcomingReady >= 3 && unrenderedDrafts === 0 && unapprovedPending === 0 && unscheduledReady === 0) {
+        continue;
+      }
 
       try {
         await runChannelAutomationAgent(db, ch.owner_uid, {
           channelId: ch.id,
           goal: ch.agent_goal,
           triggerType: 'autonomous',
-          allowAutoApprove: Boolean(ch.agent_auto_approve),
+          allowAutoApprove: canAutoApprove,
         });
         executed++;
       } catch {
-        // Error already logged in agent_runs & system_logs
+        // Error already logged in agent_runs & system_logs; 15m cooldown prevents log spam
       }
     }
     return executed;

@@ -29,6 +29,7 @@ import { getRedirectUri, isLegacyDeadPort8000Redirect } from '../server/services
 import { EXPORTS_DIR, config, validateOllamaUrl } from '../server/config.ts';
 import { Resvg } from '@resvg/resvg-js';
 import {
+  buildSpokenNarrationScript,
   buildSrtSubtitles,
   detectMediaToolchain,
   ensureValidWavBuffer,
@@ -39,6 +40,7 @@ import {
   synthesizeShortVoiceReply,
 } from '../server/services/media.ts';
 import { buildSceneSearchQuery } from '../server/services/visuals.ts';
+import { runDueChannelAgents } from '../server/services/agent.ts';
 
 function makeTempDb() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-test-'));
@@ -50,13 +52,13 @@ function makeTempDb() {
 async function startTestServer(db: ReturnType<typeof openDatabase>, mockFetch?: typeof fetch) {
   const verifier: TokenVerifier = async (token) => {
     if (token === 'token-user-a') {
-      return { uid: 'user_a_uid', email: 'alice@example.com', emailVerified: true, name: 'Alice' };
+      return { uid: 'user_a_uid', email: 'alice@example.com', emailVerified: true, name: 'Alice', authProvider: 'google.com' };
     }
     if (token === 'token-user-b') {
-      return { uid: 'user_b_uid', email: 'bob@example.com', emailVerified: true, name: 'Bob' };
+      return { uid: 'user_b_uid', email: 'bob@example.com', emailVerified: true, name: 'Bob', authProvider: 'password' };
     }
     if (token === 'token-unverified') {
-      return { uid: 'user_unverified', email: 'unverified@example.com', emailVerified: false, name: 'Unverified' };
+      return { uid: 'user_unverified', email: 'unverified@example.com', emailVerified: false, name: 'Unverified', authProvider: 'password' };
     }
     throw new Error('Firebase ID token expired or invalid');
   };
@@ -1180,6 +1182,7 @@ test('Live FFmpeg Progress Increments Past 35% & Fast Render + Batch Partial Pro
       title: 'Live Progress Test',
       hook: 'Watch percent rise smoothly!',
       scriptText: 'Line one talks about speed. Line two verifies smooth progress tracking.',
+      enableExternalPhotoSearch: false,
     });
     const elapsedMs = Date.now() - tStart;
     clearInterval(poller);
@@ -2165,7 +2168,819 @@ test('Voice Transcription & Spoken Reply Safety: validates audio payload, MIME a
   }
 });
 
+test('Admin Portal: first-run bootstrap, scrypt logins, strict RBAC, client CRUD, suspension, & session revocation', async () => {
+  const { db, tmpDir } = makeTempDb();
+  const srv = await startTestServer(db);
+  const prevAdminEmail = config.adminEmail;
+  const prevAdminPass = config.adminPasscode;
+  config.adminEmail = '';
+  config.adminPasscode = '';
 
+  try {
+    // 1. Bootstrap status reports needs_setup: true initially
+    const statusBefore = await (await fetch(srv.baseUrl + '/api/admin/bootstrap-status')).json();
+    assert.equal(statusBefore.needs_setup, true);
+    assert.equal(statusBefore.has_db_admin, false);
 
+    // 2. Non-admin Firebase user is blocked from all /api/admin/* endpoints (403)
+    const userBlocked = await fetch(srv.baseUrl + '/api/admin/accounts', {
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(userBlocked.status, 403);
+
+    const createBlocked = await fetch(srv.baseUrl + '/api/admin/accounts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ display_name: 'Bad', email: 'bad@test.com', password: 'StrongPassword1' }),
+    });
+    assert.equal(createBlocked.status, 403);
+
+    // 3. First-time Admin bootstrap claims admin@contentos.in with scrypt-hashed password (no plaintext stored)
+    const bootRes = await fetch(srv.baseUrl + '/api/admin/bootstrap', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        display_name: 'ContentOS Admin',
+        email: 'admin@contentos.in',
+        password: 'AdminPass_Test_123',
+        confirm_password: 'AdminPass_Test_123',
+      }),
+    });
+    assert.equal(bootRes.status, 201);
+    const bootJson = await bootRes.json();
+    assert.ok(bootJson.token.startsWith('sts1.'));
+    assert.equal(bootJson.user.is_admin, true);
+    assert.equal(bootJson.user.email, 'admin@contentos.in');
+
+    const credRow = db.prepare('SELECT email, password_hash FROM admin_credentials WHERE id = 1').get() as {
+      email: string;
+      password_hash: string;
+    };
+    assert.equal(credRow.email, 'admin@contentos.in');
+    assert.ok(credRow.password_hash.startsWith('scrypt$'));
+    assert.ok(!credRow.password_hash.includes('AdminPass_Test_123'));
+
+    // Second bootstrap attempt is rejected (409)
+    const secondBoot = await fetch(srv.baseUrl + '/api/admin/bootstrap', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'hijack@contentos.in',
+        password: 'HijackPassword1',
+        confirm_password: 'HijackPassword1',
+      }),
+    });
+    assert.equal(secondBoot.status, 409);
+
+    // 4. Admin login rejects bad password (401) and accepts valid password (200)
+    const badLogin = await fetch(srv.baseUrl + '/api/auth/admin-login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'admin@contentos.in', password: 'WrongPassword1' }),
+    });
+    assert.equal(badLogin.status, 401);
+
+    const goodAdminLogin = await fetch(srv.baseUrl + '/api/auth/admin-login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'admin@contentos.in', password: 'AdminPass_Test_123' }),
+    });
+    assert.equal(goodAdminLogin.status, 200);
+    const adminSession = await goodAdminLogin.json();
+    assert.ok(adminSession.token.startsWith('sts1.'));
+
+    // 5. Admin creates a client account with login credentials & client details
+    const createClientRes = await fetch(srv.baseUrl + '/api/admin/accounts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminSession.token}` },
+      body: JSON.stringify({
+        display_name: 'Client Studio One',
+        email: 'client1@agency.com',
+        password: 'ClientPass_Init_99',
+        role: 'creator',
+        company: 'Agency Media Pvt',
+        phone: '+91 9876543210',
+        notes: 'YouTube Shorts retainer',
+        active: true,
+      }),
+    });
+    assert.equal(createClientRes.status, 201);
+    const createdClient = await createClientRes.json();
+    assert.equal(createdClient.email, 'client1@agency.com');
+    assert.equal(createdClient.company, 'Agency Media Pvt');
+    assert.equal(createdClient.has_password_login, true);
+    assert.equal((createdClient as { password_hash?: unknown }).password_hash, undefined);
+
+    // 6. Client signs in with created email & password, gets isolated workspace, and cannot hit admin routes
+    const clientLoginRes = await fetch(srv.baseUrl + '/api/auth/client-login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'client1@agency.com', password: 'ClientPass_Init_99' }),
+    });
+    assert.equal(clientLoginRes.status, 200);
+    const clientAuth = await clientLoginRes.json();
+    assert.equal(clientAuth.user.is_admin, false);
+    assert.equal(clientAuth.user.role, 'creator');
+
+    const clientChannels = await fetch(srv.baseUrl + '/api/channels', {
+      headers: { Authorization: `Bearer ${clientAuth.token}` },
+    });
+    assert.equal(clientChannels.status, 200);
+    assert.deepEqual(await clientChannels.json(), []);
+
+    const clientAdminDenied = await fetch(srv.baseUrl + '/api/admin/overview', {
+      headers: { Authorization: `Bearer ${clientAuth.token}` },
+    });
+    assert.equal(clientAdminDenied.status, 403);
+
+    // 7. Admin resets client password -> old client Bearer token is revoked (401) & new password succeeds
+    const resetRes = await fetch(`${srv.baseUrl}/api/admin/accounts/${createdClient.uid}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminSession.token}` },
+      body: JSON.stringify({
+        company: 'Updated Media Group',
+        new_password: 'ClientPass_Rotated_2026',
+      }),
+    });
+    assert.equal(resetRes.status, 200);
+    assert.equal((await resetRes.json()).company, 'Updated Media Group');
+
+    const revokedClientTokenTry = await fetch(srv.baseUrl + '/api/channels', {
+      headers: { Authorization: `Bearer ${clientAuth.token}` },
+    });
+    assert.equal(revokedClientTokenTry.status, 401);
+
+    const newClientLogin = await fetch(srv.baseUrl + '/api/auth/client-login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'client1@agency.com', password: 'ClientPass_Rotated_2026' }),
+    });
+    assert.equal(newClientLogin.status, 200);
+    const freshClientAuth = await newClientLogin.json();
+
+    // 8. Admin suspends client -> both active session and fresh logins receive 403
+    const suspendRes = await fetch(`${srv.baseUrl}/api/admin/accounts/${createdClient.uid}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminSession.token}` },
+      body: JSON.stringify({ active: false }),
+    });
+    assert.equal(suspendRes.status, 200);
+    assert.equal((await suspendRes.json()).active, false);
+
+    const suspendedSessionTry = await fetch(srv.baseUrl + '/api/channels', {
+      headers: { Authorization: `Bearer ${freshClientAuth.token}` },
+    });
+    assert.ok([401, 403].includes(suspendedSessionTry.status));
+
+    const suspendedLoginTry = await fetch(srv.baseUrl + '/api/auth/client-login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'client1@agency.com', password: 'ClientPass_Rotated_2026' }),
+    });
+    assert.equal(suspendedLoginTry.status, 403);
+
+    // 9. Admin rotates admin password and receives fresh session token, then deletes client cleanly
+    const rotateAdmin = await fetch(srv.baseUrl + '/api/admin/credentials', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminSession.token}` },
+      body: JSON.stringify({
+        email: 'admin@contentos.in',
+        current_password: 'AdminPass_Test_123',
+        new_password: 'AdminPass_Rotated_456',
+      }),
+    });
+    assert.equal(rotateAdmin.status, 200);
+    const rotatedJson = await rotateAdmin.json();
+    assert.ok(rotatedJson.token?.startsWith('sts1.'));
+
+    const delClient = await fetch(`${srv.baseUrl}/api/admin/accounts/${createdClient.uid}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${rotatedJson.token}` },
+    });
+    assert.equal(delClient.status, 200);
+    assert.equal((await delClient.json()).deleted, true);
+
+    const accountsAfterDel = await (
+      await fetch(srv.baseUrl + '/api/admin/accounts', {
+        headers: { Authorization: `Bearer ${rotatedJson.token}` },
+      })
+    ).json();
+    assert.ok(!accountsAfterDel.some((a: { uid: string }) => a.uid === createdClient.uid));
+  } finally {
+    config.adminEmail = prevAdminEmail;
+    config.adminPasscode = prevAdminPass;
+    await srv.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Main Admin Analytics (OAuth & Usage Breakdown), Fresh-Channel Reset Flow, and Dynamic Campaign Video Format', async () => {
+  setSchedulerPaused(true);
+  const { db, tmpDir } = makeTempDb();
+  const srv = await startTestServer(db);
+  const prevAdminEmail = config.adminEmail;
+  const prevAdminPass = config.adminPasscode;
+  const prevGeminiKey = config.geminiApiKey;
+  const prevGeminiModel = config.geminiModel;
+  config.adminEmail = '';
+  config.adminPasscode = '';
+  config.geminiApiKey = '';
+  config.geminiModel = '';
+  const cleanupFiles: string[] = [];
+
+  try {
+    // 1. Bootstrap Admin
+    const bootRes = await fetch(srv.baseUrl + '/api/admin/bootstrap', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        display_name: 'Main Admin',
+        email: 'admin@contentos.in',
+        password: 'MainAdmin_Pass_99',
+        confirm_password: 'MainAdmin_Pass_99',
+      }),
+    });
+    assert.equal(bootRes.status, 201);
+    const { token: adminToken } = await bootRes.json();
+
+    // 2. Authenticate Alice (Google OAuth) & Bob (Email/Password), plus create 1 Admin client account
+    await fetch(srv.baseUrl + '/api/auth/me', { headers: { Authorization: 'Bearer token-user-a' } });
+    await fetch(srv.baseUrl + '/api/auth/me', { headers: { Authorization: 'Bearer token-user-b' } });
+
+    const adminCreateRes = await fetch(srv.baseUrl + '/api/admin/accounts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({
+        display_name: 'Managed Client',
+        email: 'managed@client.io',
+        password: 'ClientPass_Test_99',
+        role: 'user',
+      }),
+    });
+    assert.equal(adminCreateRes.status, 201);
+
+    // 3. Create YouTube channel for Alice + mark OAuth connected, then render a dynamic campaign-wise video
+    const chRes = await fetch(srv.baseUrl + '/api/channels', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        name: 'Alice Tech News',
+        platform: 'youtube',
+        niche_id: 1,
+        content_kind: 'News Breakdown',
+      }),
+    });
+    assert.equal(chRes.status, 201);
+    const channel = await chRes.json();
+
+    const now = new Date().toISOString();
+    const tokenCipher = encryptJson({ access_token: 'yt-oauth-tok', obtained_at: now });
+    db.prepare(
+      `UPDATE platform_accounts
+       SET connected = 1, account_id = 'UC_ALICE', account_label = 'Alice Tech News', token_ciphertext = ?, updated_at = ?
+       WHERE channel_id = ? AND owner_uid = 'user_a_uid'`,
+    ).run(tokenCipher, now, channel.id);
+
+    const projIns = db
+      .prepare(
+        `INSERT INTO content_projects (owner_uid, channel_id, title, hook, topic, duration_seconds, script, description, hashtags_json, status, created_at, updated_at)
+         VALUES ('user_a_uid', ?, 'Dynamic Campaign Test', 'Breaking update', 'Tech News', 6, 'First scene. Second scene.', 'Desc', '["#news"]', 'rendering', ?, ?)`,
+      )
+      .run(channel.id, now, now);
+    const contentId = Number(projIns.lastInsertRowid);
+    const jobIns = db
+      .prepare(
+        `INSERT INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, idempotency_key, created_at, updated_at)
+         VALUES ('user_a_uid', ?, ?, 'render', 'running', 'ffmpeg_render', 10, 'k-dyn-render-1', ?, ?)`,
+      )
+      .run(channel.id, contentId, now, now);
+    const jobId = Number(jobIns.lastInsertRowid);
+
+    // Write a tiny valid RIFF WAV voiceover so showwaves + asplit + zoompan + xfade all execute end-to-end
+    const sampleRate = 24000;
+    const pcmSamples = Buffer.alloc(sampleRate * 2 * 2); // 2s mono 16-bit PCM
+    for (let i = 0; i < sampleRate * 2; i++) {
+      pcmSamples.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 220 * i) / sampleRate) * 6000), i * 2);
+    }
+    const wavPath = path.join(tmpDir, 'voice.wav');
+    fs.writeFileSync(wavPath, ensureValidWavBuffer(pcmSamples));
+    cleanupFiles.push(wavPath);
+
+    const rendered = await runPersistentRenderJob(db, {
+      jobId,
+      ownerUid: 'user_a_uid',
+      channelId: channel.id,
+      contentId,
+      durationSeconds: 6,
+      includeNarration: true,
+      pregeneratedNarrationPath: wavPath,
+      subtitleStyle: 'Bold',
+      campaignStyle: 'News Breakdown',
+      title: 'Dynamic Campaign Test',
+      topic: 'Tech News',
+      suggestedScenes: [
+        { timestamp_range: '0-3s', visual_cue: 'Studio news ticker', narration_line: 'Scene one breaking headline.', visual_motif: 'news' },
+        { timestamp_range: '3-6s', visual_cue: 'World data globe', narration_line: 'Scene two deep analysis.', visual_motif: 'tech' },
+      ],
+      enableExternalPhotoSearch: false,
+    });
+    cleanupFiles.push(rendered.outputPath, rendered.subtitlePath);
+    assert.ok(fs.existsSync(rendered.outputPath));
+    const probed = await probeMediaDuration(rendered.outputPath);
+    assert.ok(probed !== null && probed >= 5.0 && probed <= 7.0, `Expected ~6s dynamic MP4, got ${probed}`);
+
+    db.prepare('UPDATE content_projects SET rendered_path = ?, status = ? WHERE id = ?').run(rendered.outputPath, 'ready', contentId);
+
+    // 4. Verify Main Admin overview + accounts directory track OAuth signups, email signups, active users, and connected OAuth channels
+    const ov = await (
+      await fetch(srv.baseUrl + '/api/admin/overview', { headers: { Authorization: `Bearer ${adminToken}` } })
+    ).json();
+    assert.equal(ov.total_accounts, 4); // admin + Alice + Bob + Managed Client
+    assert.equal(ov.oauth_signups, 1); // Alice (google.com)
+    assert.equal(ov.email_signups, 1); // Bob (password)
+    assert.equal(ov.admin_created_accounts, 1); // Managed Client
+    assert.equal(ov.connected_oauth_channels, 1);
+    assert.equal(ov.youtube_connected_count, 1);
+    assert.equal(ov.instagram_connected_count, 0);
+    assert.equal(ov.total_rendered_videos, 1);
+    assert.ok(ov.active_last_24h >= 3);
+
+    const accs = await (
+      await fetch(srv.baseUrl + '/api/admin/accounts', { headers: { Authorization: `Bearer ${adminToken}` } })
+    ).json();
+    const aliceRow = accs.find((a: { uid: string }) => a.uid === 'user_a_uid');
+    assert.equal(aliceRow.auth_provider, 'google.com');
+    assert.deepEqual(aliceRow.oauth_platforms, ['youtube']);
+    assert.equal(aliceRow.rendered_count, 1);
+
+    // 5. Reset Alice's workspace creations for a fresh channel build -> blocks stale restore until cloud reset is confirmed
+    const resetRes = await fetch(srv.baseUrl + '/api/workspace/reset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ include_channels: true }),
+    });
+    assert.equal(resetRes.status, 200);
+    const resetJson = await resetRes.json();
+    assert.equal(resetJson.reset, true);
+    assert.equal(resetJson.deleted_drafts, 1);
+    assert.equal(resetJson.deleted_channels, 1);
+    assert.equal(resetJson.cloud_purge_pending, true);
+
+    const settingsAfterReset = await (
+      await fetch(srv.baseUrl + '/api/settings', { headers: { Authorization: 'Bearer token-user-a' } })
+    ).json();
+    assert.equal(settingsAfterReset.cloud_purge_pending, true);
+
+    const staleRestore = await (
+      await fetch(srv.baseUrl + '/api/workspace/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+        body: JSON.stringify({
+          channels: [{ id: 'ch_old', name: 'Old Channel', platform: 'youtube', nicheName: 'Technology' }],
+        }),
+      })
+    ).json();
+    assert.equal(staleRestore.skipped_pending_reset, true);
+    assert.equal(staleRestore.restored_channels, 0);
+
+    const confirmRes = await fetch(srv.baseUrl + '/api/workspace/confirm-cloud-reset', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(confirmRes.status, 200);
+    assert.equal((await confirmRes.json()).cleared, true);
+
+    const settingsConfirmed = await (
+      await fetch(srv.baseUrl + '/api/settings', { headers: { Authorization: 'Bearer token-user-a' } })
+    ).json();
+    assert.equal(settingsConfirmed.cloud_purge_pending, false);
+  } finally {
+    for (const f of cleanupFiles) {
+      fs.rmSync(f, { force: true });
+    }
+    setSchedulerPaused(false);
+    config.adminEmail = prevAdminEmail;
+    config.adminPasscode = prevAdminPass;
+    config.geminiApiKey = prevGeminiKey;
+    config.geminiModel = prevGeminiModel;
+    await srv.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Ollama URL Normalization, Cloudflare Error 1033 Diagnostics, /api/ai/ollama/test, & Agent JSON Plan', async () => {
+  const { db, tmpDir } = makeTempDb();
+  const srv = await startTestServer(db);
+  const origFetch = globalThis.fetch;
+
+  try {
+    // 1. URL normalization strips /api/tags or /v1 and auto-prepends scheme safely
+    assert.equal(
+      validateOllamaUrl('my-tunnel.trycloudflare.com/api/tags'),
+      'https://my-tunnel.trycloudflare.com',
+    );
+    assert.equal(
+      validateOllamaUrl('localhost:11434/v1/chat/completions'),
+      'http://localhost:11434',
+    );
+    assert.throws(() => validateOllamaUrl('http://169.254.169.254/latest/meta-data/'));
+
+    // 2. Cloudflare HTTP 530 / Error 1033 HTML response surfaces clean diagnosis without raw HTML
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith(srv.baseUrl)) {
+        return origFetch(input, init);
+      }
+      return new Response(
+        '<!doctype html><html><head><title>Cloudflare Tunnel error | Error 1033</title></head><body><h1>Error 1033</h1></body></html>',
+        { status: 530 },
+      );
+    }) as typeof fetch;
+
+    const failTestRes = await origFetch(srv.baseUrl + '/api/ai/ollama/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        ollama_url: 'https://offline-tunnel.trycloudflare.com/api/tags',
+        ollama_model: 'llama3.2',
+      }),
+    });
+    assert.equal(failTestRes.status, 503);
+    const failJson = await failTestRes.json();
+    assert.equal(failJson.ok, false);
+    assert.equal(failJson.code, 'OLLAMA_TUNNEL_OFFLINE');
+    assert.equal(failJson.normalized_url, 'https://offline-tunnel.trycloudflare.com');
+    assert.ok(failJson.detail.includes('Error 1033'));
+    assert.ok(!failJson.detail.includes('<!doctype html>'));
+
+    // 3. Reachable Ollama returns models, resolved_model, and normalized_url
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith(srv.baseUrl)) {
+        return origFetch(input, init);
+      }
+      if (url === 'https://live-ollama.trycloudflare.com/api/tags') {
+        return new Response(JSON.stringify({ models: [{ name: 'qwen2.5:7b' }] }), { status: 200 });
+      }
+      if (url === 'https://live-ollama.trycloudflare.com/api/chat') {
+        return new Response(
+          JSON.stringify({
+            message: { content: JSON.stringify({ reply: 'All set!', actions: [] }) },
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const okTestRes = await fetch(srv.baseUrl + '/api/ai/ollama/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        ollama_url: 'live-ollama.trycloudflare.com/api/tags',
+        ollama_model: 'llama3.2',
+      }),
+    });
+    assert.equal(okTestRes.status, 200);
+    const okJson = await okTestRes.json();
+    assert.equal(okJson.ok, true);
+    assert.equal(okJson.normalized_url, 'https://live-ollama.trycloudflare.com');
+    assert.equal(okJson.resolved_model, 'qwen2.5:7b');
+    assert.equal(okJson.models.length, 1);
+
+    // 4. OllamaProvider.generateJson resolves installed model & parses JSON plan cleanly
+    const prov = new OllamaProvider('https://live-ollama.trycloudflare.com', 'llama3.2');
+    const jsonOut = await prov.generateJson('System', 'User');
+    assert.equal(jsonOut.model, 'qwen2.5:7b');
+    assert.equal(jsonOut.data.reply, 'All set!');
+  } finally {
+    globalThis.fetch = origFetch;
+    await srv.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Script & Scene Richness, Full Voiceover Sync, Scheduler Non-Starvation, & Independent Automation', async () => {
+  setSchedulerPaused(false);
+  const { db, tmpDir } = makeTempDb();
+  const origFetch = globalThis.fetch;
+
+  let chatRound = 0;
+  const mockOllama = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => {
+      body += c.toString('utf8');
+    });
+    req.on('end', () => {
+      if (req.url === '/api/tags') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ models: [{ name: 'llama3.2:latest' }] }));
+        return;
+      }
+      if (req.url === '/api/chat') {
+        chatRound++;
+        const parsed = JSON.parse(body || '{}');
+        const userText = String(parsed?.messages?.[1]?.content || '');
+        if (userText.includes('"actions"')) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  summary: 'Checked pipeline and queued renders.',
+                  actions: [{ tool: 'audit_channel_state', args: {} }],
+                }),
+              },
+            }),
+          );
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        if (chatRound === 1) {
+          // 1st pass intentionally thin (short script, empty creative_suggestions, duplicate 0-5s timestamps, heading narration_line)
+          res.end(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  title: 'Thin Initial Draft',
+                  hook: 'Did you hear this AI news?',
+                  script: 'Tech firms announced a major factory upgrade this week for faster local AI inference.',
+                  description: 'Short summary',
+                  hashtags: ['#ai'],
+                  suggested_scenes: [
+                    { timestamp_range: '0-5s', visual_cue: 'Office', narration_line: 'Intro Headline', image_search_query: 'tech office', visual_motif: 'tech' },
+                    { timestamp_range: '0-5s', visual_cue: 'Factory', narration_line: 'Factory Update', image_search_query: 'server factory', visual_motif: 'tech' },
+                  ],
+                  claims_to_check: [],
+                  cited_source_urls: [],
+                  creative_suggestions: [],
+                }),
+              },
+            }),
+          );
+          return;
+        }
+        // Expansion pass returns full rich 35s package
+        res.end(
+          JSON.stringify({
+            message: {
+              content: JSON.stringify({
+                title: 'AI Factory Upgrade Changes Everything',
+                hook: 'Why is every developer suddenly talking about local AI hardware this week?',
+                script:
+                  'Why is every developer suddenly talking about local AI hardware this week? Tech firms unveiled a next-generation assembly campus built specifically to cut inference latency in half. Engineers say moving compute closer to desktop workstations lowers cloud bills for small teams. Startups can now train and run private assistants without sending sensitive customer data overseas. Drop a comment on whether you run models locally or in the cloud, and subscribe for daily breakdowns.',
+                description:
+                  'A clear 35-second breakdown of the new local AI hardware factory upgrade, why inference speed and privacy matter for everyday builders, and what changes next for independent teams.',
+                hashtags: ['#ai', '#technews', '#localai', '#developers', '#shorts'],
+                suggested_scenes: [
+                  {
+                    timestamp_range: '0-8s',
+                    visual_cue: 'Developer surprised looking at glowing benchmark charts',
+                    narration_line: 'Why is every developer suddenly talking about local AI hardware this week?',
+                    image_search_query: 'developer glowing computer screen',
+                    visual_motif: 'tech',
+                  },
+                  {
+                    timestamp_range: '8-17s',
+                    visual_cue: 'Modern robotics hardware assembly facility',
+                    narration_line: 'Tech firms unveiled a next-generation assembly campus built specifically to cut inference latency in half.',
+                    image_search_query: 'modern semiconductor factory cleanroom',
+                    visual_motif: 'tech',
+                  },
+                  {
+                    timestamp_range: '17-26s',
+                    visual_cue: 'Compact desktop GPU workstation running terminal code',
+                    narration_line: 'Engineers say moving compute closer to desktop workstations lowers cloud bills for small teams.',
+                    image_search_query: 'workstation computer gpu hardware',
+                    visual_motif: 'data',
+                  },
+                  {
+                    timestamp_range: '26-35s',
+                    visual_cue: 'Creator studio desk with subscribe prompt overlay',
+                    narration_line: 'Drop a comment on whether you run models locally or in the cloud, and subscribe for daily breakdowns.',
+                    image_search_query: 'creator studio desk neon',
+                    visual_motif: 'growth',
+                  },
+                ],
+                claims_to_check: ['Verify exact latency percentage figure from primary press release'],
+                cited_source_urls: [],
+                creative_suggestions: [
+                  'Pin a poll asking viewers their favorite local model.',
+                  'Flash the 50% latency stat cleanly at 0:09.',
+                  'Use high-contrast captions during the hardware close-up.',
+                ],
+              }),
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  await new Promise<void>((resolve) => mockOllama.listen(0, '127.0.0.1', resolve));
+  const mockOllamaUrl = `http://127.0.0.1:${(mockOllama.address() as { port: number }).port}`;
+
+  try {
+    // 1. Validate heading-only scenes + duplicate timestamps get repaired cleanly from script
+    const normalized = validateStructuredDraftPayload(
+      {
+        title: 'AI Update',
+        hook: 'Big update just dropped.',
+        script:
+          'First sentence explains what launched today. Second sentence covers the engineering team behind it. Third sentence shows what this means for creators. Fourth sentence invites viewers to subscribe.',
+        description: '',
+        hashtags: ['#ai'],
+        suggested_scenes: [
+          { timestamp_range: '0-5s', visual_cue: 'Chart', narration_line: 'Topic Overview', image_search_query: 'ai chart', visual_motif: 'data' },
+          { timestamp_range: '0-5s', visual_cue: 'Lab', narration_line: 'Engineering Team', image_search_query: 'engineering lab', visual_motif: 'tech' },
+          { timestamp_range: '0-5s', visual_cue: 'Studio', narration_line: 'Creator Impact', image_search_query: 'creator desk', visual_motif: 'media' },
+        ],
+        creative_suggestions: [],
+      },
+      'ollama',
+      'llama3.2',
+      undefined,
+      35,
+    );
+    assert.equal(normalized.suggested_scenes[0].timestamp_range, '0-12s');
+    assert.equal(normalized.suggested_scenes[2].timestamp_range, '23-35s');
+    assert.ok(normalized.suggested_scenes[0].narration_line.includes('Big update'), 'Heading-only narration_line should be replaced by real script sentence');
+    assert.ok(normalized.suggested_scenes[1].narration_line.length > 25);
+    assert.ok(normalized.creative_suggestions.length >= 1);
+    assert.ok(normalized.description.length > 30);
+
+    // 2. Verify buildSpokenNarrationScript & extractCaptionSegments refuse 2-word headings when full script is richer
+    const fullSpoken = buildSpokenNarrationScript({
+      title: 'Test Title',
+      hook: 'Did you know this tech shift is happening today?',
+      scriptText: 'Companies are moving workloads fast. Engineers see huge gains across real deployments.',
+      suggestedScenes: [
+        { timestamp_range: '0-5s', visual_cue: 'A', narration_line: 'Tech Shift' },
+        { timestamp_range: '0-5s', visual_cue: 'B', narration_line: 'Conclusion' },
+      ],
+    });
+    assert.ok(fullSpoken.includes('Companies are moving workloads fast'), `Expected full script in TTS narration, got: ${fullSpoken}`);
+
+    const richCaptions = extractCaptionSegments({
+      duration: 30,
+      title: 'Test Title',
+      hook: 'Did you know this tech shift is happening today?',
+      scriptText: 'Companies are moving workloads fast. Engineers see huge gains across real deployments.',
+      suggestedScenes: [
+        { timestamp_range: '0-5s', visual_cue: 'A', narration_line: 'Tech Shift' },
+        { timestamp_range: '0-5s', visual_cue: 'B', narration_line: 'Conclusion' },
+      ],
+    });
+    assert.ok(richCaptions.some((c) => c.text.includes('Companies are moving workloads fast')));
+    assert.ok(!richCaptions.some((c) => c.text === 'Tech Shift'));
+
+    // 3. Verify OllamaProvider automatically runs depth expansion when initial output is too short
+    const ollama = new OllamaProvider(mockOllamaUrl, 'llama3.2:latest');
+    const expanded = await ollama.generateDraft({
+      platform: 'youtube',
+      niche: 'Technology',
+      topic: 'Local AI Factory Upgrade',
+      language: 'English',
+      audience: 'Developers',
+      durationSeconds: 35,
+      tone: 'Crisp and engaging',
+      style: 'News Breakdown',
+    });
+    assert.equal(chatRound, 2, 'Expected automatic Ollama richness expansion pass');
+    assert.ok(expanded.script.split(/\s+/).length >= 45);
+    assert.equal(expanded.suggested_scenes.length, 4);
+    assert.equal(expanded.creative_suggestions.length, 3);
+
+    // 4. Verify Scheduler Non-Starvation + Auto-Approve & Auto-Publish Propagation
+    const srv = await startTestServer(db);
+    try {
+      await fetch(srv.baseUrl + '/api/settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+        body: JSON.stringify({
+          llm_provider: 'ollama',
+          ollama_url: mockOllamaUrl,
+          ollama_model: 'llama3.2:latest',
+          automation_enabled: true,
+          confirm_automation: true,
+          simulation_mode: false,
+        }),
+      });
+
+      // Pick a 1-minute UTC window 6 hours ago so it's strictly outside the publish window
+      const outside = new Date(Date.now() - 6 * 3_600_000);
+      const pad = (n: number) => String(n).padStart(2, '0');
+      const winStart = `${pad(outside.getUTCHours())}:${pad(outside.getUTCMinutes())}`;
+      const outsideEnd = new Date(outside.getTime() + 60_000);
+      const winEnd = `${pad(outsideEnd.getUTCHours())}:${pad(outsideEnd.getUTCMinutes())}`;
+
+      const chBlocked = await (
+        await fetch(srv.baseUrl + '/api/channels', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+          body: JSON.stringify({
+            name: 'Blocked Window Channel',
+            platform: 'youtube',
+            niche_id: 1,
+            timezone: 'UTC',
+            publish_window_start: winStart,
+            publish_window_end: winEnd,
+          }),
+        })
+      ).json();
+
+      const chAuto = await (
+        await fetch(srv.baseUrl + '/api/channels', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+          body: JSON.stringify({
+            name: 'Full Auto Channel',
+            platform: 'youtube',
+            niche_id: 1,
+            automation_mode: 'auto',
+            agent_enabled: true,
+            agent_auto_approve: true,
+          }),
+        })
+      ).json();
+
+      const now = new Date().toISOString();
+      const pastIso = new Date(Date.now() - 120_000).toISOString();
+      const blockedContentId = Number(
+        db
+          .prepare(
+            `INSERT INTO content_projects (owner_uid, channel_id, title, hook, topic, script, description, hashtags_json, approval_status, status, rendered_path, created_at, updated_at)
+             VALUES ('user_a_uid', ?, 'Blocked Ready', 'Hook', 'Topic', 'Script', 'Desc', '[]', 'approved', 'ready', '/tmp/fake.mp4', ?, ?)`,
+          )
+          .run(chBlocked.id, now, now).lastInsertRowid,
+      );
+      db.prepare(
+        `INSERT INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, scheduled_at, idempotency_key, created_at, updated_at)
+         VALUES ('user_a_uid', ?, ?, 'publish_youtube', 'scheduled', 'awaiting_publish_window', 0, ?, 'k-blocked-win-1', ?, ?)`,
+      ).run(chBlocked.id, blockedContentId, pastIso, now, now);
+
+      const autoContentId = Number(
+        db
+          .prepare(
+            `INSERT INTO content_projects (owner_uid, channel_id, title, hook, topic, duration_seconds, script, description, hashtags_json, approval_status, status, auto_render, auto_publish, created_at, updated_at)
+             VALUES ('user_a_uid', ?, 'Queued Auto Gen', '', 'Local AI Agents', 35, '', '', '[]', 'pending_review', 'queued', 0, 1, ?, ?)`,
+          )
+          .run(chAuto.id, now, now).lastInsertRowid,
+      );
+      db.prepare(
+        `INSERT INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, scheduled_at, idempotency_key, created_at, updated_at)
+         VALUES ('user_a_uid', ?, ?, 'generate', 'pending', 'queued', 0, ?, 'k-auto-gen-2', ?, ?)`,
+      ).run(chAuto.id, autoContentId, pastIso, now, now);
+
+      const processed = await processNextPendingJob(db);
+      assert.equal(processed, true, 'Blocked publish job must not starve runnable generate job');
+      const genUpdated = db
+        .prepare('SELECT status, approval_status, auto_publish, script FROM content_projects WHERE id = ?')
+        .get(autoContentId) as { status: string; approval_status: string; auto_publish: number; script: string };
+      assert.equal(genUpdated.status, 'draft');
+      assert.equal(genUpdated.approval_status, 'approved');
+      assert.equal(genUpdated.auto_publish, 1);
+      assert.ok(genUpdated.script.length > 40);
+
+      // 5. Verify runDueChannelAgents proceeds on unrendered drafts even when upcomingReady >= 3 AND honors 15m failure cooldown
+      for (let i = 0; i < 2; i++) {
+        db.prepare(
+          `INSERT INTO content_projects (owner_uid, channel_id, title, hook, topic, script, description, hashtags_json, approval_status, status, created_at, updated_at)
+           VALUES ('user_a_uid', ?, ?, 'Hook', 'Topic', 'Script text here.', 'Desc', '[]', 'pending_review', 'draft', ?, ?)`,
+        ).run(chAuto.id, `Unrendered Draft ${i}`, now, now);
+      }
+
+      // Mark blocked channel with agent_enabled=1 + recent failed autonomous run 2 minutes ago so it MUST be skipped by cooldown
+      db.prepare('UPDATE channels SET agent_enabled = 1 WHERE id = ?').run(chBlocked.id);
+      const twoMinAgo = new Date(Date.now() - 120_000).toISOString();
+      db.prepare(
+        `INSERT INTO agent_runs (owner_uid, channel_id, trigger_type, provider, model, goal, status, error, created_at, completed_at)
+         VALUES ('user_a_uid', ?, 'autonomous', 'ollama', 'llama3.2:latest', 'Goal', 'failed', 'Timeout', ?, ?)`,
+      ).run(chBlocked.id, twoMinAgo, twoMinAgo);
+
+      const ranCount = await runDueChannelAgents(db);
+      assert.equal(ranCount, 1, 'Expected chAuto to run (skipping chBlocked under 15m failure cooldown)');
+
+      const queuedRenderJobs = db
+        .prepare("SELECT COUNT(*) as c FROM publishing_jobs WHERE channel_id = ? AND job_type = 'render'")
+        .get(chAuto.id) as { c: number };
+      assert.ok(queuedRenderJobs.c >= 1, 'Autonomous run should follow through and queue render jobs for unrendered drafts');
+    } finally {
+      await srv.close();
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    setSchedulerPaused(false);
+    await new Promise<void>((resolve) => mockOllama.close(() => resolve()));
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
 
 

@@ -493,9 +493,10 @@ export async function deleteChannelFromFirestore(channelCloudId, cascadeCloudIds
   await delDoc('channels', channelCloudId);
 }
 
-export async function purgeUserWorkspaceFromFirestore(uid) {
-  if (!uid || !auth.currentUser?.emailVerified) return;
+export async function purgeUserCreationsFromFirestore(uid) {
+  if (!uid || !auth.currentUser?.emailVerified) return 0;
   const cols = ['publishedPosts', 'contentDrafts', 'trends', 'channels'];
+  let deletedCount = 0;
   for (const colName of cols) {
     try {
       const snap = await getDocs(query(collection(db, colName), where('ownerId', '==', uid)));
@@ -503,6 +504,7 @@ export async function purgeUserWorkspaceFromFirestore(uid) {
         const docPath = `${colName}/${docSnap.id}`;
         try {
           await deleteDoc(docSnap.ref);
+          deletedCount += 1;
         } catch (err) {
           handleFirestoreError(err, OperationType.DELETE, docPath);
         }
@@ -511,6 +513,12 @@ export async function purgeUserWorkspaceFromFirestore(uid) {
       handleFirestoreError(error, OperationType.LIST, colName);
     }
   }
+  return deletedCount;
+}
+
+export async function purgeUserWorkspaceFromFirestore(uid) {
+  if (!uid || !auth.currentUser?.emailVerified) return;
+  await purgeUserCreationsFromFirestore(uid);
   for (const singleton of ['userSettings', 'users']) {
     const docPath = `${singleton}/${uid}`;
     try {

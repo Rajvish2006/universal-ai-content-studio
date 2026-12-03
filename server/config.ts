@@ -80,6 +80,8 @@ export const config = {
   appSecret: secretInfo.secret,
   appSecretSource: secretInfo.source,
   appSecretEphemeral: secretInfo.ephemeral,
+  adminEmail: (process.env.ADMIN_EMAIL || '').trim().toLowerCase(),
+  adminPasscode: (process.env.ADMIN_PASSCODE || '').trim(),
   simulationMode: process.env.SIMULATION_MODE
     ? process.env.SIMULATION_MODE.trim().toLowerCase() !== 'false'
     : true,
@@ -166,6 +168,7 @@ export function redactSecrets(input: unknown): string {
   let text = typeof input === 'string' ? input : input instanceof Error ? input.message : String(input ?? '');
   const sensitiveValues = [
     config.appSecret,
+    config.adminPasscode,
     config.geminiApiKey,
     config.googleClientSecret,
     config.metaAppSecret,
@@ -185,8 +188,18 @@ export function redactSecrets(input: unknown): string {
 }
 
 export function validateOllamaUrl(rawUrl: string): string {
-  const trimmed = String(rawUrl || '').trim();
+  let trimmed = String(rawUrl || '').trim().replace(/^["'`]+|["'`]+$/g, '').trim();
   if (!trimmed) return '';
+
+  // Auto-prepend scheme only when user omitted it (e.g. "my-tunnel.trycloudflare.com" or "localhost:11434")
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+    if (/^(localhost|127\.0\.0\.1)(:|\/|$)/i.test(trimmed)) {
+      trimmed = `http://${trimmed}`;
+    } else if (/^[a-zA-Z0-9.-]+(?::\d+)?(?:\/.*)?$/.test(trimmed)) {
+      trimmed = `https://${trimmed}`;
+    }
+  }
+
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
@@ -211,7 +224,7 @@ export function validateOllamaUrl(rawUrl: string): string {
     throw new Error('Ollama URL points to a blocked internal/metadata host.');
   }
   let cleanPath = parsed.pathname.replace(/\/+$/, '');
-  if (cleanPath === '/api') cleanPath = '';
+  cleanPath = cleanPath.replace(/\/(api\/(tags|chat|generate|version|show|pull)|api|v1\/chat\/completions|v1)$/i, '');
   return `${parsed.protocol}//${parsed.host}${cleanPath}`;
 }
 

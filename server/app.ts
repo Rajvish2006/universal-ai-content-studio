@@ -14,9 +14,21 @@ import {
   validateOllamaUrl,
 } from './config.ts';
 import { addOwnerLog, ensureOwnerCloudIds, getOrInitUserSettings, nowIso } from './db.ts';
-import { createAuthMiddleware, type AuthedRequest, type TokenVerifier } from './auth.ts';
+import {
+  STUDIO_ADMIN_UID,
+  createAuthMiddleware,
+  hashPassword,
+  isAdminUser,
+  requireAdminMiddleware,
+  signStudioSessionToken,
+  verifyPassword,
+  verifySecretTextEqual,
+  type AuthedRequest,
+  type TokenVerifier,
+  type UserRole,
+} from './auth.ts';
 import { resolveSafePath } from './security.ts';
-import { createLlmProvider, ProviderError } from './services/llm.ts';
+import { createLlmProvider, OllamaProvider, ProviderError } from './services/llm.ts';
 import { discoverNicheTrends } from './services/research.ts';
 import {
   VALID_GEMINI_TTS_VOICES,
@@ -89,6 +101,7 @@ export function createStudioApp(
   const app = express();
   app.set('trust proxy', 1);
   const requireAuth = createAuthMiddleware(db, options?.tokenVerifier);
+  const requireAdmin = requireAdminMiddleware(db);
   const fetchFn = options?.fetchFn || fetch;
 
   // Restrictive CORS (never wildcard '*' on authenticated endpoints)
@@ -196,6 +209,747 @@ export function createStudioApp(
     });
   });
 
+  app.get('/api/auth/session', requireAuth, (req: AuthedRequest, res) => {
+    const u = req.authUser!;
+    const row = db
+      .prepare('SELECT display_name, role, active, company FROM users WHERE uid = ?')
+      .get(u.uid) as { display_name: string; role: string; active: number; company: string } | undefined;
+    const isAdmin = isAdminUser(db, u);
+    res.json({
+      uid: u.uid,
+      email: u.email,
+      email_verified: u.emailVerified,
+      name: row?.display_name || u.name || u.email,
+      role: isAdmin ? 'admin' : row?.role || u.role || 'user',
+      is_admin: isAdmin,
+      auth_type: u.authType || 'firebase',
+      active: row ? row.active === 1 : true,
+      company: row?.company || '',
+    });
+  });
+
+  // --- Admin Portal Bootstrap & Password Logins ---
+  const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+  app.get('/api/admin/bootstrap-status', (_req, res) => {
+    const envConfigured = Boolean(config.adminPasscode);
+    const existing = db
+      .prepare('SELECT id FROM admin_credentials WHERE id = 1')
+      .get() as { id: number } | undefined;
+    res.json({
+      needs_setup: !envConfigured && !existing,
+      env_configured: envConfigured,
+      has_db_admin: Boolean(existing),
+    });
+  });
+
+  app.post('/api/admin/bootstrap', (req, res) => {
+    if (config.adminPasscode) {
+      return res.status(409).json({
+        detail: 'Admin passcode is managed via server Secrets (ADMIN_PASSCODE). Sign in with Admin Login.',
+      });
+    }
+    const existing = db.prepare('SELECT id FROM admin_credentials WHERE id = 1').get();
+    if (existing) {
+      return res.status(409).json({
+        detail: 'Administrator credentials have already been claimed. Sign in with your Admin password.',
+      });
+    }
+
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    const confirmPassword =
+      typeof req.body?.confirm_password === 'string' ? req.body.confirm_password : password;
+    const displayName = String(req.body?.display_name || 'Studio Administrator').trim().slice(0, 120) || 'Studio Administrator';
+
+    if (!EMAIL_PATTERN.test(email) || email.length > 254) {
+      return res.status(422).json({ detail: 'Enter a valid administrator email address.' });
+    }
+    if (password.length < 8 || password.length > 200) {
+      return res.status(422).json({ detail: 'Admin password must be at least 8 characters.' });
+    }
+    if (password !== confirmPassword) {
+      return res.status(422).json({ detail: 'Passwords do not match.' });
+    }
+
+    const passwordHash = hashPassword(password);
+    const now = nowIso();
+    try {
+      const tx = db.transaction(() => {
+        db.prepare(
+          `INSERT INTO admin_credentials (id, email, display_name, password_hash, token_version, created_at, updated_at)
+           VALUES (1, ?, ?, ?, 1, ?, ?)`,
+        ).run(email, displayName, passwordHash, now, now);
+
+        db.prepare(
+          `INSERT INTO users (uid, email, email_verified, display_name, role, active, company, notes, auth_provider, created_by, created_at, updated_at, last_login_at)
+           VALUES (?, ?, 1, ?, 'admin', 1, 'Studio Admin', 'Primary Admin Account', 'admin_password', ?, ?, ?, ?)
+           ON CONFLICT(uid) DO UPDATE SET
+             email = excluded.email,
+             display_name = excluded.display_name,
+             role = 'admin',
+             active = 1,
+             auth_provider = 'admin_password',
+             updated_at = excluded.updated_at,
+             last_login_at = excluded.last_login_at`,
+        ).run(STUDIO_ADMIN_UID, email, displayName, STUDIO_ADMIN_UID, now, now, now);
+
+        getOrInitUserSettings(db, STUDIO_ADMIN_UID);
+      });
+      tx();
+    } catch {
+      return res.status(409).json({ detail: 'Administrator credentials were already claimed.' });
+    }
+
+    const token = signStudioSessionToken({
+      sub: STUDIO_ADMIN_UID,
+      email,
+      name: displayName,
+      role: 'admin',
+      auth_type: 'admin_password',
+      tv: 1,
+    });
+
+    return res.status(201).json({
+      token,
+      user: {
+        uid: STUDIO_ADMIN_UID,
+        email,
+        email_verified: true,
+        name: displayName,
+        role: 'admin',
+        is_admin: true,
+        auth_type: 'admin_password',
+      },
+    });
+  });
+
+  app.post('/api/auth/admin-login', (req, res) => {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    if (!EMAIL_PATTERN.test(email) || !password) {
+      return res.status(422).json({ detail: 'Valid admin email and password are required.' });
+    }
+
+    const now = nowIso();
+    if (config.adminPasscode) {
+      const dbCred = db
+        .prepare('SELECT email, display_name FROM admin_credentials WHERE id = 1')
+        .get() as { email: string; display_name: string } | undefined;
+      const expectedEmail = (config.adminEmail || dbCred?.email || 'admin@contentos.in').toLowerCase();
+      if (email !== expectedEmail || !verifySecretTextEqual(password, config.adminPasscode)) {
+        return res.status(401).json({ detail: 'Invalid admin email or password.' });
+      }
+      const displayName = dbCred?.display_name || 'Studio Administrator';
+      db.prepare(
+        `INSERT INTO users (uid, email, email_verified, display_name, role, active, company, auth_provider, created_by, created_at, updated_at, last_login_at)
+         VALUES (?, ?, 1, ?, 'admin', 1, 'Studio Admin', 'admin_password', ?, ?, ?, ?)
+         ON CONFLICT(uid) DO UPDATE SET
+           email = excluded.email,
+           role = 'admin',
+           active = 1,
+           auth_provider = 'admin_password',
+           updated_at = excluded.updated_at,
+           last_login_at = excluded.last_login_at`,
+      ).run(STUDIO_ADMIN_UID, expectedEmail, displayName, STUDIO_ADMIN_UID, now, now, now);
+      getOrInitUserSettings(db, STUDIO_ADMIN_UID);
+
+      const token = signStudioSessionToken({
+        sub: STUDIO_ADMIN_UID,
+        email: expectedEmail,
+        name: displayName,
+        role: 'admin',
+        auth_type: 'admin_password',
+        tv: 0,
+      });
+      return res.json({
+        token,
+        user: {
+          uid: STUDIO_ADMIN_UID,
+          email: expectedEmail,
+          email_verified: true,
+          name: displayName,
+          role: 'admin',
+          is_admin: true,
+          auth_type: 'admin_password',
+        },
+      });
+    }
+
+    const cred = db
+      .prepare('SELECT email, display_name, password_hash, token_version FROM admin_credentials WHERE id = 1')
+      .get() as { email: string; display_name: string; password_hash: string; token_version: number } | undefined;
+    if (!cred) {
+      return res.status(409).json({
+        detail: 'Admin credentials have not been set up yet. Complete first-time Admin Setup first.',
+      });
+    }
+    if (email !== cred.email.toLowerCase() || !verifyPassword(password, cred.password_hash)) {
+      return res.status(401).json({ detail: 'Invalid admin email or password.' });
+    }
+
+    db.prepare(
+      `INSERT INTO users (uid, email, email_verified, display_name, role, active, company, auth_provider, created_by, created_at, updated_at, last_login_at)
+       VALUES (?, ?, 1, ?, 'admin', 1, 'Studio Admin', 'admin_password', ?, ?, ?, ?)
+       ON CONFLICT(uid) DO UPDATE SET
+         email = excluded.email,
+         role = 'admin',
+         active = 1,
+         auth_provider = 'admin_password',
+         updated_at = excluded.updated_at,
+         last_login_at = excluded.last_login_at`,
+    ).run(STUDIO_ADMIN_UID, cred.email.toLowerCase(), cred.display_name || 'Studio Administrator', STUDIO_ADMIN_UID, now, now, now);
+    getOrInitUserSettings(db, STUDIO_ADMIN_UID);
+
+    const token = signStudioSessionToken({
+      sub: STUDIO_ADMIN_UID,
+      email: cred.email.toLowerCase(),
+      name: cred.display_name || 'Studio Administrator',
+      role: 'admin',
+      auth_type: 'admin_password',
+      tv: cred.token_version,
+    });
+
+    return res.json({
+      token,
+      user: {
+        uid: STUDIO_ADMIN_UID,
+        email: cred.email.toLowerCase(),
+        email_verified: true,
+        name: cred.display_name || 'Studio Administrator',
+        role: 'admin',
+        is_admin: true,
+        auth_type: 'admin_password',
+      },
+    });
+  });
+
+  app.post('/api/auth/client-login', (req, res) => {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    if (!EMAIL_PATTERN.test(email) || !password) {
+      return res.status(422).json({ detail: 'Valid email and password are required.' });
+    }
+
+    const row = db
+      .prepare(
+        `SELECT uid, email, email_verified, display_name, role, active, company, password_hash, token_version
+         FROM users
+         WHERE LOWER(email) = LOWER(?) AND password_hash != ''
+         LIMIT 1`,
+      )
+      .get(email) as
+      | {
+          uid: string;
+          email: string;
+          email_verified: number;
+          display_name: string;
+          role: UserRole;
+          active: number;
+          company: string;
+          password_hash: string;
+          token_version: number;
+        }
+      | undefined;
+
+    if (!row || !verifyPassword(password, row.password_hash)) {
+      return res.status(401).json({ detail: 'Invalid email or password.' });
+    }
+    if (row.active !== 1) {
+      return res.status(403).json({ detail: 'This account has been suspended by an administrator.' });
+    }
+
+    const now = nowIso();
+    db.prepare('UPDATE users SET last_login_at = ?, updated_at = ? WHERE uid = ?').run(now, now, row.uid);
+    getOrInitUserSettings(db, row.uid);
+
+    const resolvedRole: UserRole =
+      row.role === 'admin' || row.role === 'creator' || row.role === 'viewer' ? row.role : 'user';
+    const token = signStudioSessionToken({
+      sub: row.uid,
+      email: row.email.toLowerCase(),
+      name: row.display_name || row.email,
+      role: resolvedRole,
+      auth_type: 'client_password',
+      tv: row.token_version || 1,
+    });
+
+    return res.json({
+      token,
+      user: {
+        uid: row.uid,
+        email: row.email.toLowerCase(),
+        email_verified: Boolean(row.email_verified),
+        name: row.display_name || row.email,
+        role: resolvedRole,
+        is_admin: resolvedRole === 'admin',
+        auth_type: 'client_password',
+        company: row.company || '',
+      },
+    });
+  });
+
+  // --- Admin Account & Client Login Management (Strictly Admin-Gated) ---
+  function getConnectedOauthPlatformsByOwner(uid: string): string[] {
+    return (
+      db
+        .prepare("SELECT DISTINCT platform FROM platform_accounts WHERE owner_uid = ? AND connected = 1")
+        .all(uid) as Array<{ platform: string }>
+    ).map((r) => r.platform);
+  }
+
+  function getSanitizedAccountByUid(uid: string) {
+    const r = db
+      .prepare(
+        `SELECT u.uid, u.email, u.email_verified, u.display_name, u.role, u.active,
+                u.company, u.phone, u.notes, u.auth_provider, u.created_by, u.created_at, u.updated_at, u.last_login_at,
+                CASE WHEN u.password_hash != '' THEN 1 ELSE 0 END AS has_password_login,
+                (SELECT COUNT(*) FROM channels c WHERE c.owner_uid = u.uid) AS channels_count,
+                (SELECT COUNT(*) FROM content_projects cp WHERE cp.owner_uid = u.uid) AS drafts_count,
+                (SELECT COUNT(*) FROM content_projects cp WHERE cp.owner_uid = u.uid AND (cp.rendered_path IS NOT NULL OR cp.staged_video_url IS NOT NULL)) AS rendered_count,
+                (SELECT COUNT(*) FROM published_posts pp WHERE pp.owner_uid = u.uid) AS published_count
+         FROM users u
+         WHERE u.uid = ?`,
+      )
+      .get(uid) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      uid: String(r.uid),
+      email: String(r.email || ''),
+      email_verified: Boolean(r.email_verified),
+      display_name: String(r.display_name || ''),
+      role: String(r.role || 'user'),
+      active: Boolean(r.active),
+      company: String(r.company || ''),
+      phone: String(r.phone || ''),
+      notes: String(r.notes || ''),
+      auth_provider: String(r.auth_provider || 'firebase'),
+      oauth_platforms: getConnectedOauthPlatformsByOwner(String(r.uid)),
+      created_by: String(r.created_by || ''),
+      has_password_login: Boolean(r.has_password_login),
+      channels_count: Number(r.channels_count || 0),
+      drafts_count: Number(r.drafts_count || 0),
+      rendered_count: Number(r.rendered_count || 0),
+      published_count: Number(r.published_count || 0),
+      created_at: String(r.created_at || ''),
+      updated_at: String(r.updated_at || ''),
+      last_login_at: r.last_login_at ? String(r.last_login_at) : null,
+    };
+  }
+
+  app.get('/api/admin/overview', requireAuth, requireAdmin, (_req, res) => {
+    const nowMs = Date.now();
+    const cutoff24h = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
+    const cutoff7d = new Date(nowMs - 7 * 24 * 60 * 60 * 1000).toISOString();
+
+    const totalAccounts = (db.prepare('SELECT COUNT(*) as c FROM users').get() as { c: number }).c;
+    const activeAccounts = (db.prepare('SELECT COUNT(*) as c FROM users WHERE active = 1').get() as { c: number }).c;
+    const suspendedAccounts = (db.prepare('SELECT COUNT(*) as c FROM users WHERE active = 0').get() as { c: number }).c;
+    const adminAccounts = (db.prepare("SELECT COUNT(*) as c FROM users WHERE role = 'admin'").get() as { c: number }).c;
+
+    const oauthSignups = (
+      db
+        .prepare("SELECT COUNT(*) as c FROM users WHERE auth_provider IN ('google.com', 'oauth', 'apple.com', 'github.com')")
+        .get() as { c: number }
+    ).c;
+    const adminCreatedAccounts = (
+      db
+        .prepare("SELECT COUNT(*) as c FROM users WHERE auth_provider = 'client_password' OR (created_by != '' AND uid != ? AND password_hash != '')")
+        .get(STUDIO_ADMIN_UID) as { c: number }
+    ).c;
+    const emailSignups = (
+      db
+        .prepare(
+          "SELECT COUNT(*) as c FROM users WHERE uid != ? AND auth_provider IN ('password', 'firebase') AND auth_provider != 'client_password' AND (created_by = '' OR password_hash = '')",
+        )
+        .get(STUDIO_ADMIN_UID) as { c: number }
+    ).c;
+
+    const activeLast24h = (
+      db.prepare('SELECT COUNT(*) as c FROM users WHERE last_login_at IS NOT NULL AND last_login_at >= ?').get(cutoff24h) as { c: number }
+    ).c;
+    const activeLast7d = (
+      db.prepare('SELECT COUNT(*) as c FROM users WHERE last_login_at IS NOT NULL AND last_login_at >= ?').get(cutoff7d) as { c: number }
+    ).c;
+
+    const totalChannels = (db.prepare('SELECT COUNT(*) as c FROM channels').get() as { c: number }).c;
+    const connectedOauthChannels = (
+      db.prepare('SELECT COUNT(*) as c FROM platform_accounts WHERE connected = 1').get() as { c: number }
+    ).c;
+    const youtubeConnectedCount = (
+      db.prepare("SELECT COUNT(*) as c FROM platform_accounts WHERE connected = 1 AND platform = 'youtube'").get() as { c: number }
+    ).c;
+    const instagramConnectedCount = (
+      db.prepare("SELECT COUNT(*) as c FROM platform_accounts WHERE connected = 1 AND platform = 'instagram'").get() as { c: number }
+    ).c;
+    const totalDrafts = (db.prepare('SELECT COUNT(*) as c FROM content_projects').get() as { c: number }).c;
+    const totalRenderedVideos = (
+      db
+        .prepare('SELECT COUNT(*) as c FROM content_projects WHERE rendered_path IS NOT NULL OR staged_video_url IS NOT NULL')
+        .get() as { c: number }
+    ).c;
+    const totalPublished = (db.prepare('SELECT COUNT(*) as c FROM published_posts').get() as { c: number }).c;
+    const cred = db
+      .prepare('SELECT email, display_name, updated_at FROM admin_credentials WHERE id = 1')
+      .get() as { email: string; display_name: string; updated_at: string } | undefined;
+
+    res.json({
+      total_accounts: totalAccounts,
+      active_accounts: activeAccounts,
+      suspended_accounts: suspendedAccounts,
+      admin_accounts: adminAccounts,
+      oauth_signups: oauthSignups,
+      email_signups: emailSignups,
+      admin_created_accounts: adminCreatedAccounts,
+      active_last_24h: activeLast24h,
+      active_last_7d: activeLast7d,
+      connected_oauth_channels: connectedOauthChannels,
+      youtube_connected_count: youtubeConnectedCount,
+      instagram_connected_count: instagramConnectedCount,
+      total_channels: totalChannels,
+      total_drafts: totalDrafts,
+      total_rendered_videos: totalRenderedVideos,
+      total_published: totalPublished,
+      admin_credential_email: config.adminEmail || cred?.email || '',
+      admin_credential_name: cred?.display_name || 'Studio Administrator',
+      admin_credential_updated_at: cred?.updated_at || null,
+      env_override_active: Boolean(config.adminPasscode),
+      has_db_admin: Boolean(cred),
+    });
+  });
+
+  app.get('/api/admin/accounts', requireAuth, requireAdmin, (_req, res) => {
+    const connectedRows = db
+      .prepare('SELECT owner_uid, platform FROM platform_accounts WHERE connected = 1')
+      .all() as Array<{ owner_uid: string; platform: string }>;
+    const platformsByOwner = new Map<string, Set<string>>();
+    for (const row of connectedRows) {
+      const set = platformsByOwner.get(row.owner_uid) || new Set<string>();
+      set.add(row.platform);
+      platformsByOwner.set(row.owner_uid, set);
+    }
+
+    const rows = db
+      .prepare(
+        `SELECT u.uid, u.email, u.email_verified, u.display_name, u.role, u.active,
+                u.company, u.phone, u.notes, u.auth_provider, u.created_by, u.created_at, u.updated_at, u.last_login_at,
+                CASE WHEN u.password_hash != '' THEN 1 ELSE 0 END AS has_password_login,
+                (SELECT COUNT(*) FROM channels c WHERE c.owner_uid = u.uid) AS channels_count,
+                (SELECT COUNT(*) FROM content_projects cp WHERE cp.owner_uid = u.uid) AS drafts_count,
+                (SELECT COUNT(*) FROM content_projects cp WHERE cp.owner_uid = u.uid AND (cp.rendered_path IS NOT NULL OR cp.staged_video_url IS NOT NULL)) AS rendered_count,
+                (SELECT COUNT(*) FROM published_posts pp WHERE pp.owner_uid = u.uid) AS published_count
+         FROM users u
+         ORDER BY CASE WHEN u.role = 'admin' THEN 0 ELSE 1 END, u.created_at DESC`,
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    res.json(
+      rows.map((r) => {
+        const uidStr = String(r.uid);
+        return {
+          uid: uidStr,
+          email: String(r.email || ''),
+          email_verified: Boolean(r.email_verified),
+          display_name: String(r.display_name || ''),
+          role: String(r.role || 'user'),
+          active: Boolean(r.active),
+          company: String(r.company || ''),
+          phone: String(r.phone || ''),
+          notes: String(r.notes || ''),
+          auth_provider: String(r.auth_provider || 'firebase'),
+          oauth_platforms: Array.from(platformsByOwner.get(uidStr) || []),
+          created_by: String(r.created_by || ''),
+          has_password_login: Boolean(r.has_password_login),
+          channels_count: Number(r.channels_count || 0),
+          drafts_count: Number(r.drafts_count || 0),
+          rendered_count: Number(r.rendered_count || 0),
+          published_count: Number(r.published_count || 0),
+          created_at: String(r.created_at || ''),
+          updated_at: String(r.updated_at || ''),
+          last_login_at: r.last_login_at ? String(r.last_login_at) : null,
+        };
+      }),
+    );
+  });
+
+  app.post('/api/admin/accounts', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const displayName = String(req.body?.display_name || '').trim().slice(0, 120);
+    const password = String(req.body?.password || '');
+    const roleRaw = String(req.body?.role || 'user').trim().toLowerCase();
+    const role: UserRole =
+      roleRaw === 'admin' || roleRaw === 'creator' || roleRaw === 'viewer' ? roleRaw : 'user';
+    const company = String(req.body?.company || '').trim().slice(0, 160);
+    const phone = String(req.body?.phone || '').trim().slice(0, 50);
+    const notes = String(req.body?.notes || '').trim().slice(0, 1000);
+    const active = req.body?.active !== false;
+
+    if (!displayName || displayName.length < 2) {
+      return res.status(422).json({ detail: 'Client or user name must be at least 2 characters.' });
+    }
+    if (!EMAIL_PATTERN.test(email) || email.length > 254) {
+      return res.status(422).json({ detail: 'Valid login email address is required.' });
+    }
+    if (password.length < 8 || password.length > 200) {
+      return res.status(422).json({ detail: 'Initial login password must be at least 8 characters.' });
+    }
+
+    const conflict = db
+      .prepare('SELECT uid FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1')
+      .get(email) as { uid: string } | undefined;
+    if (conflict) {
+      return res.status(409).json({ detail: 'An account with this email already exists.' });
+    }
+
+    const newUid = `cli_${crypto.randomBytes(10).toString('hex')}`;
+    const passwordHash = hashPassword(password);
+    const now = nowIso();
+
+    db.prepare(
+      `INSERT INTO users (
+         uid, email, email_verified, display_name, role, active, company, phone, notes,
+         auth_provider, password_hash, token_version, created_by, created_at, updated_at
+       ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, 'client_password', ?, 1, ?, ?, ?)`,
+    ).run(
+      newUid,
+      email,
+      displayName,
+      role,
+      active ? 1 : 0,
+      company,
+      phone,
+      notes,
+      passwordHash,
+      req.authUser!.uid,
+      now,
+      now,
+    );
+    getOrInitUserSettings(db, newUid);
+    addOwnerLog(db, req.authUser!.uid, 'admin', `Created ${role} account for ${email} (${newUid}).`);
+
+    return res.status(201).json(getSanitizedAccountByUid(newUid));
+  });
+
+  app.patch('/api/admin/accounts/:uid', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+    const targetUid = String(req.params.uid || '').trim();
+    const existing = db
+      .prepare('SELECT uid, email, role, active, token_version FROM users WHERE uid = ?')
+      .get(targetUid) as
+      | { uid: string; email: string; role: UserRole; active: number; token_version: number }
+      | undefined;
+    if (!existing) {
+      return res.status(404).json({ detail: 'Account not found.' });
+    }
+
+    if (targetUid === req.authUser!.uid) {
+      if (req.body?.active === false) {
+        return res.status(400).json({ detail: 'You cannot suspend your own active administrator account.' });
+      }
+      if (typeof req.body?.role === 'string' && req.body.role.toLowerCase() !== 'admin') {
+        return res.status(400).json({ detail: 'You cannot remove admin privileges from your own session.' });
+      }
+    }
+
+    const updates: string[] = [];
+    const params: unknown[] = [];
+    let bumpTokenVersion = false;
+
+    if (typeof req.body?.display_name === 'string') {
+      const name = req.body.display_name.trim().slice(0, 120);
+      if (name.length < 2) {
+        return res.status(422).json({ detail: 'Name must be at least 2 characters.' });
+      }
+      updates.push('display_name = ?');
+      params.push(name);
+    }
+    if (typeof req.body?.email === 'string') {
+      const email = req.body.email.trim().toLowerCase();
+      if (!EMAIL_PATTERN.test(email) || email.length > 254) {
+        return res.status(422).json({ detail: 'Enter a valid email address.' });
+      }
+      if (email !== existing.email.toLowerCase()) {
+        const dup = db
+          .prepare('SELECT uid FROM users WHERE LOWER(email) = LOWER(?) AND uid != ? LIMIT 1')
+          .get(email, targetUid);
+        if (dup) {
+          return res.status(409).json({ detail: 'Another account already uses this email.' });
+        }
+        updates.push('email = ?');
+        params.push(email);
+      }
+    }
+    if (typeof req.body?.role === 'string') {
+      const roleRaw = req.body.role.trim().toLowerCase();
+      if (!['admin', 'creator', 'viewer', 'user'].includes(roleRaw)) {
+        return res.status(422).json({ detail: 'Role must be user, creator, viewer, or admin.' });
+      }
+      updates.push('role = ?');
+      params.push(roleRaw);
+    }
+    if (typeof req.body?.company === 'string') {
+      updates.push('company = ?');
+      params.push(req.body.company.trim().slice(0, 160));
+    }
+    if (typeof req.body?.phone === 'string') {
+      updates.push('phone = ?');
+      params.push(req.body.phone.trim().slice(0, 50));
+    }
+    if (typeof req.body?.notes === 'string') {
+      updates.push('notes = ?');
+      params.push(req.body.notes.trim().slice(0, 1000));
+    }
+    if (typeof req.body?.active === 'boolean') {
+      updates.push('active = ?');
+      params.push(req.body.active ? 1 : 0);
+      if (!req.body.active) {
+        bumpTokenVersion = true;
+      }
+    }
+    if (typeof req.body?.new_password === 'string' && req.body.new_password.length > 0) {
+      if (req.body.new_password.length < 8 || req.body.new_password.length > 200) {
+        return res.status(422).json({ detail: 'New password must be at least 8 characters.' });
+      }
+      updates.push('password_hash = ?', 'email_verified = 1');
+      params.push(hashPassword(req.body.new_password));
+      bumpTokenVersion = true;
+    }
+
+    if (bumpTokenVersion) {
+      updates.push('token_version = token_version + 1');
+    }
+
+    if (updates.length > 0) {
+      updates.push('updated_at = ?');
+      params.push(nowIso(), targetUid);
+      db.prepare(`UPDATE users SET ${updates.join(', ')} WHERE uid = ?`).run(...params);
+      addOwnerLog(db, req.authUser!.uid, 'admin', `Updated account ${targetUid}.`);
+    }
+
+    res.json(getSanitizedAccountByUid(targetUid));
+  });
+
+  app.delete('/api/admin/accounts/:uid', requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
+    const targetUid = String(req.params.uid || '').trim();
+    if (targetUid === req.authUser!.uid || targetUid === STUDIO_ADMIN_UID) {
+      return res.status(400).json({ detail: 'Primary or currently signed-in admin account cannot be deleted.' });
+    }
+    const existing = db.prepare('SELECT uid, email FROM users WHERE uid = ?').get(targetUid) as
+      | { uid: string; email: string }
+      | undefined;
+    if (!existing) {
+      return res.status(404).json({ detail: 'Account not found.' });
+    }
+
+    const connectedChannels = db
+      .prepare('SELECT channel_id FROM platform_accounts WHERE owner_uid = ? AND connected = 1')
+      .all(targetUid) as Array<{ channel_id: number }>;
+    for (const row of connectedChannels) {
+      await disconnectChannelAccount(db, targetUid, row.channel_id).catch(() => {});
+    }
+
+    const safeUid = targetUid.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const userAssetDir = resolveSafePath(ASSETS_DIR, path.join(ASSETS_DIR, safeUid));
+    const userExportDir = resolveSafePath(EXPORTS_DIR, path.join(EXPORTS_DIR, safeUid));
+    fs.rmSync(userAssetDir, { recursive: true, force: true });
+    fs.rmSync(userExportDir, { recursive: true, force: true });
+
+    const tx = db.transaction(() => {
+      db.prepare('DELETE FROM analytics_snapshots WHERE owner_uid = ?').run(targetUid);
+      db.prepare('DELETE FROM agent_messages WHERE owner_uid = ?').run(targetUid);
+      db.prepare('DELETE FROM agent_runs WHERE owner_uid = ?').run(targetUid);
+      db.prepare('DELETE FROM published_posts WHERE owner_uid = ?').run(targetUid);
+      db.prepare('DELETE FROM publishing_jobs WHERE owner_uid = ?').run(targetUid);
+      db.prepare('DELETE FROM media_assets WHERE owner_uid = ?').run(targetUid);
+      db.prepare('DELETE FROM content_projects WHERE owner_uid = ?').run(targetUid);
+      db.prepare('DELETE FROM trends WHERE owner_uid = ?').run(targetUid);
+      db.prepare('DELETE FROM platform_accounts WHERE owner_uid = ?').run(targetUid);
+      db.prepare('DELETE FROM oauth_nonces WHERE owner_uid = ?').run(targetUid);
+      db.prepare('DELETE FROM channels WHERE owner_uid = ?').run(targetUid);
+      db.prepare('DELETE FROM niches WHERE owner_uid = ?').run(targetUid);
+      db.prepare('DELETE FROM system_logs WHERE owner_uid = ?').run(targetUid);
+      db.prepare('DELETE FROM user_settings WHERE owner_uid = ?').run(targetUid);
+      db.prepare('DELETE FROM users WHERE uid = ?').run(targetUid);
+    });
+    tx();
+    addOwnerLog(db, req.authUser!.uid, 'admin', `Deleted account ${existing.email} (${targetUid}).`);
+
+    res.json({ deleted: true, uid: targetUid });
+  });
+
+  app.post('/api/admin/credentials', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const currentPassword = String(req.body?.current_password || '');
+    const newPassword = String(req.body?.new_password || '');
+    const displayName = String(req.body?.display_name || 'Studio Administrator').trim().slice(0, 120) || 'Studio Administrator';
+
+    if (!EMAIL_PATTERN.test(email) || email.length > 254) {
+      return res.status(422).json({ detail: 'Valid administrator email address is required.' });
+    }
+    if (newPassword.length < 8 || newPassword.length > 200) {
+      return res.status(422).json({ detail: 'New admin password must be at least 8 characters.' });
+    }
+
+    const existingCred = db
+      .prepare('SELECT email, password_hash, token_version FROM admin_credentials WHERE id = 1')
+      .get() as { email: string; password_hash: string; token_version: number } | undefined;
+
+    if (req.authUser!.authType === 'admin_password' && existingCred && !config.adminPasscode) {
+      if (!currentPassword || !verifyPassword(currentPassword, existingCred.password_hash)) {
+        return res.status(401).json({ detail: 'Current admin password is incorrect.' });
+      }
+    }
+
+    const newHash = hashPassword(newPassword);
+    const nextTv = (existingCred?.token_version || 0) + 1;
+    const now = nowIso();
+
+    const tx = db.transaction(() => {
+      db.prepare(
+        `INSERT INTO admin_credentials (id, email, display_name, password_hash, token_version, created_at, updated_at)
+         VALUES (1, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           email = excluded.email,
+           display_name = excluded.display_name,
+           password_hash = excluded.password_hash,
+           token_version = excluded.token_version,
+           updated_at = excluded.updated_at`,
+      ).run(email, displayName, newHash, nextTv, now, now);
+
+      db.prepare(
+        `INSERT INTO users (uid, email, email_verified, display_name, role, active, company, created_by, created_at, updated_at)
+         VALUES (?, ?, 1, ?, 'admin', 1, 'Studio Admin', ?, ?, ?)
+         ON CONFLICT(uid) DO UPDATE SET
+           email = excluded.email,
+           display_name = excluded.display_name,
+           role = 'admin',
+           active = 1,
+           updated_at = excluded.updated_at`,
+      ).run(STUDIO_ADMIN_UID, email, displayName, req.authUser!.uid, now, now);
+    });
+    tx();
+    addOwnerLog(db, req.authUser!.uid, 'admin', `Updated Studio admin credentials for ${email}.`);
+
+    const refreshedToken =
+      req.authUser!.authType === 'admin_password' && !config.adminPasscode
+        ? signStudioSessionToken({
+            sub: STUDIO_ADMIN_UID,
+            email,
+            name: displayName,
+            role: 'admin',
+            auth_type: 'admin_password',
+            tv: nextTv,
+          })
+        : null;
+
+    res.json({
+      updated: true,
+      email,
+      display_name: displayName,
+      env_override_active: Boolean(config.adminPasscode),
+      token: refreshedToken,
+    });
+  });
+
   app.delete('/api/account', requireAuth, async (req: AuthedRequest, res) => {
     const uid = req.authUser!.uid;
     if (req.body?.confirm !== 'DELETE MY ACCOUNT') {
@@ -268,6 +1022,71 @@ export function createStudioApp(
         return res.status(err.status).json({ detail: err.message, code: err.code, models: [] });
       }
       return res.status(502).json({ detail: redactSecrets(err), models: [] });
+    }
+  });
+
+  app.post('/api/ai/ollama/test', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const userSettings = getOrInitUserSettings(db, uid);
+    const rawUrl =
+      typeof req.body?.ollama_url === 'string'
+        ? req.body.ollama_url.trim()
+        : userSettings.ollama_url || config.ollamaUrl;
+    const rawModel =
+      typeof req.body?.ollama_model === 'string'
+        ? req.body.ollama_model.trim()
+        : userSettings.ollama_model || config.ollamaModel;
+
+    if (!rawUrl) {
+      return res.status(400).json({
+        ok: false,
+        code: 'MISSING_OLLAMA_URL',
+        detail:
+          'Paste your Ollama tunnel URL (e.g. https://...trycloudflare.com) or local Ollama URL first.',
+        models: [],
+      });
+    }
+
+    let normalizedUrl = '';
+    try {
+      normalizedUrl = validateOllamaUrl(rawUrl);
+    } catch (err) {
+      return res.status(400).json({
+        ok: false,
+        code: 'INVALID_OLLAMA_URL',
+        detail: err instanceof Error ? err.message : 'Invalid Ollama URL.',
+        models: [],
+      });
+    }
+
+    try {
+      const provider = new OllamaProvider(normalizedUrl, rawModel);
+      const report = await provider.testConnection();
+      return res.json({
+        ok: true,
+        normalized_url: report.normalizedUrl,
+        models: report.models,
+        resolved_model: report.resolvedModel,
+        latency_ms: report.latencyMs,
+        warning: report.warning,
+      });
+    } catch (err) {
+      if (err instanceof ProviderError) {
+        return res.status(err.status).json({
+          ok: false,
+          code: err.code,
+          detail: err.message,
+          normalized_url: normalizedUrl,
+          models: [],
+        });
+      }
+      return res.status(502).json({
+        ok: false,
+        code: 'PROVIDER_OUTAGE',
+        detail: redactSecrets(err),
+        normalized_url: normalizedUrl,
+        models: [],
+      });
     }
   });
 
@@ -413,6 +1232,9 @@ export function createStudioApp(
     const contentKind = String(req.body?.content_kind || req.body?.style || 'Educational Explainer').slice(0, 80);
     const contentBrief = String(req.body?.content_brief || '').slice(0, 300);
     const preferredFeedUrl = String(req.body?.preferred_feed_url || '').slice(0, 300);
+    const automationMode = req.body?.automation_mode === 'auto' ? 'auto' : 'manual';
+    const agentEnabled = req.body?.agent_enabled === true ? 1 : 0;
+    const agentAutoApprove = req.body?.agent_auto_approve === true ? 1 : 0;
     const info = db
       .prepare(
         `INSERT INTO channels (
@@ -420,8 +1242,9 @@ export function createStudioApp(
            content_kind, content_brief, preferred_feed_url,
            duration_seconds, subtitle_style, posts_per_day, preferred_times_json,
            publish_window_start, publish_window_end, timezone, automation_mode,
+           agent_enabled, agent_auto_approve,
            approval_required, active, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', 1, 1, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?)`,
       )
       .run(
         uid,
@@ -442,6 +1265,9 @@ export function createStudioApp(
         String(req.body?.publish_window_start || '08:00').slice(0, 5),
         String(req.body?.publish_window_end || '22:00').slice(0, 5),
         String(req.body?.timezone || config.timezone).slice(0, 80),
+        automationMode,
+        agentEnabled,
+        agentAutoApprove,
         now,
         now,
       );
@@ -646,6 +1472,7 @@ export function createStudioApp(
         subtitleStyle: typeof req.body?.subtitle_style === 'string' ? req.body.subtitle_style : undefined,
         autoRender: req.body?.auto_render !== false,
         includeNarration: Boolean(req.body?.include_narration),
+        autoPublish: typeof req.body?.auto_publish === 'boolean' ? req.body.auto_publish : undefined,
         provider: req.body?.provider === 'ollama' ? 'ollama' : req.body?.provider === 'gemini' ? 'gemini' : undefined,
         model: typeof req.body?.model === 'string' ? req.body.model : undefined,
       });
@@ -1088,11 +1915,23 @@ export function createStudioApp(
           duration_seconds: number;
           script: string;
           scenes_json: string;
+          production_brief_json?: string;
           include_narration?: number;
           subtitle_style?: string;
         }
       | undefined;
     if (!project) return res.status(404).json({ detail: 'Content project not found' });
+
+    const channelRow = db
+      .prepare('SELECT content_kind, style FROM channels WHERE id = ? AND owner_uid = ?')
+      .get(project.channel_id, uid) as { content_kind?: string; style?: string } | undefined;
+    let campaignStyle = channelRow?.content_kind || channelRow?.style || 'Educational Explainer';
+    try {
+      const briefParsed = JSON.parse(project.production_brief_json || '{}') as { content_kind?: string };
+      if (briefParsed.content_kind) campaignStyle = briefParsed.content_kind;
+    } catch {
+      // keep channel default
+    }
 
     const assetId = req.body?.asset_id ? Number(req.body.asset_id) : null;
     const asset = assetId
@@ -1174,6 +2013,7 @@ export function createStudioApp(
           ttsProvider: userSettings.tts_provider,
           ttsVoice: userSettings.tts_voice,
           tone: project.tone,
+          campaignStyle,
           subtitleStyle,
           title: project.title,
           hook: project.hook,
@@ -1237,6 +2077,7 @@ export function createStudioApp(
         autoResearch: req.body?.auto_research !== false,
         autoRender: req.body?.auto_render !== false,
         includeNarration: Boolean(req.body?.include_narration),
+        autoPublish: typeof req.body?.auto_publish === 'boolean' ? req.body.auto_publish : undefined,
         provider: req.body?.provider === 'ollama' ? 'ollama' : req.body?.provider === 'gemini' ? 'gemini' : undefined,
         model: typeof req.body?.model === 'string' ? req.body.model : undefined,
       });
@@ -1880,6 +2721,7 @@ export function createStudioApp(
       ollama_model: userSettings.ollama_model || config.ollamaModel,
       tts_provider: userSettings.tts_provider,
       tts_voice: userSettings.tts_voice || config.geminiTtsVoice || 'Kore',
+      cloud_purge_pending: Boolean(userSettings.cloud_purge_pending),
       timezone: config.timezone,
       gemini_configured: Boolean(config.geminiApiKey),
       ollama_configured: Boolean(userSettings.ollama_url || config.ollamaUrl),
@@ -1953,7 +2795,11 @@ export function createStudioApp(
       params.push(nowIso(), uid);
       db.prepare(`UPDATE user_settings SET ${updates.join(', ')} WHERE owner_uid = ?`).run(...params);
     }
-    res.json(getOrInitUserSettings(db, uid));
+    const updatedSettings = getOrInitUserSettings(db, uid);
+    if (req.body?.automation_enabled === true) {
+      void processNextPendingJob(db);
+    }
+    res.json(updatedSettings);
   });
 
   // --- Free-Tier AI Channel Automation Agent ---
@@ -2006,6 +2852,10 @@ export function createStudioApp(
     if (typeof req.body?.agent_auto_approve === 'boolean') {
       updates.push('agent_auto_approve = ?');
       params.push(req.body.agent_auto_approve ? 1 : 0);
+    }
+    if (req.body?.automation_mode === 'auto' || req.body?.automation_mode === 'manual') {
+      updates.push('automation_mode = ?');
+      params.push(req.body.automation_mode);
     }
     if (typeof req.body?.agent_goal === 'string') {
       updates.push('agent_goal = ?');
@@ -2197,6 +3047,7 @@ export function createStudioApp(
       publish_window_start: String(r.publish_window_start || '08:00'),
       publish_window_end: String(r.publish_window_end || '22:00'),
       timezone: String(r.timezone || config.timezone),
+      automation_mode: String(r.automation_mode || 'manual'),
       agent_enabled: Boolean(r.agent_enabled),
       agent_goal: String(r.agent_goal || ''),
       agent_auto_approve: Boolean(r.agent_auto_approve),
@@ -2319,10 +3170,104 @@ export function createStudioApp(
     });
   });
 
+  // --- Reset All Creations (Fresh Channel Start) ---
+  app.post('/api/workspace/reset', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const includeChannels = req.body?.include_channels !== false;
+    const now = nowIso();
+    getOrInitUserSettings(db, uid);
+
+    // Cancel any active in-flight render processes owned by this user
+    const activeJobs = db
+      .prepare("SELECT id FROM publishing_jobs WHERE owner_uid = ? AND status IN ('pending', 'running', 'scheduled')")
+      .all(uid) as Array<{ id: number }>;
+    for (const j of activeJobs) {
+      cancelRenderJobProcess(j.id);
+    }
+
+    if (includeChannels) {
+      const connectedChannels = db
+        .prepare('SELECT channel_id FROM platform_accounts WHERE owner_uid = ? AND connected = 1')
+        .all(uid) as Array<{ channel_id: number }>;
+      for (const row of connectedChannels) {
+        await disconnectChannelAccount(db, uid, row.channel_id).catch(() => {});
+      }
+    }
+
+    const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const userAssetDir = resolveSafePath(ASSETS_DIR, path.join(ASSETS_DIR, safeUid));
+    const userExportDir = resolveSafePath(EXPORTS_DIR, path.join(EXPORTS_DIR, safeUid));
+    fs.rmSync(userAssetDir, { recursive: true, force: true });
+    fs.rmSync(userExportDir, { recursive: true, force: true });
+
+    let deletedDrafts = 0;
+    let deletedChannels = 0;
+    let deletedTrends = 0;
+    let deletedPublished = 0;
+
+    const tx = db.transaction(() => {
+      db.prepare('DELETE FROM analytics_snapshots WHERE owner_uid = ?').run(uid);
+      db.prepare('DELETE FROM agent_messages WHERE owner_uid = ?').run(uid);
+      db.prepare('DELETE FROM agent_runs WHERE owner_uid = ?').run(uid);
+      deletedPublished = db.prepare('DELETE FROM published_posts WHERE owner_uid = ?').run(uid).changes;
+      db.prepare('DELETE FROM publishing_jobs WHERE owner_uid = ?').run(uid);
+      db.prepare('DELETE FROM media_assets WHERE owner_uid = ?').run(uid);
+      deletedDrafts = db.prepare('DELETE FROM content_projects WHERE owner_uid = ?').run(uid).changes;
+      deletedTrends = db.prepare('DELETE FROM trends WHERE owner_uid = ?').run(uid).changes;
+      if (includeChannels) {
+        db.prepare('DELETE FROM platform_accounts WHERE owner_uid = ?').run(uid);
+        db.prepare('DELETE FROM oauth_nonces WHERE owner_uid = ?').run(uid);
+        deletedChannels = db.prepare('DELETE FROM channels WHERE owner_uid = ?').run(uid).changes;
+        db.prepare('DELETE FROM niches WHERE owner_uid = ?').run(uid);
+      }
+      db.prepare('UPDATE user_settings SET cloud_purge_pending = 1, updated_at = ? WHERE owner_uid = ?').run(now, uid);
+    });
+    tx();
+
+    addOwnerLog(
+      db,
+      uid,
+      'workspace',
+      `Workspace reset for fresh channel build (${deletedDrafts} draft(s), ${deletedChannels} channel(s), ${deletedTrends} trend(s) removed).`,
+    );
+
+    res.json({
+      reset: true,
+      include_channels: includeChannels,
+      deleted_drafts: deletedDrafts,
+      deleted_channels: deletedChannels,
+      deleted_trends: deletedTrends,
+      deleted_published: deletedPublished,
+      cloud_purge_pending: true,
+    });
+  });
+
+  app.post('/api/workspace/confirm-cloud-reset', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    getOrInitUserSettings(db, uid);
+    db.prepare('UPDATE user_settings SET cloud_purge_pending = 0, updated_at = ? WHERE owner_uid = ?').run(
+      nowIso(),
+      uid,
+    );
+    res.json({ cleared: true });
+  });
+
   app.post('/api/workspace/restore', requireAuth, (req: AuthedRequest, res) => {
     const uid = req.authUser!.uid;
     const now = nowIso();
     const idRe = /^[a-zA-Z0-9_-]{1,128}$/;
+
+    const preSettings = getOrInitUserSettings(db, uid);
+    if (preSettings.cloud_purge_pending === 1) {
+      return res.json({
+        restored_channels: 0,
+        restored_trends: 0,
+        restored_drafts: 0,
+        restored_published: 0,
+        settings_restored: false,
+        skipped_pending_reset: true,
+      });
+    }
 
     const bodySettings =
       req.body?.settings && typeof req.body.settings === 'object' ? (req.body.settings as Record<string, unknown>) : null;
@@ -2439,7 +3384,7 @@ export function createStudioApp(
                publish_window_start, publish_window_end, timezone, automation_mode,
                agent_enabled, agent_goal, agent_auto_approve,
                approval_required, active, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?, ?, 1, ?, ?, ?)`,
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
           )
           .run(
             uid,
@@ -2462,6 +3407,7 @@ export function createStudioApp(
             String(c.publishWindowStart ?? c.publish_window_start ?? '08:00').slice(0, 5),
             String(c.publishWindowEnd ?? c.publish_window_end ?? '22:00').slice(0, 5),
             String(c.timezone || config.timezone).slice(0, 80),
+            c.automationMode === 'auto' || c.automation_mode === 'auto' ? 'auto' : 'manual',
             c.agentEnabled || c.agent_enabled ? 1 : 0,
             String(c.agentGoal ?? c.agent_goal ?? '').slice(0, 400),
             c.agentAutoApprove || c.agent_auto_approve ? 1 : 0,

@@ -370,6 +370,39 @@ const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_agent_messages_owner ON agent_messages(owner_uid, channel_id, created_at ASC);
     `,
   },
+  {
+    version: 10,
+    name: 'admin_portal_and_client_login_management',
+    sql: `
+      ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user';
+      ALTER TABLE users ADD COLUMN active INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE users ADD COLUMN company TEXT NOT NULL DEFAULT '';
+      ALTER TABLE users ADD COLUMN phone TEXT NOT NULL DEFAULT '';
+      ALTER TABLE users ADD COLUMN notes TEXT NOT NULL DEFAULT '';
+      ALTER TABLE users ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';
+      ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE users ADD COLUMN created_by TEXT NOT NULL DEFAULT '';
+      ALTER TABLE users ADD COLUMN last_login_at TEXT;
+
+      CREATE TABLE IF NOT EXISTS admin_credentials (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        email TEXT NOT NULL UNIQUE,
+        display_name TEXT NOT NULL DEFAULT 'Studio Administrator',
+        password_hash TEXT NOT NULL,
+        token_version INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `,
+  },
+  {
+    version: 11,
+    name: 'auth_provider_analytics_and_cloud_reset_flag',
+    sql: `
+      ALTER TABLE users ADD COLUMN auth_provider TEXT NOT NULL DEFAULT 'firebase';
+      ALTER TABLE user_settings ADD COLUMN cloud_purge_pending INTEGER NOT NULL DEFAULT 0;
+    `,
+  },
 ];
 
 export function createCloudId(prefix: 'ch' | 'tr' | 'dr' | 'pub'): string {
@@ -470,6 +503,7 @@ export function getOrInitUserSettings(db: Database.Database, ownerUid: string) {
         ollama_model: string;
         tts_provider: string;
         tts_voice: string;
+        cloud_purge_pending: number;
         updated_at: string;
       }
     | undefined;

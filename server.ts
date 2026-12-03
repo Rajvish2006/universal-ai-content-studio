@@ -43,8 +43,22 @@ async function startServer() {
   }, 5000);
 
   setInterval(() => {
-    void runDueChannelAgents(db);
+    void runDueChannelAgents(db).then((ran) => {
+      if (ran > 0) void processNextPendingJob(db);
+    });
   }, 60000);
+
+  const startupJobTimer = setTimeout(() => {
+    void processNextPendingJob(db);
+  }, 1500);
+  startupJobTimer.unref?.();
+
+  const startupAgentTimer = setTimeout(() => {
+    void runDueChannelAgents(db).then((ran) => {
+      if (ran > 0) void processNextPendingJob(db);
+    });
+  }, 8000);
+  startupAgentTimer.unref?.();
 
   app.listen(config.port, '0.0.0.0', () => {
     console.log(`Universal AI Content Studio listening on http://0.0.0.0:${config.port}`);

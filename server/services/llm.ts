@@ -101,6 +101,12 @@ export interface LLMProvider {
 }
 
 function buildDraftPrompt(input: DraftGenerationInput): string {
+  const durationSec = Math.min(180, Math.max(10, Number(input.durationSeconds) || 35));
+  const targetWords = Math.max(55, Math.round(durationSec * 2.5));
+  const minWords = Math.max(45, Math.round(targetWords * 0.8));
+  const maxWords = Math.round(targetWords * 1.2);
+  const sceneCount = Math.min(7, Math.max(4, Math.round(durationSec / 7)));
+
   const sourceBlock = input.sourceMaterial
     ? [
         'SOURCE MATERIAL (preserve exact source URLs; mark unverified details in claims_to_check):',
@@ -114,27 +120,69 @@ function buildDraftPrompt(input: DraftGenerationInput): string {
     : 'SOURCE MATERIAL: None provided. Treat factual assertions carefully and list any factual statements in claims_to_check.';
 
   return [
-    `Create a structured short-form video production draft for ${input.platform === 'youtube' ? 'YouTube Shorts' : 'Instagram Reels'}.`,
+    `Create a rich, deeply engaging, ready-to-produce short-form video production package for ${input.platform === 'youtube' ? 'YouTube Shorts' : 'Instagram Reels'}.`,
     `Niche: ${input.niche}`,
     `Topic: ${input.topic}`,
     `Language: ${input.language}`,
     `Target audience: ${input.audience || 'General viewers interested in ' + input.niche}`,
-    `Target duration: ${input.durationSeconds} seconds`,
+    `Target duration: ${durationSec} seconds (aim for ${minWords}-${maxWords} spoken words total)`,
     `Tone: ${input.tone || 'Clear and informative'}`,
     `Style: ${input.style || 'Educational'}`,
     input.angle ? `Key angle / viewer question to answer: ${input.angle}` : '',
     input.cta ? `Requested Call-To-Action (CTA): ${input.cta}` : '',
     sourceBlock,
     '',
-    'Strict output rules:',
+    'Strict quality & output rules:',
     '- Return valid JSON matching the requested schema.',
-    '- Create 4 to 7 suggested_scenes evenly covering the full target duration, each with a punchy narration_line, descriptive visual_cue, a concrete 2-5 word English image_search_query for sourcing a real scene photo (e.g. "smartphone circuit board macro", "cricket stadium floodlights night", "stock chart laptop screen"), and a short visual_motif label.',
-    '- Write script as natural spoken voiceover sentences (no stage directions, brackets, or timestamps inside script) so TTS narration flows cleanly.',
-    '- Strictly separate sourced_facts (ONLY facts directly supported by the provided source material with its exact source_url) from creative_suggestions (hooks, framing, visuals, pacing ideas).',
-    '- List every factual claim or statistic that a creator should independently verify in claims_to_check.',
-    '- Include cited_source_urls containing ONLY URLs actually present in the source material (empty array if none were provided). Never invent URLs.',
+    `- "hook": 1-2 curiosity-driven spoken sentences (12-25 words) engineered to stop scrolling in the first 3 seconds.`,
+    `- "script": Write a complete, detailed spoken voiceover (${minWords}-${maxWords} words) formatted as natural spoken sentences (NO stage directions, NO brackets, NO timestamps). Cover 4 clear narrative beats: (1) Attention-grabbing hook, (2) Why it matters right now, (3) 3 specific concrete insights, facts, numbers, steps, or real-world examples (never vague filler), and (4) Punchy takeaway + clear CTA.`,
+    `- "description": Write a helpful 3-4 sentence social caption (at least 160 characters) summarizing the key takeaways, asking a viewer engagement question, and reinforcing the CTA.`,
+    '- "hashtags": Provide 5 to 8 relevant topic + niche hashtags.',
+    `- "suggested_scenes": Provide ${sceneCount} sequential scenes spanning 0-${durationSec}s cleanly (e.g. "0-6s", "6-13s", ... — NEVER repeat "0-5s" on every scene). Each scene MUST have:`,
+    '    * "timestamp_range": sequential non-overlapping time slice covering 0-' + durationSec + 's',
+    '    * "narration_line": the ACTUAL full spoken sentence(s) from the script for that scene (12-28 words — NEVER a 2-word heading or title!)',
+    '    * "visual_cue": concrete visual action or graphic to show on screen',
+    '    * "image_search_query": 2-5 specific English search words for sourcing a matching real scene photo',
+    '    * "visual_motif": concise 1-3 word motif label',
+    '- "sourced_facts": ONLY facts directly grounded in the provided source material with its exact source_url (empty array if no source material).',
+    '- "creative_suggestions": Provide 3 to 5 specific visual, pacing, caption emphasis, or retention suggestions (never leave this empty).',
+    '- "claims_to_check": List concrete stats, dates, figures, or claims the creator should verify before uploading.',
+    '- "cited_source_urls": ONLY URLs actually present in the source material (empty array if none were provided). Never invent URLs.',
     '- Do not include internal reasoning or chain-of-thought.',
   ].join('\n');
+}
+
+function countWords(text: string): number {
+  return String(text || '')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean).length;
+}
+
+function splitScriptIntoSceneLines(scriptText: string, sceneCount: number): string[] {
+  const clean = String(scriptText || '').replace(/\s+/g, ' ').trim();
+  if (!clean || sceneCount <= 0) return [];
+  const sentences = clean
+    .split(/(?<=[.!?।])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (sentences.length >= sceneCount) {
+    const out: string[] = [];
+    for (let i = 0; i < sceneCount; i++) {
+      const startIdx = Math.floor((i * sentences.length) / sceneCount);
+      const endIdx = i === sceneCount - 1 ? sentences.length : Math.floor(((i + 1) * sentences.length) / sceneCount);
+      out.push(sentences.slice(startIdx, Math.max(startIdx + 1, endIdx)).join(' '));
+    }
+    return out;
+  }
+  const words = clean.split(' ').filter(Boolean);
+  const out: string[] = [];
+  for (let i = 0; i < sceneCount; i++) {
+    const startIdx = Math.floor((i * words.length) / sceneCount);
+    const endIdx = i === sceneCount - 1 ? words.length : Math.floor(((i + 1) * words.length) / sceneCount);
+    out.push(words.slice(startIdx, endIdx).join(' '));
+  }
+  return out;
 }
 
 export function validateStructuredDraftPayload(
@@ -142,6 +190,7 @@ export function validateStructuredDraftPayload(
   provider: 'gemini' | 'ollama',
   model: string,
   allowedSourceUrl?: string,
+  targetDurationSeconds = 35,
 ): StructuredDraftOutput {
   if (!raw || typeof raw !== 'object') {
     throw new ProviderError('Model returned malformed non-object JSON output.', 502, 'MALFORMED_OUTPUT', true);
@@ -150,7 +199,7 @@ export function validateStructuredDraftPayload(
   const title = typeof obj.title === 'string' ? obj.title.trim() : '';
   const hook = typeof obj.hook === 'string' ? obj.hook.trim() : '';
   const script = typeof obj.script === 'string' ? obj.script.trim() : '';
-  const description = typeof obj.description === 'string' ? obj.description.trim() : '';
+  let description = typeof obj.description === 'string' ? obj.description.trim() : '';
 
   if (!title || !script) {
     throw new ProviderError(
@@ -161,6 +210,8 @@ export function validateStructuredDraftPayload(
     );
   }
 
+  const durationSec = Math.min(180, Math.max(10, Number(targetDurationSeconds) || 35));
+
   const hashtags = Array.isArray(obj.hashtags)
     ? obj.hashtags
         .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
@@ -168,18 +219,48 @@ export function validateStructuredDraftPayload(
         .map((x) => (x.startsWith('#') ? x.trim() : `#${x.trim()}`))
     : [];
 
-  const suggested_scenes: SuggestedScene[] = Array.isArray(obj.suggested_scenes)
+  let suggested_scenes: SuggestedScene[] = Array.isArray(obj.suggested_scenes)
     ? obj.suggested_scenes
         .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
         .slice(0, 12)
         .map((s) => ({
-          timestamp_range: String(s.timestamp_range || '0-5s').slice(0, 40),
+          timestamp_range: String(s.timestamp_range || '').slice(0, 40),
           visual_cue: String(s.visual_cue || '').slice(0, 300),
           narration_line: String(s.narration_line || '').slice(0, 500),
           image_search_query: typeof s.image_search_query === 'string' ? s.image_search_query.trim().slice(0, 120) : undefined,
           visual_motif: typeof s.visual_motif === 'string' ? s.visual_motif.trim().slice(0, 60) : undefined,
         }))
     : [];
+
+  // Normalize duplicate or missing timestamps (e.g. small models repeating "0-5s" on every scene)
+  if (suggested_scenes.length > 0) {
+    const uniqueRanges = new Set(suggested_scenes.map((s) => s.timestamp_range.trim()).filter(Boolean));
+    const needsRenumbering =
+      uniqueRanges.size < suggested_scenes.length ||
+      suggested_scenes.some((s) => !/^\d+\s*-\s*\d+\s*s?$/i.test(s.timestamp_range.trim()));
+
+    if (needsRenumbering) {
+      suggested_scenes = suggested_scenes.map((s, idx) => {
+        const startSec = Math.round((idx * durationSec) / suggested_scenes.length);
+        const endSec = Math.max(startSec + 1, Math.round(((idx + 1) * durationSec) / suggested_scenes.length));
+        return {
+          ...s,
+          timestamp_range: `${startSec}-${endSec}s`,
+        };
+      });
+    }
+
+    // If scenes only contain tiny 1-4 word section headings while script is rich, sync real spoken lines
+    const totalNarrationWords = suggested_scenes.reduce((acc, s) => acc + countWords(s.narration_line), 0);
+    const scriptWords = countWords(script);
+    if (scriptWords >= 25 && (totalNarrationWords < Math.round(scriptWords * 0.5) || suggested_scenes.every((s) => countWords(s.narration_line) <= 4))) {
+      const distributed = splitScriptIntoSceneLines([hook, script].filter(Boolean).join(' '), suggested_scenes.length);
+      suggested_scenes = suggested_scenes.map((s, idx) => ({
+        ...s,
+        narration_line: distributed[idx] || s.narration_line,
+      }));
+    }
+  }
 
   const sourced_facts: SourcedFact[] = Array.isArray(obj.sourced_facts)
     ? obj.sourced_facts
@@ -192,9 +273,22 @@ export function validateStructuredDraftPayload(
         .filter((f) => f.fact.length > 0)
     : [];
 
-  const creative_suggestions = Array.isArray(obj.creative_suggestions)
+  let creative_suggestions = Array.isArray(obj.creative_suggestions)
     ? obj.creative_suggestions.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 15)
     : [];
+  if (creative_suggestions.length === 0) {
+    creative_suggestions = [
+      hook ? `Open on bold on-screen text highlighting: "${hook.slice(0, 80)}"` : 'Open the first 3 seconds with a bold on-screen question hook.',
+      suggested_scenes[0]?.visual_cue
+        ? `Lead visually with: ${suggested_scenes[0].visual_cue.slice(0, 100)}`
+        : 'Use high-contrast kinetic captions synced with crisp scene cuts every 5-7 seconds.',
+      'Pin a viewer question in comments to boost replies and watch-time loop rate.',
+    ];
+  }
+
+  if (!description && script) {
+    description = [hook, script].filter(Boolean).join(' ').slice(0, 320);
+  }
 
   const claims_to_check = Array.isArray(obj.claims_to_check)
     ? obj.claims_to_check.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 20)
@@ -403,7 +497,7 @@ export class GeminiProvider implements LLMProvider {
         } catch {
           throw new ProviderError('Gemini returned malformed JSON output.', 502, 'MALFORMED_OUTPUT', true);
         }
-        return validateStructuredDraftPayload(parsed, 'gemini', modelId, input.sourceMaterial?.url);
+        return validateStructuredDraftPayload(parsed, 'gemini', modelId, input.sourceMaterial?.url, input.durationSeconds);
       } catch (err) {
         const classified = err instanceof ProviderError ? err : this.classifyGeminiError(err, modelId);
         lastError = classified;
@@ -451,6 +545,15 @@ export class GeminiProvider implements LLMProvider {
   }
 }
 
+function isLocalhostOllamaUrl(baseUrl: string): boolean {
+  try {
+    const h = new URL(baseUrl).hostname.toLowerCase();
+    return h === 'localhost' || h === '127.0.0.1' || h === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
 function parseOllamaErrorDetail(rawText: string): string {
   const trimmed = String(rawText || '').trim();
   if (!trimmed) return '';
@@ -459,10 +562,99 @@ function parseOllamaErrorDetail(rawText: string): string {
     if (typeof parsed.error === 'string' && parsed.error.trim()) return parsed.error.trim();
     if (typeof parsed.message === 'string' && parsed.message.trim()) return parsed.message.trim();
   } catch {
-    // non-JSON body (e.g. Cloudflare / proxy message)
+    // non-JSON body (e.g. Cloudflare / proxy HTML error page)
+  }
+  if (/<!doctype html|<html/i.test(trimmed)) {
+    if (/Error\s*1033|Cloudflare Tunnel error/i.test(trimmed)) {
+      return 'Cloudflare Tunnel Error 1033 (tunnel offline or closed on your PC)';
+    }
+    if (/Error\s*1016/i.test(trimmed)) {
+      return 'Cloudflare DNS Error 1016 (tunnel DNS could not resolve)';
+    }
+    if (/ERR_NGROK|ngrok/i.test(trimmed)) {
+      return 'ngrok tunnel is offline or expired';
+    }
+    const titleMatch = trimmed.match(/<title>([^<]+)<\/title>/i);
+    if (titleMatch?.[1]) {
+      return titleMatch[1].replace(/\s+/g, ' ').trim().slice(0, 140);
+    }
+    return 'Tunnel returned an HTML error page instead of Ollama JSON';
   }
   return trimmed.slice(0, 260);
 }
+
+function formatOllamaHttpError(status: number, rawText: string, baseUrl: string): ProviderError {
+  const detail = parseOllamaErrorDetail(rawText);
+  if (status === 403) {
+    return new ProviderError(
+      'Ollama returned HTTP 403 Forbidden. Restart Cloudflare Tunnel with: cloudflared tunnel --url http://localhost:11434 --http-host-header="localhost:11434" (and set OLLAMA_ORIGINS="*").',
+      403,
+      'OLLAMA_FORBIDDEN',
+      false,
+    );
+  }
+  if (status === 530 || /1033|Tunnel error/i.test(detail)) {
+    return new ProviderError(
+      `Cloudflare Tunnel at ${baseUrl} is offline (HTTP 530 / Error 1033). Start cloudflared on your PC with: cloudflared tunnel --url http://localhost:11434 --http-host-header="localhost:11434" and paste the new https://...trycloudflare.com URL.`,
+      503,
+      'OLLAMA_TUNNEL_OFFLINE',
+      true,
+    );
+  }
+  if (status === 502 || status === 504) {
+    return new ProviderError(
+      `Tunnel at ${baseUrl} responded (HTTP ${status}), but local Ollama is not running on port 11434. Start Ollama ("ollama serve") on your machine.`,
+      502,
+      'OLLAMA_LOCAL_DOWN',
+      true,
+    );
+  }
+  return new ProviderError(
+    `Ollama returned HTTP ${status}${detail ? `: ${detail}` : '.'}`,
+    status === 429 ? 429 : status >= 400 && status < 500 ? status : 502,
+    'PROVIDER_OUTAGE',
+    status >= 500 || status === 429,
+  );
+}
+
+function formatOllamaNetworkError(err: unknown, baseUrl: string): ProviderError {
+  const raw = redactSecrets(err);
+  if (isLocalhostOllamaUrl(baseUrl)) {
+    return new ProviderError(
+      `Could not reach ${baseUrl} from the studio server. When running this app in the cloud, "localhost / 127.0.0.1" refers to the cloud server rather than your computer — run "cloudflared tunnel --url http://localhost:11434 --http-host-header=\\"localhost:11434\\"" and paste the https://...trycloudflare.com URL instead.`,
+      503,
+      'OLLAMA_LOCALHOST_UNREACHABLE',
+      false,
+    );
+  }
+  if (/abort|timed out|timeout/i.test(raw)) {
+    return new ProviderError(
+      `Timed out connecting to Ollama at ${baseUrl}. Make sure your computer is awake, Ollama is running ("ollama serve"), and your tunnel terminal is open.`,
+      504,
+      'OLLAMA_TIMEOUT',
+      true,
+    );
+  }
+  if (/ENOTFOUND|EAI_AGAIN/i.test(raw)) {
+    return new ProviderError(
+      `Could not resolve ${baseUrl} (DNS not found). Quick Cloudflare tunnel URLs expire when closed — restart cloudflared and paste the new URL.`,
+      503,
+      'OLLAMA_DNS_UNRESOLVED',
+      true,
+    );
+  }
+  return new ProviderError(
+    `Could not connect to Ollama at ${baseUrl} (${raw}). Verify Ollama ("ollama serve") and your tunnel are both running.`,
+    503,
+    'PROVIDER_OUTAGE',
+    true,
+  );
+}
+
+const OLLAMA_HEADERS = {
+  Accept: 'application/json',
+  'ngrok-skip-browser-warning': 'true',
+};
 
 export function extractJsonFromModelText(rawText: string): unknown {
   const stripped = String(rawText || '')
@@ -500,6 +692,10 @@ export class OllamaProvider implements LLMProvider {
     this.defaultModel = defaultModel.trim();
   }
 
+  getNormalizedBaseUrl(): string {
+    return this.getValidatedBaseUrl();
+  }
+
   private getValidatedBaseUrl(): string {
     if (!this.baseUrl) {
       throw new ProviderError(
@@ -518,43 +714,89 @@ export class OllamaProvider implements LLMProvider {
 
   async listModels(): Promise<AvailableModelInfo[]> {
     const baseUrl = this.getValidatedBaseUrl();
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 8000);
-    try {
-      const res = await fetch(`${baseUrl}/api/tags`, { signal: ctrl.signal });
-      if (res.status === 403) {
-        throw new ProviderError(
-          'Ollama returned HTTP 403 Forbidden. If using Cloudflare Tunnel, restart it with: cloudflared tunnel --url http://localhost:11434 --http-host-header="localhost:11434"',
-          403,
-          'OLLAMA_FORBIDDEN',
-          false,
-        );
+    const maxAttempts = isLocalhostOllamaUrl(baseUrl) ? 1 : 2;
+    let lastError: ProviderError | null = null;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 15000);
+      try {
+        const res = await fetch(`${baseUrl}/api/tags`, {
+          signal: ctrl.signal,
+          headers: OLLAMA_HEADERS,
+        });
+        if (!res.ok) {
+          const rawText = await res.text().catch(() => '');
+          throw formatOllamaHttpError(res.status, rawText, baseUrl);
+        }
+        const rawJson = await res.text();
+        let data: { models?: Array<{ name?: string }> };
+        try {
+          data = JSON.parse(rawJson) as { models?: Array<{ name?: string }> };
+        } catch {
+          throw formatOllamaHttpError(502, rawJson, baseUrl);
+        }
+        return (data.models || [])
+          .map((m) => String(m.name || '').trim())
+          .filter(Boolean)
+          .map((id) => ({ id, displayName: id, provider: 'ollama' as const, tier: 'free' as const }));
+      } catch (err) {
+        const formatted = err instanceof ProviderError ? err : formatOllamaNetworkError(err, baseUrl);
+        lastError = formatted;
+        // Retry once quickly on transient DNS/network hiccup (never retry 4xx like 403)
+        if (!formatted.retryable || attempt === maxAttempts) {
+          throw formatted;
+        }
+        await new Promise((r) => setTimeout(r, 350));
+      } finally {
+        clearTimeout(timer);
       }
-      if (!res.ok) {
-        const detail = parseOllamaErrorDetail(await res.text().catch(() => ''));
-        throw new ProviderError(
-          `Ollama returned HTTP ${res.status} when listing models${detail ? `: ${detail}` : '.'}`,
-          502,
-          'PROVIDER_OUTAGE',
-          true,
-        );
-      }
-      const data = (await res.json()) as { models?: Array<{ name?: string }> };
-      return (data.models || [])
-        .map((m) => String(m.name || '').trim())
-        .filter(Boolean)
-        .map((id) => ({ id, displayName: id, provider: 'ollama' as const, tier: 'free' as const }));
-    } catch (err) {
-      if (err instanceof ProviderError) throw err;
-      throw new ProviderError(
-        `Could not connect to Ollama at ${baseUrl}: ${redactSecrets(err)}`,
-        503,
-        'PROVIDER_OUTAGE',
-        true,
-      );
-    } finally {
-      clearTimeout(timer);
     }
+    throw lastError || new ProviderError(`Could not connect to Ollama at ${baseUrl}.`, 503, 'PROVIDER_OUTAGE', true);
+  }
+
+  async testConnection(): Promise<{
+    normalizedUrl: string;
+    models: AvailableModelInfo[];
+    resolvedModel: string;
+    latencyMs: number;
+    warning: string | null;
+  }> {
+    const started = Date.now();
+    const normalizedUrl = this.getValidatedBaseUrl();
+    const models = await this.listModels();
+    const latencyMs = Math.max(1, Date.now() - started);
+
+    let resolvedModel = this.defaultModel;
+    let warning: string | null = null;
+
+    if (models.length === 0) {
+      warning = 'Connected to Ollama, but no models are installed yet. Run "ollama pull llama3.2" on your computer.';
+    } else if (!this.defaultModel) {
+      const nonEmbed = models.filter((m) => !/embed|nomic|mxbai|bge/i.test(m.id));
+      resolvedModel = (nonEmbed[0] || models[0]).id;
+    } else {
+      const lower = this.defaultModel.toLowerCase();
+      const matched =
+        models.find((m) => m.id.toLowerCase() === lower) ||
+        models.find((m) => m.id.toLowerCase() === `${lower}:latest`) ||
+        models.find((m) => m.id.toLowerCase().startsWith(`${lower}:`));
+      if (matched) {
+        resolvedModel = matched.id;
+      } else {
+        const nonEmbed = models.filter((m) => !/embed|nomic|mxbai|bge/i.test(m.id));
+        resolvedModel = (nonEmbed[0] || models[0]).id;
+        warning = `Model "${this.defaultModel}" is not pulled on this server — using available model "${resolvedModel}" instead.`;
+      }
+    }
+
+    return {
+      normalizedUrl,
+      models,
+      resolvedModel,
+      latencyMs,
+      warning,
+    };
   }
 
   private async resolveAvailableModel(baseUrl: string, requestedModel: string): Promise<string> {
@@ -592,20 +834,24 @@ export class OllamaProvider implements LLMProvider {
   ): Promise<{ ok: boolean; status: number; errorDetail: string; text: string }> {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 120000);
+    const payload = {
+      ...body,
+      options: {
+        temperature: 0.7,
+        num_predict: 2200,
+        ...((body.options as Record<string, unknown> | undefined) || {}),
+      },
+    };
     try {
       const res = await fetch(`${baseUrl}${endpoint}`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...OLLAMA_HEADERS },
         signal: ctrl.signal,
-        body: JSON.stringify(body),
+        body: JSON.stringify(payload),
       });
-      if (res.status === 403) {
-        throw new ProviderError(
-          'Ollama returned HTTP 403 Forbidden. If using Cloudflare Tunnel, restart it with: cloudflared tunnel --url http://localhost:11434 --http-host-header="localhost:11434"',
-          403,
-          'OLLAMA_FORBIDDEN',
-          false,
-        );
+      if (res.status === 403 || res.status === 530) {
+        const rawText = await res.text().catch(() => '');
+        throw formatOllamaHttpError(res.status, rawText, baseUrl);
       }
       const rawText = await res.text().catch(() => '');
       if (!res.ok) {
@@ -615,7 +861,7 @@ export class OllamaProvider implements LLMProvider {
       try {
         jsonBody = JSON.parse(rawText) as typeof jsonBody;
       } catch {
-        return { ok: false, status: 502, errorDetail: 'Ollama returned invalid JSON wrapper.', text: '' };
+        return { ok: false, status: 502, errorDetail: parseOllamaErrorDetail(rawText) || 'Ollama returned invalid JSON wrapper.', text: '' };
       }
       if (jsonBody.error) {
         return { ok: false, status: 400, errorDetail: String(jsonBody.error), text: '' };
@@ -625,6 +871,44 @@ export class OllamaProvider implements LLMProvider {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  async generateJson(
+    systemText: string,
+    promptText: string,
+    modelOverride?: string,
+  ): Promise<{ data: Record<string, unknown>; model: string }> {
+    const baseUrl = this.getValidatedBaseUrl();
+    const requestedModel = (modelOverride || this.defaultModel || 'llama3.2').trim();
+    const modelId = await this.resolveAvailableModel(baseUrl, requestedModel);
+
+    let attempt = await this.callOllamaCompletion(baseUrl, '/api/chat', {
+      model: modelId,
+      messages: [
+        { role: 'system', content: systemText },
+        { role: 'user', content: promptText },
+      ],
+      format: 'json',
+      stream: false,
+    });
+    if (!attempt.ok && [400, 404, 422].includes(attempt.status)) {
+      attempt = await this.callOllamaCompletion(baseUrl, '/api/chat', {
+        model: modelId,
+        messages: [
+          { role: 'system', content: systemText },
+          { role: 'user', content: promptText },
+        ],
+        stream: false,
+      });
+    }
+    if (!attempt.ok) {
+      throw formatOllamaHttpError(attempt.status, attempt.errorDetail, baseUrl);
+    }
+    const parsed = extractJsonFromModelText(attempt.text);
+    if (!parsed || typeof parsed !== 'object') {
+      throw new ProviderError('Ollama returned malformed JSON object.', 502, 'MALFORMED_OUTPUT', true);
+    }
+    return { data: parsed as Record<string, unknown>, model: modelId };
   }
 
   async generateDraft(
@@ -642,15 +926,13 @@ export class OllamaProvider implements LLMProvider {
       buildDraftPrompt(input) +
       '\nReturn ONLY a valid JSON object with keys: title, hook, script, description, hashtags, suggested_scenes, sourced_facts, creative_suggestions, claims_to_check, cited_source_urls.';
     const systemText =
-      'You are a factual short-form video script editor. Respond ONLY with a valid JSON object matching the schema. Do not include markdown fences or extra commentary.';
+      'You are an expert short-form video writer and creative director. Write detailed, vivid, non-generic scripts with concrete examples and full spoken scene lines. Respond ONLY with a valid JSON object matching the schema.';
 
-    try {
-      const modelId = await this.resolveAvailableModel(baseUrl, requestedModel);
-
+    const requestOllamaJson = async (promptBody: string): Promise<{ ok: boolean; status: number; errorDetail: string; text: string }> => {
       // 1) Standard Ollama /api/generate with JSON mode
       let attempt = await this.callOllamaCompletion(baseUrl, '/api/generate', {
         model: modelId,
-        prompt: promptText,
+        prompt: promptBody,
         format: 'json',
         stream: false,
       });
@@ -661,7 +943,7 @@ export class OllamaProvider implements LLMProvider {
           model: modelId,
           messages: [
             { role: 'system', content: systemText },
-            { role: 'user', content: promptText },
+            { role: 'user', content: promptBody },
           ],
           format: 'json',
           stream: false,
@@ -670,23 +952,25 @@ export class OllamaProvider implements LLMProvider {
           attempt = chatAttempt;
         } else if (chatAttempt.status === 400) {
           // 3) Final fallback: /api/chat without `format: 'json'` for models/proxies rejecting format parameter
-          const plainChatAttempt = await this.callOllamaCompletion(baseUrl, '/api/chat', {
+          attempt = await this.callOllamaCompletion(baseUrl, '/api/chat', {
             model: modelId,
             messages: [
               { role: 'system', content: systemText },
-              { role: 'user', content: promptText },
+              { role: 'user', content: promptBody },
             ],
             stream: false,
           });
-          if (plainChatAttempt.ok) {
-            attempt = plainChatAttempt;
-          } else {
-            attempt = plainChatAttempt;
-          }
         } else {
           attempt = chatAttempt;
         }
       }
+      return attempt;
+    };
+
+    let modelId = requestedModel;
+    try {
+      modelId = await this.resolveAvailableModel(baseUrl, requestedModel);
+      const attempt = await requestOllamaJson(promptText);
 
       if (!attempt.ok) {
         if (attempt.status === 404) {
@@ -706,10 +990,62 @@ export class OllamaProvider implements LLMProvider {
       }
 
       const parsed = extractJsonFromModelText(attempt.text);
-      return validateStructuredDraftPayload(parsed, 'ollama', modelId, input.sourceMaterial?.url);
+      const baseDraft = validateStructuredDraftPayload(
+        parsed,
+        'ollama',
+        modelId,
+        input.sourceMaterial?.url,
+        input.durationSeconds,
+      );
+
+      // If a small local model returned a thin script or too few scenes/details, run one quick enrichment pass
+      const durationSec = Math.min(180, Math.max(10, Number(input.durationSeconds) || 35));
+      const targetWords = Math.max(55, Math.round(durationSec * 2.5));
+      const currentWords = countWords(baseDraft.script);
+      const needsExpansion =
+        currentWords < Math.max(45, Math.round(targetWords * 0.65)) ||
+        baseDraft.suggested_scenes.length < 4 ||
+        baseDraft.description.length < 80;
+
+      if (needsExpansion) {
+        try {
+          const expandPrompt = [
+            `Expand and enrich this short-form video JSON draft so it is deep, concrete, and full-length for a ${durationSec}-second video (~${targetWords} spoken words).`,
+            'Rules:',
+            `- Expand "script" to ${Math.round(targetWords * 0.85)}-${Math.round(targetWords * 1.15)} natural spoken words covering: strong hook, context, 3 concrete facts/examples/steps, and clear CTA.`,
+            `- Provide 5 sequential "suggested_scenes" spanning 0-${durationSec}s (e.g. 0-7s, 7-14s, ...), with full spoken sentences in "narration_line" (12-24 words each, NOT short headings) and concrete 2-5 word English "image_search_query" phrases.`,
+            '- Write a detailed 3-4 sentence "description", 5-7 "hashtags", and 3-5 practical "creative_suggestions".',
+            `Preserve exact source URLs only: ${JSON.stringify(baseDraft.cited_source_urls)}`,
+            '',
+            `Current thin draft JSON:\n${JSON.stringify(baseDraft)}`,
+          ].join('\n');
+
+          const expandAttempt = await requestOllamaJson(expandPrompt);
+          if (expandAttempt.ok) {
+            const expandedParsed = extractJsonFromModelText(expandAttempt.text);
+            const enriched = validateStructuredDraftPayload(
+              expandedParsed,
+              'ollama',
+              modelId,
+              input.sourceMaterial?.url,
+              input.durationSeconds,
+            );
+            if (
+              countWords(enriched.script) > currentWords ||
+              enriched.suggested_scenes.length > baseDraft.suggested_scenes.length
+            ) {
+              return enriched;
+            }
+          }
+        } catch {
+          // Keep valid baseDraft if enrichment fails
+        }
+      }
+
+      return baseDraft;
     } catch (err) {
       if (err instanceof ProviderError) throw err;
-      throw new ProviderError(`Ollama failure: ${redactSecrets(err)}`, 503, 'PROVIDER_OUTAGE', true);
+      throw formatOllamaNetworkError(err, baseUrl);
     }
   }
 }

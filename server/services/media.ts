@@ -216,10 +216,24 @@ export function buildSpokenNarrationScript(params: {
   const sceneNarration = (params.suggestedScenes || [])
     .map((s) => String(s.narration_line || '').trim())
     .filter(Boolean)
-    .join(' ');
-  const raw = sceneNarration.length >= 25
-    ? sceneNarration
-    : [params.hook || '', params.scriptText || ''].filter(Boolean).join(' ');
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const hookClean = String(params.hook || '').trim();
+  const scriptClean = String(params.scriptText || '').trim();
+  const combinedScript =
+    hookClean && scriptClean && !scriptClean.toLowerCase().includes(hookClean.toLowerCase().slice(0, 20))
+      ? `${hookClean} ${scriptClean}`
+      : scriptClean || hookClean;
+
+  const sceneWords = sceneNarration ? sceneNarration.split(/\s+/).filter(Boolean).length : 0;
+  const scriptWords = combinedScript ? combinedScript.split(/\s+/).filter(Boolean).length : 0;
+  // Prefer scene narration ONLY when it genuinely covers the full spoken script (not short 2-word headings)
+  const useSceneLines =
+    sceneNarration.length >= 40 &&
+    (scriptWords === 0 || (sceneNarration.length >= Math.round(combinedScript.length * 0.6) && sceneWords >= Math.round(scriptWords * 0.6)));
+
+  const raw = useSceneLines ? sceneNarration : combinedScript || sceneNarration;
   return raw
     .replace(/\[[^\]]{1,80}\]/g, ' ')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
@@ -508,14 +522,37 @@ export function extractCaptionSegments(params: {
         ? scriptLines
         : [hookClean || params.title || 'Automated short-form video.'];
 
+  const totalSceneNarrationWords = scenes.reduce(
+    (sum, s) => sum + String(s.narration_line || '').trim().split(/\s+/).filter(Boolean).length,
+    0,
+  );
+  const combinedScriptWords = combinedLines.join(' ').trim().split(/\s+/).filter(Boolean).length;
+  const scenesHaveFullNarration =
+    scenes.length > 0 &&
+    totalSceneNarrationWords >= Math.max(scenes.length * 4, Math.round(combinedScriptWords * 0.55));
+
   const chunks: Array<{ main: string; cue: string; imageSearchQuery?: string; visualMotif?: string }> =
     scenes.length > 0
-      ? scenes.map((s) => ({
-          main: escapeAssText(s.narration_line || s.visual_cue || '', 150),
-          cue: escapeAssText(s.visual_cue || '', 110),
-          imageSearchQuery: s.image_search_query,
-          visualMotif: s.visual_motif,
-        }))
+      ? scenes.map((s, idx) => {
+          let mainLine = s.narration_line || '';
+          if (!scenesHaveFullNarration && combinedLines.length > 0) {
+            const startIdx = Math.floor((idx * combinedLines.length) / scenes.length);
+            const endIdx =
+              idx === scenes.length - 1
+                ? combinedLines.length
+                : Math.floor(((idx + 1) * combinedLines.length) / scenes.length);
+            const mapped = combinedLines.slice(startIdx, Math.max(startIdx + 1, endIdx)).join(' ');
+            if (mapped.trim().length > mainLine.trim().length) {
+              mainLine = mapped;
+            }
+          }
+          return {
+            main: escapeAssText(mainLine || s.visual_cue || '', 150),
+            cue: escapeAssText(s.visual_cue || '', 110),
+            imageSearchQuery: s.image_search_query,
+            visualMotif: s.visual_motif,
+          };
+        })
       : combinedLines.slice(0, 8).map((line) => ({
           main: escapeAssText(line, 150),
           cue: '',
@@ -612,6 +649,90 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
   return header + lines.join('\n') + '\n';
 }
 
+export interface CampaignMotionPreset {
+  label: string;
+  accentHex: string;
+  transitions: string[];
+  zoomStep: number;
+}
+
+export function resolveCampaignMotionPreset(campaignStyle?: string): CampaignMotionPreset {
+  const s = String(campaignStyle || '').toLowerCase();
+  if (/news|breaking|current|update/.test(s)) {
+    return {
+      label: 'News Breakdown',
+      accentHex: '0x38bdf8',
+      transitions: ['slideleft', 'slideright', 'wipedown'],
+      zoomStep: 0.026,
+    };
+  }
+  if (/listicle|tips|top\s?\d|ranking/.test(s)) {
+    return {
+      label: 'Top Tips / Listicle',
+      accentHex: '0x34d399',
+      transitions: ['slideup', 'slideleft', 'smoothleft'],
+      zoomStep: 0.028,
+    };
+  }
+  if (/myth|fact|debate|versus|vs/.test(s)) {
+    return {
+      label: 'Myth vs Fact',
+      accentHex: '0xf59e0b',
+      transitions: ['wipeleft', 'wiperight', 'slideup'],
+      zoomStep: 0.028,
+    };
+  }
+  if (/story|narrative|documentary|cinema/.test(s)) {
+    return {
+      label: 'Storytelling',
+      accentHex: '0xf472b6',
+      transitions: ['fade', 'dissolve', 'fadeblack'],
+      zoomStep: 0.020,
+    };
+  }
+  if (/tutorial|how-to|guide|workflow/.test(s)) {
+    return {
+      label: 'Tutorial / How-To',
+      accentHex: '0x818cf8',
+      transitions: ['smoothleft', 'wipeup', 'fade'],
+      zoomStep: 0.024,
+    };
+  }
+  if (/product|tool|review|spotlight/.test(s)) {
+    return {
+      label: 'Product & Tool Spotlight',
+      accentHex: '0x60a5fa',
+      transitions: ['circleopen', 'smoothleft', 'slideleft'],
+      zoomStep: 0.026,
+    };
+  }
+  return {
+    label: 'Educational Explainer',
+    accentHex: '0x22d3ee',
+    transitions: ['smoothleft', 'fade', 'slideleft'],
+    zoomStep: 0.024,
+  };
+}
+
+function buildSceneZoompanFilter(sceneIndex: number, zoomStep: number): string {
+  const rate = zoomStep.toFixed(4);
+  const mode = sceneIndex % 4;
+  if (mode === 0) {
+    // Smooth push-in toward center
+    return `zoompan=z='min(1.14,1+${rate}*it)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=24,fps=24,format=yuv420p,setsar=1,settb=1/24`;
+  }
+  if (mode === 1) {
+    // Smooth pull-back + horizontal pan
+    return `zoompan=z='max(1.01,1.14-${rate}*it)':d=1:x='(iw-iw/zoom)*min(1,max(0,0.2+0.12*it))':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=24,fps=24,format=yuv420p,setsar=1,settb=1/24`;
+  }
+  if (mode === 2) {
+    // Gentle vertical upward tilt at 1.09x
+    return `zoompan=z='1.09':d=1:x='iw/2-(iw/zoom/2)':y='(ih-ih/zoom)*max(0.1,min(0.9,0.85-0.14*it))':s=1080x1920:fps=24,fps=24,format=yuv420p,setsar=1,settb=1/24`;
+  }
+  // Gentle horizontal sweep left -> right
+  return `zoompan=z='min(1.12,1.04+0.015*it)':d=1:x='(iw-iw/zoom)*min(0.9,max(0.1,0.85-0.14*it))':y='(ih-ih/zoom)*0.42':s=1080x1920:fps=24,fps=24,format=yuv420p,setsar=1,settb=1/24`;
+}
+
 export async function runPersistentRenderJob(
   db: Database.Database,
   params: {
@@ -622,9 +743,11 @@ export async function runPersistentRenderJob(
     assetPath?: string | null;
     durationSeconds: number;
     includeNarration?: boolean;
+    pregeneratedNarrationPath?: string;
     ttsProvider?: string;
     ttsVoice?: string;
     tone?: string;
+    campaignStyle?: string;
     subtitleStyle?: string;
     title?: string;
     hook?: string;
@@ -689,7 +812,11 @@ export async function runPersistentRenderJob(
   const activeTtsProvider =
     params.includeNarration && requestedTts === 'none' && config.geminiApiKey ? 'gemini' : requestedTts;
 
-  if (params.includeNarration && (params.scriptText || params.suggestedScenes?.length)) {
+  if (params.includeNarration && params.pregeneratedNarrationPath && fs.existsSync(params.pregeneratedNarrationPath)) {
+    narrationPath = params.pregeneratedNarrationPath;
+    audioDuration = await probeMediaDuration(narrationPath);
+    appendJobLog(`Using existing voiceover audio (${audioDuration ? `${audioDuration}s` : 'ready'}).`, 22);
+  } else if (params.includeNarration && (params.scriptText || params.suggestedScenes?.length)) {
     const spokenText = buildSpokenNarrationScript({
       hook: params.hook,
       scriptText: params.scriptText,
@@ -740,19 +867,22 @@ export async function runPersistentRenderJob(
     idx === segments.length - 1 ? { ...s, end: duration } : s,
   );
 
+  const motionPreset = resolveCampaignMotionPreset(params.campaignStyle);
+
   let sceneVisuals: RenderedSceneVisual[] = [];
   if (!resolvedInput) {
-    appendJobLog(`Sourcing & compositing ${visualSegments.length} synchronized relatable scene visual(s)...`, 25);
+    appendJobLog(`Sourcing & compositing ${visualSegments.length} ${motionPreset.label} motion scene(s)...`, 25);
     sceneVisuals = await generateSynchronizedSceneVisuals({
       workDir: sceneWorkDir,
       topic: params.topic || params.title || 'Short-form creator topic',
       title: params.title,
+      campaignStyle: params.campaignStyle,
       segments: visualSegments,
       fetchFn: params.fetchFn,
       enableExternalPhotoSearch: params.enableExternalPhotoSearch,
       onSceneProgress: (done, total, src) => {
         if (done === total) {
-          appendJobLog(`Prepared ${done}/${total} relatable scene image(s) (latest: ${src}).`, 34);
+          appendJobLog(`Prepared ${done}/${total} relatable scene visual(s) (latest: ${src}).`, 34);
         }
       },
     });
@@ -790,37 +920,71 @@ export async function runPersistentRenderJob(
   const runFfmpeg = (encoder: 'h264_nvenc' | 'libx264'): Promise<void> =>
     new Promise((resolve, reject) => {
       const subtitleFilter = burnSubtitles ? `ass=${safeAssFilterPath},` : '';
-      const progressDrawbox = `drawbox=x=0:y=1904:w=iw*(t/${duration}):h=16:color=0x38bdf8@0.95:t=fill`;
+      const progressDrawbox = `drawbox=x=0:y=1904:w=iw*(t/${duration}):h=16:color=${motionPreset.accentHex}@0.95:t=fill`;
 
       const inputArgs: string[] = [];
-      let filterComplex = '';
+      const filterParts: string[] = [];
       let audioInputIndex = 1;
 
       if (resolvedInput) {
         inputArgs.push('-stream_loop', '-1', '-i', resolvedInput);
         audioInputIndex = 1;
-        filterComplex = `[0:v]scale=1080:1920:force_original_aspect_ratio=increase:flags=bilinear,crop=1080:1920,fps=24,eq=brightness=-0.08:contrast=1.05,${subtitleFilter}${progressDrawbox}[vout]`;
+        filterParts.push(
+          `[0:v]scale=1080:1920:force_original_aspect_ratio=increase:flags=bilinear,crop=1080:1920,fps=24,eq=brightness=-0.06:contrast=1.06[basev]`,
+        );
       } else {
+        const minSegDur = sceneVisuals.reduce((min, sv, idx) => {
+          const isLast = idx === sceneVisuals.length - 1;
+          const d = Math.max(0.6, (isLast ? duration : sv.end) - sv.start);
+          return Math.min(min, d);
+        }, duration);
+        const fadeDur =
+          sceneVisuals.length > 1 && minSegDur >= 1.25
+            ? Math.min(0.35, Math.floor(minSegDur * 0.25 * 20) / 20)
+            : 0;
+
         sceneVisuals.forEach((sv, idx) => {
           const isLast = idx === sceneVisuals.length - 1;
-          const segDur = Math.max(0.6, (isLast ? duration : sv.end) - sv.start);
-          inputArgs.push('-loop', '1', '-framerate', '24', '-t', segDur.toFixed(2), '-i', sv.imagePath);
+          const rawSegDur = Math.max(0.6, (isLast ? duration : sv.end) - sv.start);
+          const inputDur = !isLast && fadeDur > 0 ? rawSegDur + fadeDur : rawSegDur;
+          inputArgs.push('-loop', '1', '-framerate', '24', '-t', inputDur.toFixed(3), '-i', sv.imagePath);
+          filterParts.push(`[${idx}:v]${buildSceneZoompanFilter(idx, motionPreset.zoomStep)}[v${idx}]`);
         });
         audioInputIndex = sceneVisuals.length;
 
-        const streamLabels = sceneVisuals.map((_, i) => `[v${i}]`).join('');
-        const prepFilters = sceneVisuals.map((_, i) => `[${i}:v]setsar=1[v${i}]`).join(';');
-        const concatNode = sceneVisuals.length > 1
-          ? `${streamLabels}concat=n=${sceneVisuals.length}:v=1:a=0[bg];`
-          : `[v0]null[bg];`;
-        filterComplex = `${prepFilters};${concatNode}[bg]${subtitleFilter}${progressDrawbox}[vout]`;
+        if (sceneVisuals.length === 1) {
+          filterParts.push('[v0]null[basev]');
+        } else if (fadeDur >= 0.15) {
+          let prevNode = '[v0]';
+          for (let i = 0; i < sceneVisuals.length - 1; i++) {
+            const transition = motionPreset.transitions[i % motionPreset.transitions.length] || 'fade';
+            const offset = Math.max(0.1, sceneVisuals[i + 1].start).toFixed(3);
+            const isLastPair = i === sceneVisuals.length - 2;
+            const outNode = isLastPair ? '[basev]' : `[xf${i}]`;
+            filterParts.push(
+              `${prevNode}[v${i + 1}]xfade=transition=${transition}:duration=${fadeDur.toFixed(3)}:offset=${offset},fps=24,settb=1/24${outNode}`,
+            );
+            prevNode = outNode;
+          }
+        } else {
+          const streamLabels = sceneVisuals.map((_, i) => `[v${i}]`).join('');
+          filterParts.push(`${streamLabels}concat=n=${sceneVisuals.length}:v=1:a=0,fps=24,settb=1/24[basev]`);
+        }
       }
 
       if (narrationPath) {
         inputArgs.push('-i', narrationPath);
+        filterParts.push(`[${audioInputIndex}:a:0]volume=1.35,apad,asplit=2[aout][awave]`);
+        filterParts.push(
+          `[awave]showwaves=s=920x70:mode=cline:rate=24:colors=${motionPreset.accentHex}@0.90:scale=sqrt[waves]`,
+        );
+        filterParts.push(`[basev][waves]overlay=(W-w)/2:1675:shortest=1,${subtitleFilter}${progressDrawbox}[vout]`);
       } else {
         inputArgs.push('-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo');
+        filterParts.push(`[basev]${subtitleFilter}${progressDrawbox}[vout]`);
       }
+
+      const filterComplex = filterParts.join(';');
 
       const args = [
         '-y',
@@ -833,10 +997,9 @@ export async function runPersistentRenderJob(
         '-map',
         '[vout]',
         '-map',
-        `${audioInputIndex}:a:0`,
+        narrationPath ? '[aout]' : `${audioInputIndex}:a:0`,
         '-t',
         String(duration),
-        ...(narrationPath ? ['-af', 'volume=1.35,apad'] : []),
         '-c:v',
         encoder,
         ...(encoder === 'libx264'

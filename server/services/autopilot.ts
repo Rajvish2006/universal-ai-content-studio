@@ -24,6 +24,7 @@ export interface PlanMonthInput {
   autoResearch: boolean;
   autoRender: boolean;
   includeNarration: boolean;
+  autoPublish?: boolean;
   provider?: 'gemini' | 'ollama';
   model?: string;
 }
@@ -44,6 +45,7 @@ export interface CreateBatchFromTrendsInput {
   subtitleStyle?: string;
   autoRender: boolean;
   includeNarration: boolean;
+  autoPublish?: boolean;
   provider?: 'gemini' | 'ollama';
   model?: string;
 }
@@ -227,6 +229,8 @@ export async function planChannelMonth(
         posts_per_day: number;
         preferred_feed_url: string;
         subtitle_style?: string;
+        automation_mode?: string;
+        agent_auto_approve?: number;
       }
     | undefined;
 
@@ -299,13 +303,15 @@ export async function planChannelMonth(
     angle: (input.angle || contentBrief || '').trim().slice(0, 300),
   });
 
+  const autoPublish = input.autoPublish ?? (channel.automation_mode === 'auto' && Boolean(channel.agent_auto_approve));
+
   const insertProject = db.prepare(`
     INSERT INTO content_projects (
       owner_uid, channel_id, trend_id, title, hook, topic, language, duration_seconds, tone,
       script, description, hashtags_json, provider_name, model_id,
-      approval_status, status, batch_id, scheduled_publish_at, auto_render, include_narration,
+      approval_status, status, batch_id, scheduled_publish_at, auto_render, include_narration, auto_publish,
       subtitle_style, wave_index, generate_at, production_brief_json, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, '', '', '[]', ?, ?, 'pending_review', 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, '', '', '[]', ?, ?, 'pending_review', 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   const insertJob = db.prepare(`
@@ -339,6 +345,7 @@ export async function planChannelMonth(
         slot.slotIso,
         input.autoRender ? 1 : 0,
         input.includeNarration ? 1 : 0,
+        autoPublish ? 1 : 0,
         subtitleStyle,
         slot.waveIndex,
         slot.generateAt,
@@ -419,6 +426,8 @@ export async function createRollingBatchFromTrends(
         publish_window_end: string;
         posts_per_day: number;
         subtitle_style?: string;
+        automation_mode?: string;
+        agent_auto_approve?: number;
       }
     | undefined;
   if (!channel) {
@@ -463,13 +472,15 @@ export async function createRollingBatchFromTrends(
     angle: (input.angle || '').trim().slice(0, 300),
   });
 
+  const autoPublishFromTrends = input.autoPublish ?? (channel.automation_mode === 'auto' && Boolean(channel.agent_auto_approve));
+
   const insertProject = db.prepare(`
     INSERT INTO content_projects (
       owner_uid, channel_id, trend_id, title, hook, topic, language, duration_seconds, tone,
       script, description, hashtags_json, provider_name, model_id,
-      approval_status, status, batch_id, scheduled_publish_at, auto_render, include_narration,
+      approval_status, status, batch_id, scheduled_publish_at, auto_render, include_narration, auto_publish,
       subtitle_style, wave_index, generate_at, production_brief_json, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, '', '', '[]', ?, ?, 'pending_review', 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, '', '', '[]', ?, ?, 'pending_review', 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   const insertJob = db.prepare(`
@@ -505,6 +516,7 @@ export async function createRollingBatchFromTrends(
         slot.slotIso,
         input.autoRender ? 1 : 0,
         input.includeNarration ? 1 : 0,
+        autoPublishFromTrends ? 1 : 0,
         subtitleStyle,
         slot.waveIndex,
         slot.generateAt,

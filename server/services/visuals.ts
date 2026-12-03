@@ -139,7 +139,7 @@ async function downloadPhotoBuffer(
 
 async function searchOpenversePhotos(query: string, fetchFn: typeof fetch): Promise<PhotoCandidate[]> {
   const endpoint = `https://api.openverse.org/v1/images/?q=${encodeURIComponent(query)}&page_size=6&mature=false`;
-  const data = (await fetchJsonWithTimeout(endpoint, fetchFn, 5000)) as {
+  const data = (await fetchJsonWithTimeout(endpoint, fetchFn, 3500)) as {
     results?: Array<{ url?: string; thumbnail?: string; title?: string; width?: number; height?: number; filetype?: string }>;
   } | null;
   if (!data?.results) return [];
@@ -162,7 +162,7 @@ async function searchOpenversePhotos(query: string, fetchFn: typeof fetch): Prom
 
 async function searchWikimediaPhotos(query: string, fetchFn: typeof fetch): Promise<PhotoCandidate[]> {
   const endpoint = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(query)}&gsrlimit=6&prop=imageinfo&iiprop=url|mime|size&iiurlwidth=1280&format=json`;
-  const data = (await fetchJsonWithTimeout(endpoint, fetchFn, 5000)) as {
+  const data = (await fetchJsonWithTimeout(endpoint, fetchFn, 3500)) as {
     query?: {
       pages?: Record<string, {
         title?: string;
@@ -309,7 +309,7 @@ async function generateFreeGeminiSceneArtElements(
 
     const res = await Promise.race([
       ai.models.generateContent({
-        model: config.geminiAgentModel || 'gemini-4-hydrogen',
+        model: config.geminiModel || config.geminiAgentModel || 'gemini-2.5-flash',
         contents: prompt,
         config: {
           responseMimeType: 'application/json',
@@ -333,7 +333,7 @@ async function generateFreeGeminiSceneArtElements(
           },
         },
       }),
-      new Promise<never>((_, rej) => setTimeout(() => rej(new Error('Gemini SVG scene timeout')), 12000)),
+      new Promise<never>((_, rej) => setTimeout(() => rej(new Error('Gemini SVG scene timeout')), 6500)),
     ]);
     const parsed = JSON.parse((res.text || '{}').trim()) as {
       scenes?: Array<{ index?: number; hex_accent?: string; clean_svg_elements?: string }>;
@@ -358,65 +358,100 @@ async function generateFreeGeminiSceneArtElements(
   return out;
 }
 
+interface CampaignVisualPreset {
+  bgTop: string;
+  bgBottom: string;
+  accent: string;
+  accentSoft: string;
+  vignetteStrength: number;
+}
+
+export function detectCampaignVisualPreset(campaignStyle?: string, sceneIndex = 0): CampaignVisualPreset {
+  const s = String(campaignStyle || '').toLowerCase();
+  if (/news|breaking|current|update/.test(s)) {
+    return { bgTop: '#060c1a', bgBottom: '#0f172a', accent: '#38bdf8', accentSoft: '#f43f5e', vignetteStrength: 0.78 };
+  }
+  if (/listicle|tips|top\s?\d|ranking/.test(s)) {
+    return { bgTop: '#041411', bgBottom: '#064e3b', accent: '#34d399', accentSoft: '#fbbf24', vignetteStrength: 0.72 };
+  }
+  if (/myth|fact|debate|versus|vs/.test(s)) {
+    return { bgTop: '#160d05', bgBottom: '#451a03', accent: '#f59e0b', accentSoft: '#22d3ee', vignetteStrength: 0.75 };
+  }
+  if (/story|narrative|documentary|cinema/.test(s)) {
+    return { bgTop: '#13081a', bgBottom: '#3b0764', accent: '#f472b6', accentSoft: '#fb923c', vignetteStrength: 0.80 };
+  }
+  if (/tutorial|how-to|guide|workflow/.test(s)) {
+    return { bgTop: '#0b0d1f', bgBottom: '#312e81', accent: '#818cf8', accentSoft: '#2dd4bf', vignetteStrength: 0.74 };
+  }
+  if (/product|tool|review|spotlight/.test(s)) {
+    return { bgTop: '#070b18', bgBottom: '#1e1b4b', accent: '#60a5fa', accentSoft: '#a78bfa', vignetteStrength: 0.72 };
+  }
+  const rotating = SCENE_PALETTES[sceneIndex % SCENE_PALETTES.length];
+  return {
+    bgTop: rotating.bgTop,
+    bgBottom: rotating.bgBottom,
+    accent: rotating.accent,
+    accentSoft: rotating.accentSoft,
+    vignetteStrength: 0.75,
+  };
+}
+
 function buildSceneSvgFrame(params: {
   segment: SceneTimingSegment;
   totalSegments: number;
   query: string;
-  label: string;
+  campaignStyle?: string;
   photoDataUri?: string;
   customSvgElements?: string;
   customAccent?: string;
 }): string {
-  const theme = detectMotifTheme(params.query, params.segment.index);
-  const accent = params.customAccent || theme.accent;
-  const accentSoft = theme.accentSoft;
+  const topicTheme = detectMotifTheme(params.query, params.segment.index);
+  const campaignPreset = detectCampaignVisualPreset(params.campaignStyle, params.segment.index);
+  const bgTop = params.campaignStyle ? campaignPreset.bgTop : topicTheme.bgTop;
+  const bgBottom = params.campaignStyle ? campaignPreset.bgBottom : topicTheme.bgBottom;
+  const accent = params.customAccent || (params.campaignStyle ? campaignPreset.accent : topicTheme.accent);
+  const accentSoft = params.campaignStyle ? campaignPreset.accentSoft : topicTheme.accentSoft;
   const gradId = `g_${params.segment.index}`;
   const scrimId = `s_${params.segment.index}`;
-  const safeLabel = escapeXml(params.label.toUpperCase().slice(0, 34));
-  const sceneCounter = `SCENE ${String(params.segment.index + 1).padStart(2, '0')} / ${String(params.totalSegments).padStart(2, '0')}`;
+  const glowId = `glow_${params.segment.index}`;
 
+  // Pure edge-to-edge full-bleed artwork (no static bordered picture frames or frozen scene text)
+  // so FFmpeg zoompan + xfade creates genuine smooth motion video choreography.
   const backgroundLayer = params.photoDataUri
     ? `
-      <rect width="1080" height="1920" fill="${theme.bgTop}" />
-      <image href="${params.photoDataUri}" x="0" y="0" width="1080" height="1920" preserveAspectRatio="xMidYMid slice" opacity="0.32" />
-      <rect x="64" y="290" width="952" height="920" rx="44" fill="#050811" opacity="0.55" />
-      <clipPath id="cardClip_${params.segment.index}">
-        <rect x="76" y="302" width="928" height="896" rx="36" />
-      </clipPath>
-      <image href="${params.photoDataUri}" x="76" y="302" width="928" height="896" preserveAspectRatio="xMidYMid slice" clip-path="url(#cardClip_${params.segment.index})" />
-      <rect x="76" y="302" width="928" height="896" rx="36" fill="none" stroke="${accent}" stroke-width="4" stroke-opacity="0.72" />
+      <rect width="1080" height="1920" fill="${bgTop}" />
+      <image href="${params.photoDataUri}" x="0" y="0" width="1080" height="1920" preserveAspectRatio="xMidYMid slice" />
+      <rect width="1080" height="1920" fill="url(#${glowId})" opacity="0.34" />
       <rect width="1080" height="1920" fill="url(#${scrimId})" />
     `
     : `
       <rect width="1080" height="1920" fill="url(#${gradId})" />
-      <circle cx="880" cy="360" r="320" fill="${accent}" fill-opacity="0.11" />
-      <circle cx="190" cy="1460" r="360" fill="${accentSoft}" fill-opacity="0.10" />
-      <rect x="76" y="290" width="928" height="900" rx="42" fill="#060913" fill-opacity="0.46" stroke="${accent}" stroke-opacity="0.45" stroke-width="3" />
-      ${params.customSvgElements || buildTopicVectorShapes(theme.motif, accent, accentSoft, params.segment.index)}
+      <circle cx="860" cy="340" r="420" fill="${accent}" fill-opacity="0.16" />
+      <circle cx="200" cy="1480" r="440" fill="${accentSoft}" fill-opacity="0.14" />
+      <circle cx="540" cy="860" r="340" fill="${accent}" fill-opacity="0.09" />
+      ${params.customSvgElements || buildTopicVectorShapes(topicTheme.motif, accent, accentSoft, params.segment.index)}
       <rect width="1080" height="1920" fill="url(#${scrimId})" />
     `;
 
   return `<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1920" viewBox="0 0 1080 1920">
     <defs>
       <linearGradient id="${gradId}" x1="0" y1="0" x2="1" y2="1">
-        <stop offset="0%" stop-color="${theme.bgTop}" />
-        <stop offset="100%" stop-color="${theme.bgBottom}" />
+        <stop offset="0%" stop-color="${bgTop}" />
+        <stop offset="55%" stop-color="${bgBottom}" />
+        <stop offset="100%" stop-color="#04060d" />
       </linearGradient>
+      <radialGradient id="${glowId}" cx="50%" cy="42%" r="70%">
+        <stop offset="0%" stop-color="${accent}" stop-opacity="0.10" />
+        <stop offset="100%" stop-color="${bgTop}" stop-opacity="0.85" />
+      </radialGradient>
       <linearGradient id="${scrimId}" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stop-color="#04060d" stop-opacity="0.82" />
-        <stop offset="22%" stop-color="#04060d" stop-opacity="0.15" />
-        <stop offset="68%" stop-color="#04060d" stop-opacity="0.22" />
-        <stop offset="100%" stop-color="#04060d" stop-opacity="0.88" />
+        <stop offset="0%" stop-color="#04060d" stop-opacity="${campaignPreset.vignetteStrength}" />
+        <stop offset="20%" stop-color="#04060d" stop-opacity="0.16" />
+        <stop offset="68%" stop-color="#04060d" stop-opacity="0.18" />
+        <stop offset="100%" stop-color="#04060d" stop-opacity="0.90" />
       </linearGradient>
     </defs>
     ${backgroundLayer}
-    <g transform="translate(80, 1245)">
-      <rect x="0" y="0" width="460" height="54" rx="27" fill="#0b1220" fill-opacity="0.88" stroke="${accent}" stroke-opacity="0.7" stroke-width="2" />
-      <circle cx="30" cy="27" r="8" fill="${accent}" />
-      <text x="52" y="34" font-family="DejaVu Sans, Noto Sans, Arial, sans-serif" font-size="22" font-weight="700" fill="#e2e8f0" letter-spacing="1.2">${escapeXml(sceneCounter)}</text>
-      <rect x="0" y="68" width="120" height="6" rx="3" fill="${accent}" />
-      <text x="138" y="76" font-family="DejaVu Sans, Noto Sans, Arial, sans-serif" font-size="22" font-weight="600" fill="${accentSoft}">${safeLabel}</text>
-    </g>
   </svg>`;
 }
 
@@ -424,6 +459,7 @@ export async function generateSynchronizedSceneVisuals(params: {
   workDir: string;
   topic: string;
   title?: string;
+  campaignStyle?: string;
   segments: SceneTimingSegment[];
   fetchFn?: typeof fetch;
   enableExternalPhotoSearch?: boolean;
@@ -445,14 +481,15 @@ export async function generateSynchronizedSceneVisuals(params: {
       segments.map(async (seg) => {
         const q = buildSceneSearchQuery(seg, params.topic);
         const label = (seg.visualMotif || q).slice(0, 34);
-        const candidates = [
-          ...(await searchOpenversePhotos(q, fetchFn)),
-          ...(await searchWikimediaPhotos(q, fetchFn)),
-        ];
+        const [openverseCands, wikiCands] = await Promise.all([
+          searchOpenversePhotos(q, fetchFn),
+          searchWikimediaPhotos(q, fetchFn),
+        ]);
+        const candidates = [...openverseCands, ...wikiCands];
         for (const cand of candidates) {
           if (usedUrls.has(cand.url)) continue;
           usedUrls.add(cand.url);
-          const downloaded = await downloadPhotoBuffer(cand.url, fetchFn);
+          const downloaded = await downloadPhotoBuffer(cand.url, fetchFn, 4500);
           if (downloaded) {
             photoMap.set(seg.index, {
               dataUri: `data:${downloaded.mime};base64,${downloaded.buffer.toString('base64')}`,
@@ -490,7 +527,7 @@ export async function generateSynchronizedSceneVisuals(params: {
       segment: seg,
       totalSegments: segments.length,
       query: q,
-      label,
+      campaignStyle: params.campaignStyle,
       photoDataUri: photo?.dataUri,
       customSvgElements: aiArt?.svgSnippet,
       customAccent: aiArt?.palette,

@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity,
   AlertTriangle,
   ArrowUpRight,
   BarChart3,
@@ -35,7 +34,14 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { api, fetchAuthenticatedBlobUrl, getFreshIdToken, setSessionExpiredHandler } from '../lib/api';
+import {
+  api,
+  fetchAuthenticatedBlobUrl,
+  getCustomAuthToken,
+  getFreshIdToken,
+  setCustomAuthToken,
+  setSessionExpiredHandler,
+} from '../lib/api';
 import {
   auth,
   defaultStorageBucket,
@@ -44,6 +50,7 @@ import {
   deleteFromDefaultBucket,
   fetchWorkspaceFromFirestore,
   mapFirebaseAuthError,
+  purgeUserCreationsFromFirestore,
   purgeUserWorkspaceFromFirestore,
   reloadFirebaseUser,
   resendVerificationEmail,
@@ -165,25 +172,37 @@ export default function StudioApp() {
 
 function StudioRoot() {
   const [firebaseUser, setFirebaseUser] = useState(null);
+  const [customSession, setCustomSession] = useState(null);
   const [verifiedMe, setVerifiedMe] = useState(null);
+  const [sessionInfo, setSessionInfo] = useState(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [sessionBanner, setSessionBanner] = useState('');
 
   async function verifySessionWithBackend() {
-    if (!auth.currentUser) {
+    const hasCustom = Boolean(getCustomAuthToken());
+    if (!auth.currentUser && !hasCustom) {
       setVerifiedMe(null);
-      return;
+      setSessionInfo(null);
+      return null;
     }
     try {
-      const me = await api('/auth/me');
+      const [me, sess] = await Promise.all([api('/auth/me'), api('/auth/session')]);
       setVerifiedMe(me);
+      setSessionInfo(sess);
       setSessionBanner('');
-      if (auth.currentUser?.emailVerified) {
+      if (!hasCustom && auth.currentUser?.emailVerified) {
         await syncUserProfile(auth.currentUser).catch(() => {});
       }
+      return sess;
     } catch (err) {
       setVerifiedMe(null);
+      setSessionInfo(null);
+      if (hasCustom) {
+        setCustomAuthToken(null);
+        setCustomSession(null);
+      }
       setSessionBanner(err.message);
+      return null;
     }
   }
 
@@ -191,21 +210,37 @@ function StudioRoot() {
     setSessionExpiredHandler((msg) => {
       setSessionBanner(msg);
       setVerifiedMe(null);
+      setSessionInfo(null);
+      setCustomAuthToken(null);
+      setCustomSession(null);
     });
     const unsub = subscribeAuth(async (user) => {
       setFirebaseUser(user);
       if (user) {
+        setCustomAuthToken(null);
+        setCustomSession(null);
         await verifySessionWithBackend();
-      } else {
+      } else if (!getCustomAuthToken()) {
         setVerifiedMe(null);
+        setSessionInfo(null);
       }
       setAuthLoading(false);
     });
     return () => unsub();
   }, []);
 
+  async function handleCustomSignedIn(loginResult) {
+    setCustomAuthToken(loginResult.token);
+    setCustomSession(loginResult.user);
+    setSessionBanner('');
+    await verifySessionWithBackend();
+  }
+
   async function handleLogout() {
+    setCustomAuthToken(null);
+    setCustomSession(null);
     setVerifiedMe(null);
+    setSessionInfo(null);
     setSessionBanner('');
     await signOutFirebase().catch(() => {});
   }
@@ -220,14 +255,44 @@ function StudioRoot() {
     );
   }
 
-  if (!firebaseUser) {
-    return <AuthScreen sessionBanner={sessionBanner} onSignedIn={verifySessionWithBackend} />;
+  const activeUser = customSession
+    ? {
+        uid: customSession.uid,
+        email: customSession.email,
+        displayName: sessionInfo?.name || customSession.name || customSession.email,
+        emailVerified: true,
+        isAdmin: Boolean(sessionInfo?.is_admin ?? customSession.is_admin),
+        role: sessionInfo?.role || customSession.role || 'user',
+        authType: customSession.auth_type || 'client_password',
+        company: sessionInfo?.company || customSession.company || '',
+      }
+    : firebaseUser
+      ? {
+          uid: firebaseUser.uid,
+          email: firebaseUser.email,
+          displayName: sessionInfo?.name || firebaseUser.displayName || firebaseUser.email,
+          emailVerified: Boolean(verifiedMe?.email_verified ?? firebaseUser.emailVerified),
+          isAdmin: Boolean(sessionInfo?.is_admin),
+          role: sessionInfo?.role || 'user',
+          authType: 'firebase',
+          company: sessionInfo?.company || '',
+        }
+      : null;
+
+  if (!activeUser) {
+    return (
+      <AuthScreen
+        sessionBanner={sessionBanner}
+        onSignedIn={verifySessionWithBackend}
+        onCustomSignedIn={handleCustomSignedIn}
+      />
+    );
   }
 
   return (
     <StudioWorkspace
-      key={firebaseUser.uid}
-      firebaseUser={firebaseUser}
+      key={`${activeUser.uid}:${activeUser.authType}`}
+      firebaseUser={activeUser}
       verifiedMe={verifiedMe}
       sessionBanner={sessionBanner}
       onRefreshAuth={verifySessionWithBackend}
@@ -236,8 +301,8 @@ function StudioRoot() {
   );
 }
 
-function AuthScreen({ sessionBanner, onSignedIn }) {
-  const [mode, setMode] = useState('login');
+function AuthScreen({ sessionBanner, onSignedIn, onCustomSignedIn }) {
+  const [mode, setMode] = useState('login'); // 'login' | 'signup' | 'reset'
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -249,6 +314,15 @@ function AuthScreen({ sessionBanner, onSignedIn }) {
 
   const pwRules = checkPasswordRules(password);
   const passwordValid = pwRules.length && pwRules.upper && pwRules.lower && pwRules.number;
+
+  function switchMode(nextMode) {
+    setMode(nextMode);
+    setError('');
+    setInfo('');
+    setTouched({});
+    setPassword('');
+    setConfirmPassword('');
+  }
 
   const errors = {};
   if (mode === 'signup' && name.trim().length < 2) {
@@ -282,6 +356,23 @@ function AuthScreen({ sessionBanner, onSignedIn }) {
         await sendPasswordReset(email);
         setInfo('Password reset link sent to your email.');
       } else {
+        // 1. Check studio email/password login first if provisioned
+        const clientRes = await fetch('/api/auth/client-login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: email.trim().toLowerCase(), password }),
+        });
+        if (clientRes.ok) {
+          const data = await clientRes.json();
+          await onCustomSignedIn(data);
+          return;
+        }
+        if (clientRes.status === 403) {
+          const errBody = await clientRes.json().catch(() => ({}));
+          setError(errBody.detail || 'This account is currently disabled.');
+          return;
+        }
+        // 2. Fall back to Firebase email/password login
         await signInWithEmail(email, password);
         await onSignedIn();
       }
@@ -325,38 +416,23 @@ function AuthScreen({ sessionBanner, onSignedIn }) {
           <button
             type="button"
             className={`auth-tab ${mode === 'login' ? 'active' : ''}`}
-            onClick={() => {
-              setMode('login');
-              setError('');
-              setInfo('');
-              setTouched({});
-            }}
+            onClick={() => switchMode('login')}
           >
             Sign In
           </button>
           <button
             type="button"
             className={`auth-tab ${mode === 'signup' ? 'active' : ''}`}
-            onClick={() => {
-              setMode('signup');
-              setError('');
-              setInfo('');
-              setTouched({});
-            }}
+            onClick={() => switchMode('signup')}
           >
             Sign Up
           </button>
           <button
             type="button"
             className={`auth-tab ${mode === 'reset' ? 'active' : ''}`}
-            onClick={() => {
-              setMode('reset');
-              setError('');
-              setInfo('');
-              setTouched({});
-            }}
+            onClick={() => switchMode('reset')}
           >
-            Reset Password
+            Reset
           </button>
         </div>
 
@@ -424,28 +500,29 @@ function AuthScreen({ sessionBanner, onSignedIn }) {
           )}
 
           {mode === 'signup' && (
-            <>
-              <div className="pw-rules">
-                <span className={pwRules.length ? 'ok' : ''}>8+ characters</span>
-                <span className={pwRules.upper ? 'ok' : ''}>1 uppercase (A-Z)</span>
-                <span className={pwRules.lower ? 'ok' : ''}>1 lowercase (a-z)</span>
-                <span className={pwRules.number ? 'ok' : ''}>1 number (0-9)</span>
-              </div>
-              <label className="auth-field">
-                Confirm password
-                <input
-                  type="password"
-                  value={confirmPassword}
-                  className={touched.confirmPassword && errors.confirmPassword ? 'invalid' : ''}
-                  onBlur={() => setTouched((t) => ({ ...t, confirmPassword: true }))}
-                  onChange={(e) => setConfirmPassword(e.target.value)}
-                  placeholder="Re-enter password"
-                />
-                {touched.confirmPassword && errors.confirmPassword && (
-                  <span className="field-error">{errors.confirmPassword}</span>
-                )}
-              </label>
-            </>
+            <div className="pw-rules">
+              <span className={pwRules.length ? 'ok' : ''}>8+ characters</span>
+              <span className={pwRules.upper ? 'ok' : ''}>1 uppercase (A-Z)</span>
+              <span className={pwRules.lower ? 'ok' : ''}>1 lowercase (a-z)</span>
+              <span className={pwRules.number ? 'ok' : ''}>1 number (0-9)</span>
+            </div>
+          )}
+
+          {mode === 'signup' && (
+            <label className="auth-field">
+              Confirm password
+              <input
+                type="password"
+                value={confirmPassword}
+                className={touched.confirmPassword && errors.confirmPassword ? 'invalid' : ''}
+                onBlur={() => setTouched((t) => ({ ...t, confirmPassword: true }))}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                placeholder="Re-enter password"
+              />
+              {touched.confirmPassword && errors.confirmPassword && (
+                <span className="field-error">{errors.confirmPassword}</span>
+              )}
+            </label>
           )}
 
           <button className="button primary wide" disabled={busy}>
@@ -463,14 +540,13 @@ function AuthScreen({ sessionBanner, onSignedIn }) {
         </form>
 
         <div className="auth-divider">OR</div>
-
         <button type="button" className="google-btn" disabled={busy} onClick={handleGoogle}>
           <ShieldCheck size={16} color="#1d4ed8" />
           Continue with Google
         </button>
 
         <p className="auth-note">
-          Your YouTube and Instagram channels connect separately inside Channels &amp; Insights.
+          Sign in with email and password or Google to manage your channels, AI campaigns, and videos.
         </p>
       </div>
     </div>
@@ -512,6 +588,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
   const autoStagedIdsRef = useRef(new Set());
 
   const emailVerified = Boolean(verifiedMe?.email_verified ?? firebaseUser?.emailVerified);
+  const isFirebaseSession = firebaseUser?.authType === 'firebase';
 
   function formatCloudErrorMessage(err) {
     const raw = err?.message || String(err || 'Cloud sync failed');
@@ -528,6 +605,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
     const uid = firebaseUser?.uid;
     if (
       !uid ||
+      !isFirebaseSession ||
       !auth.currentUser?.emailVerified ||
       cloudHydratedUidRef.current !== uid ||
       syncInFlightRef.current
@@ -548,7 +626,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
 
   async function backgroundStageReadyDrafts(currentDrafts) {
     const uid = firebaseUser?.uid;
-    if (!uid || !auth.currentUser?.emailVerified || !defaultStorageBucket) return;
+    if (!uid || !isFirebaseSession || !auth.currentUser?.emailVerified || !defaultStorageBucket) return;
     for (const d of currentDrafts) {
       if (d.status !== 'ready' || !d.rendered_url || d.staged_video_url || autoStagedIdsRef.current.has(d.id)) {
         continue;
@@ -642,12 +720,30 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
 
   useEffect(() => {
     const uid = firebaseUser?.uid;
-    if (!uid || !emailVerified || !auth.currentUser?.emailVerified) return;
+    if (!uid || !isFirebaseSession || !emailVerified || !auth.currentUser?.emailVerified) return;
     if (cloudHydratedUidRef.current === uid) return;
 
     let cancelled = false;
     (async () => {
       try {
+        const serverSettings = await api('/settings').catch(() => null);
+        if (cancelled) return;
+
+        if (serverSettings?.cloud_purge_pending) {
+          await purgeUserCreationsFromFirestore(uid);
+          if (cancelled) return;
+          syncStateRef.current = { knownDocs: new Map(), hashes: new Map() };
+          autoStagedIdsRef.current.clear();
+          await api('/workspace/confirm-cloud-reset', { method: 'POST' });
+          if (cancelled) return;
+          cloudHydratedUidRef.current = uid;
+          lastBgSyncAtRef.current = Date.now();
+          await load();
+          if (cancelled) return;
+          showToast('All previous creations cleared — ready to build your fresh channel!');
+          return;
+        }
+
         const cloud = await fetchWorkspaceFromFirestore(uid);
         if (cancelled) return;
         syncStateRef.current = { knownDocs: cloud.knownDocs, hashes: new Map() };
@@ -771,6 +867,40 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
     }
   }
 
+  async function handleResetWorkspaceCreations(includeChannels = true) {
+    setBusy(true);
+    setError('');
+    try {
+      const res = await api('/workspace/reset', {
+        method: 'POST',
+        body: JSON.stringify({ include_channels: Boolean(includeChannels) }),
+      });
+      if (isFirebaseSession && auth.currentUser?.emailVerified && firebaseUser?.uid) {
+        await purgeUserCreationsFromFirestore(firebaseUser.uid);
+        syncStateRef.current = { knownDocs: new Map(), hashes: new Map() };
+        autoStagedIdsRef.current.clear();
+        await api('/workspace/confirm-cloud-reset', { method: 'POST' });
+      }
+      setFocusedBatchId('');
+      setFocusedDraftId('');
+      setPreselectedTrend(null);
+      await load();
+      showToast(
+        `Cleared ${res.deleted_drafts} video(s)${includeChannels ? ` and ${res.deleted_channels} channel(s)` : ''}. Ready to build a fresh channel!`,
+      );
+      if (includeChannels) {
+        setChannelsTab('channels');
+        setPage('Channels & Insights');
+      }
+      return res;
+    } catch (e) {
+      setError(formatCloudErrorMessage(e));
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const readyVideoCount = useMemo(
     () => drafts.filter((d) => (d.rendered_url || d.staged_video_url) && d.status !== 'canceled').length,
     [drafts],
@@ -789,11 +919,11 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
   ];
 
   const pageDescriptions = {
-    Campaigns: 'See every video campaign clearly from idea to script, video & captions, and ready to publish.',
+    Campaigns: 'See every video campaign clearly from idea to script, dynamic video & captions, and ready to publish.',
     'Live AI Manager': 'Talk or type live to your AI manager to plan videos, check real analytics, and publish.',
     'Channels & Insights': 'Connect your YouTube or Instagram channels and discover trending stories for your audience.',
     'Video Studio & Upload': 'Create new videos, review scripts & captions, preview MP4s, and upload to your channels.',
-    'Account & Settings': 'Manage publishing safety, voiceover speaker, free AI model preferences, and your account.',
+    'Account & Settings': 'Manage publishing safety, voiceover speaker, free AI model preferences, workspace reset, and your account.',
   };
 
   const avatarLetter = (firebaseUser?.displayName || firebaseUser?.email || 'U').charAt(0).toUpperCase();
@@ -904,7 +1034,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
         </header>
 
         <div className="page-content">
-          {!emailVerified && (
+          {isFirebaseSession && !emailVerified && (
             <div className="callout" style={{ marginBottom: 16, justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap' }}>
               <span>
                 Please verify your email address ({firebaseUser.email}) to keep your workspace backed up safely.
@@ -970,6 +1100,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
               drafts={drafts}
               dashboard={dashboard}
               published={published}
+              settings={settings}
               focusedBatchId={focusedBatchId}
               act={act}
               busy={busy}
@@ -982,6 +1113,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
               }}
               onTalkToAi={(promptText) => navigateToAiManager(promptText || '')}
               onReviewAndUpload={(draftId) => navigateToUploadDraft(draftId)}
+              onResetCreations={handleResetWorkspaceCreations}
             />
           )}
 
@@ -1065,6 +1197,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
               act={act}
               busy={busy}
               syncStateRef={syncStateRef}
+              onResetCreations={handleResetWorkspaceCreations}
             />
           )}
         </div>
@@ -1083,6 +1216,7 @@ function CampaignBoardPage({
   drafts,
   dashboard,
   published,
+  settings,
   focusedBatchId,
   act,
   busy,
@@ -1092,16 +1226,45 @@ function CampaignBoardPage({
   onOpenChannels,
   onTalkToAi,
   onReviewAndUpload,
+  onResetCreations,
 }) {
   const [filter, setFilter] = useState('all'); // 'all' | 'active' | 'ready'
   const [quickPrompt, setQuickPrompt] = useState('');
   const [previewUrls, setPreviewUrls] = useState({});
+  const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+  const [resetIncludeChannels, setResetIncludeChannels] = useState(true);
 
   const readyVideosCount = drafts.filter(
     (d) => (d.rendered_url || d.staged_video_url) && d.status !== 'canceled' && d.status !== 'published',
   ).length;
   const activeCampaignsCount = batches.filter((b) => !['canceled', 'published'].includes(b.current_phase)).length;
   const connectedChannelsCount = channels.filter((c) => c.connected).length;
+  const autoPilotChannels = channels.filter((c) => c.agent_enabled || c.automation_mode === 'auto');
+  const fullAutoChannels = channels.filter((c) => c.agent_enabled && c.agent_auto_approve && c.automation_mode === 'auto');
+  const independentActive = Boolean(settings?.automation_enabled) && fullAutoChannels.length > 0;
+  const primaryChannel = channels[0] || null;
+
+  async function enableFullIndependentMode() {
+    if (!channels.length) return;
+    await act(async () => {
+      if (!settings?.automation_enabled) {
+        await api('/settings', {
+          method: 'PATCH',
+          body: JSON.stringify({ automation_enabled: true, confirm_automation: true }),
+        });
+      }
+      for (const ch of channels) {
+        await api(`/channels/${ch.id}/agent-policy`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            agent_enabled: true,
+            agent_auto_approve: true,
+            automation_mode: 'auto',
+          }),
+        });
+      }
+    }, 'Independent Auto-Pilot enabled — your channels now draft, render, approve & schedule automatically');
+  }
 
   const filteredBatches = useMemo(() => {
     const sorted = focusedBatchId
@@ -1226,6 +1389,81 @@ function CampaignBoardPage({
       </div>
 
       {channels.length > 0 && (
+        <div
+          className="panel"
+          style={{
+            marginBottom: 16,
+            padding: '14px 18px',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: 12,
+            flexWrap: 'wrap',
+            borderColor: independentActive ? '#bbf7d0' : '#fed7aa',
+            background: independentActive ? '#f0fdf4' : '#fffbeb',
+          }}
+        >
+          <div style={{ display: 'grid', gap: 4 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <Bot size={16} color={independentActive ? '#15803d' : '#b45309'} />
+              <b style={{ fontSize: 14, color: independentActive ? '#14532d' : '#78350f' }}>
+                {independentActive
+                  ? 'Independent Auto-Pilot is Running'
+                  : settings?.automation_enabled && autoPilotChannels.length === 0
+                    ? 'Global Automation is ON, but Channel Auto-Pilot is OFF'
+                    : 'Background Auto-Pilot is Paused'}
+              </b>
+              <span className={`status-text ${independentActive ? 'ok' : 'warn'}`}>
+                {settings?.automation_enabled ? 'Queue ON' : 'Queue Paused'} · {autoPilotChannels.length}/{channels.length} Channel Auto
+              </span>
+              <span className={`status-text ${settings?.simulation_mode ? 'warn' : 'ok'}`}>
+                {settings?.simulation_mode ? 'Test Mode (Uploads Blocked)' : 'Live Upload Ready'}
+              </span>
+            </div>
+            <div className="meta-line">
+              {independentActive
+                ? 'Your AI Manager automatically researches topics, writes detailed voiceover scripts, renders synced videos, approves them, and schedules uploads in your posting window.'
+                : 'Turn on Independent Auto-Pilot so your AI Manager creates videos, renders voiceover + synced images, approves, and schedules uploads on its own.'}
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            {!independentActive && (
+              <button
+                type="button"
+                className="button primary sm"
+                disabled={busy}
+                onClick={enableFullIndependentMode}
+              >
+                <Sparkles size={14} /> Turn On Independent Auto-Pilot
+              </button>
+            )}
+            {primaryChannel && (
+              <button
+                type="button"
+                className="button secondary sm"
+                disabled={busy}
+                onClick={() =>
+                  act(
+                    () =>
+                      api('/agent/run', {
+                        method: 'POST',
+                        body: JSON.stringify({
+                          channel_id: primaryChannel.id,
+                          allow_auto_approve: Boolean(primaryChannel.agent_auto_approve || primaryChannel.automation_mode === 'auto'),
+                        }),
+                      }),
+                    `AI Manager ran an independent cycle for ${primaryChannel.name}`,
+                  )
+                }
+              >
+                <RefreshCw size={14} /> Run Cycle Now
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {channels.length > 0 && (
         <form className="panel" style={{ marginBottom: 18, padding: '14px 18px' }} onSubmit={submitQuickAiCommand}>
           <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
             <Bot size={18} color="#1d4ed8" />
@@ -1257,7 +1495,53 @@ function CampaignBoardPage({
             Ready &amp; Published ({batches.filter((b) => ['completed', 'published'].includes(b.current_phase)).length})
           </button>
         </div>
+
+        {(batches.length > 0 || drafts.length > 0 || channels.length > 0) && (
+          <button
+            type="button"
+            className="button danger-soft sm"
+            disabled={busy}
+            onClick={() => setConfirmResetOpen((v) => !v)}
+          >
+            <Trash2 size={14} /> Reset All Creations
+          </button>
+        )}
       </div>
+
+      {confirmResetOpen && (
+        <div className="panel" style={{ marginBottom: 16, borderColor: 'var(--err-border)', background: 'var(--err-bg)' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+            <div>
+              <b style={{ color: 'var(--err-text)' }}>Fresh Start: Reset all drafts, videos, trends &amp; campaigns</b>
+              <div className="meta-line">Removes old creations so you can launch a brand-new channel type cleanly.</div>
+              <label className="checkbox-row" style={{ marginTop: 8 }}>
+                <input
+                  type="checkbox"
+                  checked={resetIncludeChannels}
+                  onChange={(e) => setResetIncludeChannels(e.target.checked)}
+                />
+                <span>Also remove old channels to build a fresh channel type</span>
+              </label>
+            </div>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <button
+                type="button"
+                className="danger-btn"
+                disabled={busy}
+                onClick={async () => {
+                  await onResetCreations(resetIncludeChannels);
+                  setConfirmResetOpen(false);
+                }}
+              >
+                Confirm Fresh Reset
+              </button>
+              <button type="button" className="button secondary sm" onClick={() => setConfirmResetOpen(false)}>
+                Keep Current Work
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {filteredBatches.length ? (
         <div className="campaign-list">
@@ -1305,7 +1589,8 @@ function CampaignBoardPage({
                       {b.is_batch ? `Campaign: ${b.content_kind || b.batch_id}` : b.items[0]?.title || `Video #${b.items[0]?.id}`}
                     </h2>
                     <div className="meta-line">
-                      {b.channel_name} ({b.platform === 'youtube' ? 'YouTube' : 'Instagram'}) · {b.total_items}{' '}
+                      {b.channel_name} ({b.platform === 'youtube' ? 'YouTube' : 'Instagram'})
+                      {b.content_kind ? ` · Style: ${b.content_kind}` : ''} · {b.total_items}{' '}
                       {b.total_items === 1 ? 'video' : 'videos'} · {b.videos_completed} finished
                     </div>
                   </div>
@@ -1519,6 +1804,7 @@ function LiveAiManagerPage({
   const [loadingAnalytics, setLoadingAnalytics] = useState(false);
   const [agentEnabled, setAgentEnabled] = useState(false);
   const [agentAutoApprove, setAgentAutoApprove] = useState(false);
+  const [agentAutoPublish, setAgentAutoPublish] = useState(false);
   const [agentGoal, setAgentGoal] = useState('');
 
   useEffect(() => {
@@ -1533,10 +1819,11 @@ function LiveAiManagerPage({
     if (!selectedChannel) return;
     setAgentEnabled(Boolean(selectedChannel.agent_enabled));
     setAgentAutoApprove(Boolean(selectedChannel.agent_auto_approve));
+    setAgentAutoPublish(selectedChannel.automation_mode === 'auto');
     setAgentGoal(selectedChannel.agent_goal || '');
     loadConversation(selectedChannel.id);
     setLiveAnalytics(null);
-  }, [selectedChannel?.id]);
+  }, [selectedChannel?.id, selectedChannel?.agent_enabled, selectedChannel?.agent_auto_approve, selectedChannel?.automation_mode]);
 
   useEffect(() => {
     if (initialPrompt) {
@@ -1773,18 +2060,23 @@ function LiveAiManagerPage({
   async function saveAutoPilotPolicy(e) {
     e.preventDefault();
     if (!selectedChannelId) return;
-    await act(
-      () =>
-        api(`/channels/${selectedChannelId}/agent-policy`, {
+    await act(async () => {
+      if ((agentEnabled || agentAutoPublish) && !settings?.automation_enabled) {
+        await api('/settings', {
           method: 'PATCH',
-          body: JSON.stringify({
-            agent_enabled: agentEnabled,
-            agent_auto_approve: agentAutoApprove,
-            agent_goal: agentGoal.trim(),
-          }),
+          body: JSON.stringify({ automation_enabled: true, confirm_automation: true }),
+        });
+      }
+      return api(`/channels/${selectedChannelId}/agent-policy`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          agent_enabled: agentEnabled,
+          agent_auto_approve: agentAutoApprove,
+          automation_mode: agentAutoPublish ? 'auto' : 'manual',
+          agent_goal: agentGoal.trim(),
         }),
-      'Auto-pilot preferences saved',
-    );
+      });
+    }, 'Auto-pilot preferences saved');
   }
 
   const quickCommands = [
@@ -2055,14 +2347,33 @@ function LiveAiManagerPage({
           <div className="panel-header">
             <div>
               <h2>Background Auto-Pilot</h2>
-              <p>Optional rules when your manager works in the background.</p>
+              <p>Let your AI manager research, script, render, approve, and schedule videos automatically.</p>
             </div>
           </div>
+
+          {!settings.automation_enabled && (
+            <div className="callout" style={{ marginTop: 10, justifyContent: 'space-between', flexWrap: 'wrap' }}>
+              <span>Global Background Automation is currently paused.</span>
+              <button
+                type="button"
+                className="button primary sm"
+                disabled={busy}
+                onClick={() =>
+                  act(
+                    () => api('/settings', { method: 'PATCH', body: JSON.stringify({ automation_enabled: true, confirm_automation: true }) }),
+                    'Global background automation enabled',
+                  )
+                }
+              >
+                Enable Global Automation
+              </button>
+            </div>
+          )}
 
           <form className="checklist" style={{ marginTop: 12 }} onSubmit={saveAutoPilotPolicy}>
             <label className="checkbox-row">
               <input type="checkbox" checked={agentEnabled} onChange={(e) => setAgentEnabled(e.target.checked)} />
-              <span>Auto-create videos when fewer than 3 are ready</span>
+              <span>Auto-create &amp; render videos when fewer than 3 are ready</span>
             </label>
             <label className="checkbox-row">
               <input
@@ -2072,6 +2383,19 @@ function LiveAiManagerPage({
               />
               <span>Auto-approve scripts backed by verified stories</span>
             </label>
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={agentAutoPublish}
+                onChange={(e) => setAgentAutoPublish(e.target.checked)}
+              />
+              <span>Auto-schedule &amp; upload ready videos in posting hours</span>
+            </label>
+            {agentAutoPublish && settings.simulation_mode && (
+              <div className="meta-line" style={{ color: '#b45309' }}>
+                Note: Test Mode is ON above — switch to Live Upload ON when you want scheduled videos to actually upload.
+              </div>
+            )}
             <label>
               Channel focus instruction
               <input
@@ -2218,6 +2542,7 @@ function ChannelManagerSection({ channels, niches, settings, act, busy, setError
   const [windowStart, setWindowStart] = useState('09:00');
   const [windowEnd, setWindowEnd] = useState('21:00');
   const [postsPerDay, setPostsPerDay] = useState(1);
+  const [enableAutoPilotOnCreate, setEnableAutoPilotOnCreate] = useState(false);
 
   useEffect(() => {
     if (niches.length && !niche) {
@@ -2248,25 +2573,32 @@ function ChannelManagerSection({ channels, niches, settings, act, busy, setError
 
   async function submit(e) {
     e.preventDefault();
-    await act(
-      () =>
-        api('/channels', {
-          method: 'POST',
-          body: JSON.stringify({
-            name,
-            platform,
-            niche_id: Number(niche),
-            language,
-            content_kind: contentKind,
-            content_brief: contentBrief,
-            timezone,
-            publish_window_start: windowStart,
-            publish_window_end: windowEnd,
-            posts_per_day: Number(postsPerDay),
-          }),
+    await act(async () => {
+      if (enableAutoPilotOnCreate && !settings?.automation_enabled) {
+        await api('/settings', {
+          method: 'PATCH',
+          body: JSON.stringify({ automation_enabled: true, confirm_automation: true }),
+        });
+      }
+      return api('/channels', {
+        method: 'POST',
+        body: JSON.stringify({
+          name,
+          platform,
+          niche_id: Number(niche),
+          language,
+          content_kind: contentKind,
+          content_brief: contentBrief,
+          timezone,
+          publish_window_start: windowStart,
+          publish_window_end: windowEnd,
+          posts_per_day: Number(postsPerDay),
+          automation_mode: enableAutoPilotOnCreate ? 'auto' : 'manual',
+          agent_enabled: enableAutoPilotOnCreate,
+          agent_auto_approve: enableAutoPilotOnCreate,
         }),
-      'Channel added',
-    );
+      });
+    }, 'Channel added');
     setName('');
     setContentBrief('');
   }
@@ -2373,6 +2705,14 @@ function ChannelManagerSection({ channels, niches, settings, act, busy, setError
             </div>
           </label>
         </div>
+        <label className="checkbox-row" style={{ marginTop: 10, marginBottom: 4 }}>
+          <input
+            type="checkbox"
+            checked={enableAutoPilotOnCreate}
+            onChange={(e) => setEnableAutoPilotOnCreate(e.target.checked)}
+          />
+          <span>Turn on Independent Auto-Pilot for this channel (auto-draft, render, approve &amp; schedule)</span>
+        </label>
         <div className="form-bottom">
           <span className="muted">Connect safely via official OAuth — passwords are never stored.</span>
           <button type="submit" className="button primary" disabled={busy || !name || !niche}>
@@ -2436,6 +2776,32 @@ function ChannelManagerSection({ channels, niches, settings, act, busy, setError
                     title={!oauthConfigured ? 'OAuth app credentials are not configured on the server yet' : ''}
                   >
                     {c.connected ? 'Reconnect' : 'Connect Account'}
+                  </button>
+                  <button
+                    type="button"
+                    className="button secondary sm"
+                    disabled={busy}
+                    onClick={() =>
+                      act(async () => {
+                        const turnOn = !(c.agent_enabled && c.automation_mode === 'auto');
+                        if (turnOn && !settings?.automation_enabled) {
+                          await api('/settings', {
+                            method: 'PATCH',
+                            body: JSON.stringify({ automation_enabled: true, confirm_automation: true }),
+                          });
+                        }
+                        return api(`/channels/${c.id}/agent-policy`, {
+                          method: 'PATCH',
+                          body: JSON.stringify({
+                            agent_enabled: turnOn,
+                            agent_auto_approve: turnOn,
+                            automation_mode: turnOn ? 'auto' : 'manual',
+                          }),
+                        });
+                      }, c.agent_enabled && c.automation_mode === 'auto' ? `${c.name} switched to Manual` : `${c.name} Auto-Pilot enabled`)
+                    }
+                  >
+                    <Bot size={13} /> {c.agent_enabled && c.automation_mode === 'auto' ? 'Auto-Pilot: ON' : 'Enable Auto-Pilot'}
                   </button>
                   {c.connected && (
                     <button
@@ -3336,9 +3702,23 @@ function CreateAndPlanSection({
         </div>
 
         {modelError && (
-          <div className="error-banner">
-            <AlertTriangle size={14} />
-            <span>{modelError}</span>
+          <div className="error-banner" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <AlertTriangle size={14} />
+              <span>{modelError}</span>
+            </div>
+            {provider === 'ollama' && (
+              <button
+                type="button"
+                className="button secondary sm"
+                onClick={() => {
+                  setProvider('gemini');
+                  setModelError('');
+                }}
+              >
+                Use Free Google Gemini Instead
+              </button>
+            )}
           </div>
         )}
 
@@ -4028,7 +4408,7 @@ function ReviewAndUploadSection({
                   <div>
                     <b style={{ fontSize: 15 }}>{d.title}</b>
                     <div className="meta-line">
-                      {d.duration_seconds}s · {d.status} · {d.language}
+                      {d.duration_seconds}s · {d.script ? `${d.script.trim().split(/\s+/).filter(Boolean).length} words` : '0 words'} · {d.status} · {d.language}
                     </div>
                   </div>
                   <span
@@ -4055,6 +4435,59 @@ function ReviewAndUploadSection({
                     <h4>Voiceover Script</h4>
                     <div style={{ whiteSpace: 'pre-wrap' }}>{d.script}</div>
                   </div>
+                  {d.description && (
+                    <div>
+                      <h4>Caption / Video Description</h4>
+                      <div style={{ whiteSpace: 'pre-wrap' }}>{d.description}</div>
+                    </div>
+                  )}
+                  {d.hashtags?.length > 0 && (
+                    <div>
+                      <h4>Hashtags</h4>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        {d.hashtags.map((tag, idx) => (
+                          <span key={idx} className="meta-line" style={{ background: '#f1f5f9', padding: '2px 8px', borderRadius: 6 }}>
+                            {tag}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {d.suggested_scenes?.length > 0 && (
+                    <div>
+                      <h4>Synced Scenes ({d.suggested_scenes.length})</h4>
+                      <ul style={{ display: 'grid', gap: 6 }}>
+                        {d.suggested_scenes.map((sc, idx) => (
+                          <li key={idx}>
+                            <b>{sc.timestamp_range || `Scene ${idx + 1}`}:</b> {sc.narration_line || sc.visual_cue}
+                            {sc.visual_cue && sc.narration_line && (
+                              <div className="meta-line">Visual: {sc.visual_cue}</div>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {d.creative_suggestions?.length > 0 && (
+                    <div>
+                      <h4>Creative Tips</h4>
+                      <ul>
+                        {d.creative_suggestions.map((tip, idx) => (
+                          <li key={idx}>{tip}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {d.claims_to_check?.length > 0 && (
+                    <div>
+                      <h4>Facts to Double-Check</h4>
+                      <ul>
+                        {d.claims_to_check.map((c, idx) => (
+                          <li key={idx}>{c}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                   {d.cited_source_urls?.length > 0 && (
                     <div>
                       <h4>Sources Cited</h4>
@@ -4157,7 +4590,17 @@ function ReviewAndUploadSection({
    5. ACCOUNT & SETTINGS (PREFERENCES + VOICE + AI PROVIDER + PROFILE)
    ============================================================================ */
 
-function AccountSettingsPage({ firebaseUser, verifiedMe, settings, onRefreshAuth, onLogout, act, busy, syncStateRef }) {
+function AccountSettingsPage({
+  firebaseUser,
+  verifiedMe,
+  settings,
+  onRefreshAuth,
+  onLogout,
+  act,
+  busy,
+  syncStateRef,
+  onResetCreations,
+}) {
   const [confirmAuto, setConfirmAuto] = useState(false);
   const [llmProvider, setLlmProvider] = useState(settings.llm_provider || 'gemini');
   const [ollamaUrl, setOllamaUrl] = useState(settings.ollama_url || '');
@@ -4165,10 +4608,19 @@ function AccountSettingsPage({ firebaseUser, verifiedMe, settings, onRefreshAuth
   const [ollamaModels, setOllamaModels] = useState([]);
   const [ollamaStatusMsg, setOllamaStatusMsg] = useState('');
   const [ollamaStatusErr, setOllamaStatusErr] = useState('');
+  const [testingOllama, setTestingOllama] = useState(false);
 
+  const [resetChannelsToo, setResetChannelsToo] = useState(true);
+  const [confirmResetStep, setConfirmResetStep] = useState(false);
   const [confirmText, setConfirmText] = useState('');
   const [delError, setDelError] = useState('');
   const emailVerified = Boolean(verifiedMe?.email_verified ?? firebaseUser?.emailVerified);
+
+  const isHostedCloudBrowser =
+    typeof window !== 'undefined' &&
+    window.location.hostname !== 'localhost' &&
+    window.location.hostname !== '127.0.0.1';
+  const looksLikeLocalhostUrl = /^https?:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(ollamaUrl.trim());
 
   useEffect(() => {
     setLlmProvider(settings.llm_provider || 'gemini');
@@ -4176,54 +4628,143 @@ function AccountSettingsPage({ firebaseUser, verifiedMe, settings, onRefreshAuth
     setOllamaModel(settings.ollama_model || '');
   }, [settings.llm_provider, settings.ollama_url, settings.ollama_model]);
 
+  async function runOllamaConnectionTest(targetUrl = ollamaUrl, targetModel = ollamaModel) {
+    const cleanUrl = String(targetUrl || '').trim();
+    if (!cleanUrl) {
+      throw new Error('Paste your Ollama tunnel URL (e.g. https://...trycloudflare.com) first.');
+    }
+    const report = await api('/ai/ollama/test', {
+      method: 'POST',
+      body: JSON.stringify({
+        ollama_url: cleanUrl,
+        ollama_model: String(targetModel || '').trim(),
+      }),
+    });
+    const list = report.models || [];
+    setOllamaModels(list);
+    if (report.normalized_url && report.normalized_url !== cleanUrl) {
+      setOllamaUrl(report.normalized_url);
+    }
+    if (report.resolved_model) {
+      setOllamaModel(report.resolved_model);
+    }
+    return report;
+  }
+
+  async function testOllamaOnly() {
+    setOllamaStatusMsg('');
+    setOllamaStatusErr('');
+    setTestingOllama(true);
+    try {
+      const report = await runOllamaConnectionTest();
+      const summary = report.models.length
+        ? `Connected (${report.latency_ms}ms)! Found ${report.models.length} model(s): ${report.models.map((m) => m.id).join(', ')}`
+        : `Connected (${report.latency_ms}ms), but no models are installed yet.`;
+      setOllamaStatusMsg(report.warning ? `${summary} (${report.warning})` : summary);
+    } catch (err) {
+      setOllamaModels([]);
+      setOllamaStatusErr(err.message);
+    } finally {
+      setTestingOllama(false);
+    }
+  }
+
+  async function switchToGeminiFallback() {
+    setOllamaStatusErr('');
+    setOllamaStatusMsg('');
+    setLlmProvider('gemini');
+    await act(
+      () =>
+        api('/settings', {
+          method: 'PATCH',
+          body: JSON.stringify({ llm_provider: 'gemini' }),
+        }),
+      'Switched AI Brain to Google Gemini (Free Tier)',
+    );
+  }
+
   async function saveAndTestOllama(e) {
     e.preventDefault();
     setOllamaStatusMsg('');
     setOllamaStatusErr('');
-    await act(async () => {
-      await api('/settings', {
-        method: 'PATCH',
-        body: JSON.stringify({
-          llm_provider: llmProvider,
-          ollama_url: ollamaUrl.trim(),
-          ollama_model: ollamaModel.trim(),
-        }),
-      });
+    setTestingOllama(true);
+
+    try {
+      if (llmProvider === 'gemini' && !ollamaUrl.trim()) {
+        await act(
+          () =>
+            api('/settings', {
+              method: 'PATCH',
+              body: JSON.stringify({
+                llm_provider: 'gemini',
+                ollama_url: '',
+                ollama_model: ollamaModel.trim(),
+              }),
+            }),
+          'AI Brain set to Google Gemini (Free Tier)',
+        );
+        return;
+      }
+
       if (ollamaUrl.trim()) {
         try {
-          const res = await api('/ai/models?provider=ollama');
-          const list = res.models || [];
-          setOllamaModels(list);
-          if (list.length > 0 && !ollamaModel.trim()) {
-            setOllamaModel(list[0].id);
-            await api('/settings', { method: 'PATCH', body: JSON.stringify({ ollama_model: list[0].id }) });
-          }
-          setOllamaStatusMsg(
-            list.length
-              ? `Connected! Found ${list.length} model(s): ${list.map((m) => m.id).join(', ')}`
-              : 'Connected, but no models are installed yet.',
+          const report = await runOllamaConnectionTest(ollamaUrl, ollamaModel);
+          const finalUrl = report.normalized_url || ollamaUrl.trim();
+          const finalModel = report.resolved_model || ollamaModel.trim();
+          await act(
+            () =>
+              api('/settings', {
+                method: 'PATCH',
+                body: JSON.stringify({
+                  llm_provider: llmProvider,
+                  ollama_url: finalUrl,
+                  ollama_model: finalModel,
+                }),
+              }),
+            llmProvider === 'ollama' ? 'Ollama connected & saved!' : 'AI settings saved',
           );
+          const summary = report.models.length
+            ? `Connected (${report.latency_ms}ms)! Active model: ${finalModel || report.models[0]?.id}. Available: ${report.models.map((m) => m.id).join(', ')}`
+            : `Connected (${report.latency_ms}ms), but no models are installed yet.`;
+          setOllamaStatusMsg(report.warning ? `${summary} (${report.warning})` : summary);
         } catch (err) {
           setOllamaModels([]);
           setOllamaStatusErr(err.message);
+          // Persist the entered URL/provider silently without showing a misleading success toast
+          await api('/settings', {
+            method: 'PATCH',
+            body: JSON.stringify({
+              llm_provider: llmProvider,
+              ollama_url: ollamaUrl.trim(),
+              ollama_model: ollamaModel.trim(),
+            }),
+          }).catch(() => {});
         }
+      } else {
+        setOllamaStatusErr('Enter your Ollama tunnel URL (https://...trycloudflare.com) before selecting Local Ollama.');
       }
-    }, 'AI settings saved');
+    } finally {
+      setTestingOllama(false);
+    }
   }
 
   async function handleDeleteAccount() {
     setDelError('');
     try {
-      await purgeUserWorkspaceFromFirestore(firebaseUser?.uid);
-      if (syncStateRef?.current) {
-        syncStateRef.current.knownDocs.clear();
-        syncStateRef.current.hashes.clear();
+      if (firebaseUser?.authType === 'firebase' && auth.currentUser) {
+        await purgeUserWorkspaceFromFirestore(firebaseUser?.uid);
+        if (syncStateRef?.current) {
+          syncStateRef.current.knownDocs.clear();
+          syncStateRef.current.hashes.clear();
+        }
       }
       await api('/account', {
         method: 'DELETE',
         body: JSON.stringify({ confirm: confirmText }),
       });
-      await deleteCurrentFirebaseAccount();
+      if (firebaseUser?.authType === 'firebase' && auth.currentUser) {
+        await deleteCurrentFirebaseAccount();
+      }
       await onLogout();
     } catch (err) {
       setDelError(mapFirebaseAuthError(err));
@@ -4348,7 +4889,7 @@ function AccountSettingsPage({ firebaseUser, verifiedMe, settings, onRefreshAuth
           <div className="panel-header">
             <div>
               <h2>AI Brain &amp; Local Ollama Setup</h2>
-              <p>Use free-tier Gemini automatically or connect your own local Ollama server.</p>
+              <p>Use free-tier Gemini automatically or connect your PC’s Ollama via a live Cloudflare / ngrok tunnel.</p>
             </div>
           </div>
           <div className="form-grid">
@@ -4378,28 +4919,106 @@ function AccountSettingsPage({ firebaseUser, verifiedMe, settings, onRefreshAuth
               )}
             </label>
           </div>
-          <label style={{ marginBottom: 12 }}>
-            Ollama URL (optional)
+          <label style={{ marginBottom: 10 }}>
+            Ollama Tunnel URL
             <input
               value={ollamaUrl}
               onChange={(e) => setOllamaUrl(e.target.value)}
-              placeholder="http://127.0.0.1:11434 or Cloudflare tunnel HTTPS URL"
+              placeholder="https://your-tunnel.trycloudflare.com"
             />
           </label>
+
+          {isHostedCloudBrowser && looksLikeLocalhostUrl && (
+            <div className="callout" style={{ marginBottom: 10 }}>
+              <AlertTriangle size={14} />
+              <span>
+                <code>localhost / 127.0.0.1</code> cannot be reached from the cloud studio server. Run{' '}
+                <code>cloudflared</code> on your PC (commands below) and paste the <code>https://...trycloudflare.com</code> URL.
+              </span>
+            </div>
+          )}
+
           {ollamaStatusMsg && (
-            <div className="status-text ok" style={{ marginBottom: 10 }}>
-              {ollamaStatusMsg}
+            <div className="callout" style={{ marginBottom: 10, borderColor: '#bbf7d0', background: '#f0fdf4', color: '#166534' }}>
+              <CheckCircle2 size={14} />
+              <span>{ollamaStatusMsg}</span>
             </div>
           )}
           {ollamaStatusErr && (
-            <div className="error-banner" style={{ marginBottom: 10 }}>
-              <AlertTriangle size={14} />
-              <span>{ollamaStatusErr}</span>
+            <div className="error-banner" style={{ marginBottom: 10, flexDirection: 'column', alignItems: 'flex-start', gap: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
+                <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 2 }} />
+                <span>{ollamaStatusErr}</span>
+              </div>
+              {llmProvider === 'ollama' && (
+                <button
+                  type="button"
+                  className="button secondary sm"
+                  disabled={busy || testingOllama}
+                  onClick={switchToGeminiFallback}
+                >
+                  Switch to Free Google Gemini Instead
+                </button>
+              )}
             </div>
           )}
-          <button type="submit" className="button primary" disabled={busy}>
-            <RefreshCw size={14} /> Save &amp; Test AI Connection
-          </button>
+
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 14 }}>
+            <button
+              type="button"
+              className="button secondary"
+              disabled={busy || testingOllama || !ollamaUrl.trim()}
+              onClick={testOllamaOnly}
+            >
+              {testingOllama ? <LoaderCircle size={14} className="spin" /> : <RefreshCw size={14} />} Test URL
+            </button>
+            <button type="submit" className="button primary" disabled={busy || testingOllama}>
+              {testingOllama ? <LoaderCircle size={14} className="spin" /> : <CheckCircle2 size={14} />} Save &amp; Connect
+            </button>
+          </div>
+
+          <div className="draft-detail-box" style={{ marginTop: 4 }}>
+            <b style={{ fontSize: 13 }}>Quick Tunnel Checklist (Run on your PC while using Ollama)</b>
+            <div className="meta-line">
+              1. Start Ollama locally (leave open):
+            </div>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+              <code style={{ flex: 1, fontSize: 12 }}>ollama serve</code>
+              <button
+                type="button"
+                className="button secondary sm"
+                onClick={() => {
+                  navigator.clipboard?.writeText('ollama serve');
+                  setOllamaStatusMsg('Copied: ollama serve');
+                }}
+              >
+                <Copy size={12} /> Copy
+              </button>
+            </div>
+            <div className="meta-line">
+              2. Expose port 11434 with Cloudflare Tunnel (note the required <code>--http-host-header</code> flag):
+            </div>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+              <code style={{ flex: 1, fontSize: 12, wordBreak: 'break-all' }}>
+                cloudflared tunnel --url http://localhost:11434 --http-host-header=&quot;localhost:11434&quot;
+              </code>
+              <button
+                type="button"
+                className="button secondary sm"
+                onClick={() => {
+                  navigator.clipboard?.writeText(
+                    'cloudflared tunnel --url http://localhost:11434 --http-host-header="localhost:11434"',
+                  );
+                  setOllamaStatusMsg('Copied cloudflared command!');
+                }}
+              >
+                <Copy size={12} /> Copy
+              </button>
+            </div>
+            <div className="meta-line">
+              Quick <code>trycloudflare.com</code> URLs expire whenever <code>cloudflared</code> stops (Error 1033 / HTTP 530). Keep that terminal running and paste the latest <code>https://...trycloudflare.com</code> URL above.
+            </div>
+          </div>
         </form>
       </div>
 
@@ -4448,7 +5067,7 @@ function AccountSettingsPage({ firebaseUser, verifiedMe, settings, onRefreshAuth
             </div>
           </div>
           <div className="draft-actions" style={{ marginTop: 14 }}>
-            {!emailVerified && (
+            {firebaseUser?.authType === 'firebase' && !emailVerified && (
               <button
                 type="button"
                 className="button secondary"
@@ -4461,7 +5080,9 @@ function AccountSettingsPage({ firebaseUser, verifiedMe, settings, onRefreshAuth
               type="button"
               className="button secondary"
               onClick={async () => {
-                await reloadFirebaseUser();
+                if (firebaseUser?.authType === 'firebase') {
+                  await reloadFirebaseUser().catch(() => {});
+                }
                 await onRefreshAuth();
               }}
             >
@@ -4470,6 +5091,52 @@ function AccountSettingsPage({ firebaseUser, verifiedMe, settings, onRefreshAuth
             <button type="button" className="button primary" onClick={onLogout}>
               <LogOut size={14} /> Sign Out
             </button>
+          </div>
+        </section>
+
+        <section className="panel" style={{ borderColor: 'var(--warn-border)' }}>
+          <div className="panel-header">
+            <div>
+              <h2>Reset Creations for Fresh Channel</h2>
+              <p>Wipes all old drafts, scripts, rendered videos, trends, and campaigns while keeping your login &amp; AI settings.</p>
+            </div>
+          </div>
+          <div className="auth-form" style={{ marginTop: 12 }}>
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={resetChannelsToo}
+                onChange={(e) => setResetChannelsToo(e.target.checked)}
+              />
+              <span>Also remove existing channels &amp; start a new channel type</span>
+            </label>
+            {!confirmResetStep ? (
+              <button
+                type="button"
+                className="button danger-soft"
+                disabled={busy}
+                onClick={() => setConfirmResetStep(true)}
+              >
+                <Trash2 size={14} /> Reset All Creations (Fresh Start)
+              </button>
+            ) : (
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="danger-btn"
+                  disabled={busy}
+                  onClick={async () => {
+                    await onResetCreations(resetChannelsToo);
+                    setConfirmResetStep(false);
+                  }}
+                >
+                  Confirm Reset Now
+                </button>
+                <button type="button" className="button secondary" onClick={() => setConfirmResetStep(false)}>
+                  Cancel
+                </button>
+              </div>
+            )}
           </div>
         </section>
 

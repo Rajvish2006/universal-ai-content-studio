@@ -70,7 +70,7 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
 
   try {
     const now = nowIso();
-    const job = db
+    const candidates = db
       .prepare(
         `SELECT * FROM publishing_jobs
          WHERE status IN ('pending', 'scheduled')
@@ -84,75 +84,89 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
            END ASC,
            COALESCE(scheduled_at, created_at) ASC,
            created_at ASC
-         LIMIT 1`,
+         LIMIT 25`,
       )
-      .get(now, now) as
-      | {
-          id: number;
-          owner_uid: string;
-          channel_id: number;
-          content_id: number | null;
-          job_type: string;
-          attempts: number;
-          max_attempts: number;
-          logs_json: string;
-          history_json: string;
+      .all(now, now) as Array<{
+      id: number;
+      owner_uid: string;
+      channel_id: number;
+      content_id: number | null;
+      job_type: string;
+      attempts: number;
+      max_attempts: number;
+      logs_json: string;
+      history_json: string;
+    }>;
+
+    if (candidates.length === 0) return false;
+
+    type ChannelSchedulerRow = {
+      id: number;
+      name: string;
+      platform: 'youtube' | 'instagram';
+      niche_id: number;
+      language: string;
+      audience: string;
+      style: string;
+      content_kind?: string;
+      tone: string;
+      duration_seconds: number;
+      timezone: string;
+      publish_window_start: string;
+      publish_window_end: string;
+      posts_per_day: number;
+      automation_mode: string;
+      agent_auto_approve?: number;
+    };
+
+    const isJobRunnable = (cand: (typeof candidates)[number]): { ok: true; channel: ChannelSchedulerRow } | { ok: false; missingChannel?: boolean } => {
+      const ch = db
+        .prepare('SELECT * FROM channels WHERE id = ? AND owner_uid = ?')
+        .get(cand.channel_id, cand.owner_uid) as ChannelSchedulerRow | undefined;
+      if (!ch) return { ok: false, missingChannel: true };
+
+      if (cand.job_type.startsWith('publish_')) {
+        const userSettings = getOrInitUserSettings(db, cand.owner_uid);
+        if (!userSettings.automation_enabled || userSettings.simulation_mode) {
+          return { ok: false };
         }
-      | undefined;
-
-    if (!job) return false;
-
-    const channel = db
-      .prepare('SELECT * FROM channels WHERE id = ? AND owner_uid = ?')
-      .get(job.channel_id, job.owner_uid) as
-      | {
-          id: number;
-          name: string;
-          platform: 'youtube' | 'instagram';
-          niche_id: number;
-          language: string;
-          audience: string;
-          style: string;
-          content_kind?: string;
-          tone: string;
-          duration_seconds: number;
-          timezone: string;
-          publish_window_start: string;
-          publish_window_end: string;
-          posts_per_day: number;
-          automation_mode: string;
+        if (!isWithinChannelPublishWindow(ch)) {
+          return { ok: false };
         }
-      | undefined;
+        const todayPrefix = now.slice(0, 10);
+        const countToday = (
+          db
+            .prepare(
+              "SELECT COUNT(*) as cnt FROM published_posts WHERE owner_uid = ? AND channel_id = ? AND published_at LIKE ?",
+            )
+            .get(cand.owner_uid, ch.id, `${todayPrefix}%`) as { cnt: number }
+        ).cnt;
+        if (countToday >= ch.posts_per_day) {
+          return { ok: false };
+        }
+      }
+      return { ok: true, channel: ch };
+    };
 
-    if (!channel) {
-      db.prepare("UPDATE publishing_jobs SET status = 'failed', error = 'Channel no longer exists', updated_at = ? WHERE id = ?").run(
-        nowIso(),
-        job.id,
-      );
-      return true;
+    let job: (typeof candidates)[number] | null = null;
+    let channel: ChannelSchedulerRow | null = null;
+    for (const cand of candidates) {
+      const check = isJobRunnable(cand);
+      if (check.ok) {
+        job = cand;
+        channel = check.channel;
+        break;
+      }
+      if (check.missingChannel) {
+        db.prepare("UPDATE publishing_jobs SET status = 'failed', error = 'Channel no longer exists', updated_at = ? WHERE id = ?").run(
+          nowIso(),
+          cand.id,
+        );
+        return true;
+      }
     }
 
-    // For automated scheduled publishing jobs, strictly enforce automation + approval + publishing window + daily quota
-    if (job.job_type.startsWith('publish_')) {
-      const userSettings = getOrInitUserSettings(db, job.owner_uid);
-      if (!userSettings.automation_enabled || userSettings.simulation_mode) {
-        return false;
-      }
-      if (!isWithinChannelPublishWindow(channel)) {
-        return false;
-      }
-      const todayPrefix = now.slice(0, 10);
-      const countToday = (
-        db
-          .prepare(
-            "SELECT COUNT(*) as cnt FROM published_posts WHERE owner_uid = ? AND channel_id = ? AND published_at LIKE ?",
-          )
-          .get(job.owner_uid, channel.id, `${todayPrefix}%`) as { cnt: number }
-      ).cnt;
-      if (countToday >= channel.posts_per_day) {
-        return false;
-      }
-    }
+    if (!job || !channel) return false;
 
     const history = JSON.parse(job.history_json || '[]') as Array<{ at: string; event: string }>;
     history.push({ at: now, event: `Worker picked up ${job.job_type} (attempt ${job.attempts + 1})` });
@@ -175,6 +189,7 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
               provider_name: string;
               model_id: string;
               auto_render: number;
+              auto_publish: number;
               approval_status: string;
               status: string;
               production_brief_json?: string;
@@ -245,12 +260,19 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
         );
 
         const ts = nowIso();
+        const shouldAutoApprove =
+          Boolean(channel.agent_auto_approve && (!trend || trend.verified)) || channel.automation_mode === 'auto';
+        const nextApproval = shouldAutoApprove ? 'approved' : 'pending_review';
+        const nextAutoPublish = project.auto_publish === 1 || channel.automation_mode === 'auto' ? 1 : 0;
+
         db.prepare(
           `UPDATE content_projects
            SET title = ?, hook = ?, script = ?, description = ?, hashtags_json = ?,
                scenes_json = ?, claims_to_check_json = ?, source_urls_json = ?,
                sourced_facts_json = ?, creative_suggestions_json = ?,
-               provider_name = ?, model_id = ?, status = 'draft', approval_status = 'pending_review', updated_at = ?
+               provider_name = ?, model_id = ?, status = 'draft',
+               approval_status = ?, approved_at = CASE WHEN ? = 'approved' THEN COALESCE(approved_at, ?) ELSE approved_at END,
+               auto_publish = ?, updated_at = ?
            WHERE id = ? AND owner_uid = ?`,
         ).run(
           generated.title,
@@ -265,12 +287,17 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
           JSON.stringify(generated.creative_suggestions),
           generated.provider,
           generated.model,
+          nextApproval,
+          nextApproval,
+          ts,
+          nextAutoPublish,
           ts,
           project.id,
           job.owner_uid,
         );
 
-        db.prepare("UPDATE publishing_jobs SET status = 'ready', stage = 'review_required', progress = 100, updated_at = ? WHERE id = ?").run(
+        db.prepare("UPDATE publishing_jobs SET status = 'ready', stage = ?, progress = 100, updated_at = ? WHERE id = ?").run(
+          shouldAutoApprove ? 'auto_approved' : 'review_required',
           ts,
           job.id,
         );
@@ -296,7 +323,7 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
 
         const project = db
           .prepare(
-            'SELECT title, hook, topic, tone, duration_seconds, script, scenes_json, include_narration, subtitle_style, auto_publish, approval_status, scheduled_publish_at, staged_video_url, status FROM content_projects WHERE id = ? AND owner_uid = ?',
+            'SELECT title, hook, topic, tone, duration_seconds, script, scenes_json, production_brief_json, include_narration, subtitle_style, auto_publish, approval_status, scheduled_publish_at, staged_video_url, status FROM content_projects WHERE id = ? AND owner_uid = ?',
           )
           .get(job.content_id, job.owner_uid) as
           | {
@@ -307,6 +334,7 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
               duration_seconds: number;
               script: string;
               scenes_json: string;
+              production_brief_json?: string;
               include_narration: number;
               subtitle_style?: string;
               auto_publish: number;
@@ -335,6 +363,13 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
           image_search_query?: string;
           visual_motif?: string;
         }>;
+        let campaignStyle = channel.content_kind || channel.style || 'Educational Explainer';
+        try {
+          const briefParsed = JSON.parse(project.production_brief_json || '{}') as { content_kind?: string };
+          if (briefParsed.content_kind) campaignStyle = briefParsed.content_kind;
+        } catch {
+          // keep channel default
+        }
 
         const { outputPath, subtitlePath, encoder } = await runPersistentRenderJob(db, {
           jobId: job.id,
@@ -347,6 +382,7 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
           ttsProvider: userSettings.tts_provider,
           ttsVoice: userSettings.tts_voice,
           tone: project.tone || channel.tone,
+          campaignStyle,
           subtitleStyle: project.subtitle_style || 'Bold',
           title: project.title,
           hook: project.hook,
@@ -364,32 +400,51 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
           job.id,
         );
 
-        if (
-          project.auto_publish === 1 &&
-          project.approval_status === 'approved' &&
-          channel.platform === 'youtube'
-        ) {
-          db.prepare(
-            `INSERT OR IGNORE INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, scheduled_at, idempotency_key, created_at, updated_at)
-             VALUES (?, ?, ?, 'publish_youtube', 'scheduled', 'awaiting_publish_window', 0, ?, ?, ?, ?)`,
-          ).run(
-            job.owner_uid,
-            channel.id,
-            job.content_id,
-            project.scheduled_publish_at || ts,
-            createDeterministicIdempotencyKey(`auto-pub-yt-${job.content_id}`),
-            ts,
-            ts,
-          );
+        const autoPublishWanted = project.auto_publish === 1 || channel.automation_mode === 'auto';
+        if (autoPublishWanted && project.approval_status === 'approved') {
+          if (channel.platform === 'youtube') {
+            db.prepare(
+              `INSERT OR IGNORE INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, scheduled_at, idempotency_key, created_at, updated_at)
+               VALUES (?, ?, ?, 'publish_youtube', 'scheduled', 'awaiting_publish_window', 0, ?, ?, ?, ?)`,
+            ).run(
+              job.owner_uid,
+              channel.id,
+              job.content_id,
+              project.scheduled_publish_at || ts,
+              createDeterministicIdempotencyKey(`auto-pub-yt-${job.content_id}`),
+              ts,
+              ts,
+            );
+          } else if (channel.platform === 'instagram' && project.staged_video_url) {
+            db.prepare(
+              `INSERT OR IGNORE INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, scheduled_at, idempotency_key, created_at, updated_at)
+               VALUES (?, ?, ?, 'publish_instagram', 'scheduled', 'awaiting_publish_window', 0, ?, ?, ?, ?)`,
+            ).run(
+              job.owner_uid,
+              channel.id,
+              job.content_id,
+              project.scheduled_publish_at || ts,
+              createDeterministicIdempotencyKey(`auto-pub-ig-${job.content_id}`),
+              ts,
+              ts,
+            );
+          }
         }
       } else if (job.job_type === 'publish_youtube' && job.content_id) {
-        await publishToYouTube(db, job.owner_uid, job.content_id, { confirmLive: true, privacyStatus: 'private' });
+        await publishToYouTube(db, job.owner_uid, job.content_id, {
+          confirmLive: true,
+          privacyStatus: 'private',
+          uploadSubtitles: true,
+        });
         db.prepare("UPDATE publishing_jobs SET status = 'published', stage = 'published', progress = 100, updated_at = ? WHERE id = ?").run(
           nowIso(),
           job.id,
         );
       } else if (job.job_type === 'publish_instagram' && job.content_id) {
-        await publishToInstagramReel(db, job.owner_uid, job.content_id, { confirmLive: true });
+        await publishToInstagramReel(db, job.owner_uid, job.content_id, {
+          confirmLive: true,
+          includeSubtitlesInCaption: true,
+        });
         db.prepare("UPDATE publishing_jobs SET status = 'published', stage = 'published', progress = 100, updated_at = ? WHERE id = ?").run(
           nowIso(),
           job.id,
@@ -420,6 +475,7 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
         .prepare(
           `SELECT 1 FROM publishing_jobs
            WHERE status IN ('pending', 'scheduled')
+             AND job_type IN ('generate', 'render')
              AND (scheduled_at IS NULL OR scheduled_at <= ?)
              AND (next_retry_at IS NULL OR next_retry_at <= ?)
            LIMIT 1`,
