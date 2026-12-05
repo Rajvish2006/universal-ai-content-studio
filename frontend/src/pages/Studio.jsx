@@ -9,6 +9,7 @@ import {
   Copy,
   Download,
   FlaskConical,
+  Headphones,
   KeyRound,
   LayoutDashboard,
   LoaderCircle,
@@ -17,6 +18,7 @@ import {
   Menu,
   MessageSquare,
   Mic,
+  Palette,
   Pause,
   Play,
   Plus,
@@ -25,12 +27,15 @@ import {
   Send,
   Settings,
   ShieldCheck,
+  Sliders,
   Sparkles,
   Square,
   Trash2,
+  UserCheck,
   UserPlus,
   Video,
   Volume2,
+  Wand2,
   X,
   XCircle,
 } from 'lucide-react';
@@ -76,6 +81,35 @@ const CONTENT_KINDS = [
   'Tutorial / How-To',
   'Product & Tool Spotlight',
 ];
+
+const TTS_EFFECT_OPTIONS = [
+  { id: 'studio', label: 'Studio Clear (EQ + Compressor)' },
+  { id: 'warm_podcast', label: 'Warm Podcast (Rich Lows)' },
+  { id: 'energetic_shorts', label: 'Energetic Shorts (Crisp Punch)' },
+  { id: 'narrative', label: 'Narrative Calm (Balanced)' },
+  { id: 'natural', label: 'Natural Raw (No EQ Filter)' },
+];
+
+const PRESENTER_MODE_OPTIONS = [
+  { id: 'auto', label: 'Smart Mix (Photos + Character Explainer)' },
+  { id: 'character_only', label: 'Animated Character Always' },
+  { id: 'photo_first', label: 'Photos First (Character Fallback)' },
+];
+
+const DEFAULT_CHARACTER_DESIGN = {
+  characterName: 'Alex',
+  roleTitle: 'Explainer Host',
+  avatarStyle: 'mentor',
+  skinTone: '#f1c27d',
+  hairColor: '#1e293b',
+  hairStyle: 'short',
+  outfitColor: '#1d4ed8',
+  accentColor: '#38bdf8',
+  bgColor: '#0f172a',
+  accessories: 'glasses',
+  expression: 'friendly',
+  presenterMode: 'auto',
+};
 
 function checkPasswordRules(pw) {
   return {
@@ -570,6 +604,11 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
   const [published, setPublished] = useState([]);
   const [dashboard, setDashboard] = useState(null);
   const [settings, setSettings] = useState({});
+  const [trainingData, setTrainingData] = useState({
+    active_training_profile_id: null,
+    presets: [],
+    profiles: [],
+  });
 
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -653,7 +692,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
 
   async function load() {
     try {
-      const [d, c, n, t, p, a, j, b, runs, pub, s] = await Promise.all([
+      const [d, c, n, t, p, a, j, b, runs, pub, s, tr] = await Promise.all([
         api('/dashboard'),
         api('/channels'),
         api('/niches'),
@@ -665,6 +704,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
         api('/agent/runs'),
         api('/published'),
         api(`/settings?origin=${encodeURIComponent(window.location.origin)}`),
+        api('/training/profiles').catch(() => ({ active_training_profile_id: null, presets: [], profiles: [] })),
       ]);
       setDashboard(d);
       setChannels(c);
@@ -677,6 +717,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
       setAgentRuns(runs);
       setPublished(pub);
       setSettings(s);
+      setTrainingData(tr || { active_training_profile_id: null, presets: [], profiles: [] });
       setError('');
 
       if (cloudHydratedUidRef.current === firebaseUser?.uid && emailVerified) {
@@ -730,7 +771,8 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
         if (cancelled) return;
 
         if (serverSettings?.cloud_purge_pending) {
-          await purgeUserCreationsFromFirestore(uid);
+          const keepChannels = serverSettings?.cloud_purge_mode === 'videos_only';
+          await purgeUserCreationsFromFirestore(uid, { keepChannels });
           if (cancelled) return;
           syncStateRef.current = { knownDocs: new Map(), hashes: new Map() };
           autoStagedIdsRef.current.clear();
@@ -740,7 +782,14 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
           lastBgSyncAtRef.current = Date.now();
           await load();
           if (cancelled) return;
-          showToast('All previous creations cleared — ready to build your fresh channel!');
+          if (keepChannels) {
+            await syncWorkspaceNow();
+          }
+          showToast(
+            keepChannels
+              ? 'Cleared old video renders & scripts — your channel plan is ready!'
+              : 'All previous creations cleared — ready to build your fresh channel!',
+          );
           return;
         }
 
@@ -867,7 +916,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
     }
   }
 
-  async function handleResetWorkspaceCreations(includeChannels = true) {
+  async function handleResetWorkspaceCreations(includeChannels = false) {
     setBusy(true);
     setError('');
     try {
@@ -876,8 +925,26 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
         body: JSON.stringify({ include_channels: Boolean(includeChannels) }),
       });
       if (isFirebaseSession && auth.currentUser?.emailVerified && firebaseUser?.uid) {
-        await purgeUserCreationsFromFirestore(firebaseUser.uid);
-        syncStateRef.current = { knownDocs: new Map(), hashes: new Map() };
+        await purgeUserCreationsFromFirestore(firebaseUser.uid, { keepChannels: !includeChannels });
+        if (includeChannels) {
+          syncStateRef.current = { knownDocs: new Map(), hashes: new Map() };
+        } else {
+          const prevKnown = syncStateRef.current?.knownDocs || new Map();
+          const prevHashes = syncStateRef.current?.hashes || new Map();
+          const nextKnown = new Map();
+          const nextHashes = new Map();
+          for (const [k, v] of prevKnown.entries()) {
+            if (k.startsWith('channels/') || k.startsWith('userSettings/')) {
+              nextKnown.set(k, v);
+            }
+          }
+          for (const [k, v] of prevHashes.entries()) {
+            if (k.startsWith('channels/') || k.startsWith('userSettings/')) {
+              nextHashes.set(k, v);
+            }
+          }
+          syncStateRef.current = { knownDocs: nextKnown, hashes: nextHashes };
+        }
         autoStagedIdsRef.current.clear();
         await api('/workspace/confirm-cloud-reset', { method: 'POST' });
       }
@@ -885,8 +952,11 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
       setFocusedDraftId('');
       setPreselectedTrend(null);
       await load();
+      if (!includeChannels) {
+        void syncWorkspaceNow();
+      }
       showToast(
-        `Cleared ${res.deleted_drafts} video(s)${includeChannels ? ` and ${res.deleted_channels} channel(s)` : ''}. Ready to build a fresh channel!`,
+        `Wiped ${res.deleted_drafts} video(s) & script(s)${includeChannels ? ` and ${res.deleted_channels} channel(s)` : ' (channel plan preserved)'}.`,
       );
       if (includeChannels) {
         setChannelsTab('channels');
@@ -915,15 +985,22 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
     { key: 'Live AI Manager', label: 'Live AI Manager', icon: MessageSquare },
     { key: 'Channels & Insights', label: 'Channels & Insights', icon: Radio, count: channels.length || undefined },
     { key: 'Video Studio & Upload', label: 'Video Studio & Upload', icon: Clapperboard, count: readyVideoCount || undefined },
+    {
+      key: 'AI Training & Characters',
+      label: 'AI Training & Characters',
+      icon: Sliders,
+      count: trainingData?.profiles?.length || undefined,
+    },
     { key: 'Account & Settings', label: 'Account & Settings', icon: Settings },
   ];
 
   const pageDescriptions = {
-    Campaigns: 'See every video campaign clearly from idea to script, dynamic video & captions, and ready to publish.',
+    Campaigns: 'See every video campaign clearly from idea to script, animated explainer or real scenes, and ready to publish.',
     'Live AI Manager': 'Talk or type live to your AI manager to plan videos, check real analytics, and publish.',
     'Channels & Insights': 'Connect your YouTube or Instagram channels and discover trending stories for your audience.',
-    'Video Studio & Upload': 'Create new videos, review scripts & captions, preview MP4s, and upload to your channels.',
-    'Account & Settings': 'Manage publishing safety, voiceover speaker, free AI model preferences, workspace reset, and your account.',
+    'Video Studio & Upload': 'Create new videos, choose animated character or real-photo presentation, preview MP4s, and upload.',
+    'AI Training & Characters': 'Design animated explainer characters, train AI script/persona styles with examples, and test voiceover mastering.',
+    'Account & Settings': 'Manage publishing safety, voiceover speaker & mastering effects, free AI models, and your account.',
   };
 
   const avatarLetter = (firebaseUser?.displayName || firebaseUser?.email || 'U').charAt(0).toUpperCase();
@@ -1019,8 +1096,8 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
             >
               <Menu size={17} />
             </button>
-            <span>Studio</span>
-            <span>/</span>
+            <span className="crumb-root">Studio</span>
+            <span className="crumb-sep">/</span>
             <strong>{page}</strong>
           </div>
           <div className="top-actions">
@@ -1146,6 +1223,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
               niches={niches}
               trends={trends}
               settings={settings}
+              trainingProfiles={trainingData?.profiles || []}
               act={act}
               busy={busy}
               setError={setError}
@@ -1169,6 +1247,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
               published={published}
               dashboard={dashboard}
               settings={settings}
+              trainingProfiles={trainingData?.profiles || []}
               firebaseUser={firebaseUser}
               preselectedTrend={preselectedTrend}
               onClearPreselectedTrend={() => setPreselectedTrend(null)}
@@ -1179,7 +1258,21 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
                 setChannelsTab('channels');
                 setPage('Channels & Insights');
               }}
+              onOpenTraining={() => setPage('AI Training & Characters')}
               onDownloadSrt={downloadSrtFile}
+              onWipeVideos={() => handleResetWorkspaceCreations(false)}
+              act={act}
+              busy={busy}
+              setError={setError}
+              showToast={showToast}
+            />
+          )}
+
+          {page === 'AI Training & Characters' && (
+            <AiTrainingAndCharactersPage
+              trainingData={trainingData}
+              settings={settings}
+              channels={channels}
               act={act}
               busy={busy}
               setError={setError}
@@ -1192,6 +1285,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
               firebaseUser={firebaseUser}
               verifiedMe={verifiedMe}
               settings={settings}
+              trainingProfiles={trainingData?.profiles || []}
               onRefreshAuth={onRefreshAuth}
               onLogout={onLogout}
               act={act}
@@ -1231,8 +1325,19 @@ function CampaignBoardPage({
   const [filter, setFilter] = useState('all'); // 'all' | 'active' | 'ready'
   const [quickPrompt, setQuickPrompt] = useState('');
   const [previewUrls, setPreviewUrls] = useState({});
+  const previewBlobUrlsRef = useRef(new Set());
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
-  const [resetIncludeChannels, setResetIncludeChannels] = useState(true);
+  const [resetIncludeChannels, setResetIncludeChannels] = useState(false);
+
+  useEffect(() => {
+    const tracked = previewBlobUrlsRef.current;
+    return () => {
+      for (const u of tracked) {
+        URL.revokeObjectURL(u);
+      }
+      tracked.clear();
+    };
+  }, []);
 
   const readyVideosCount = drafts.filter(
     (d) => (d.rendered_url || d.staged_video_url) && d.status !== 'canceled' && d.status !== 'published',
@@ -1280,7 +1385,12 @@ function CampaignBoardPage({
   }, [batches, focusedBatchId, filter]);
 
   async function togglePreview(item) {
-    if (previewUrls[item.id]) {
+    const existingUrl = previewUrls[item.id];
+    if (existingUrl) {
+      if (existingUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(existingUrl);
+        previewBlobUrlsRef.current.delete(existingUrl);
+      }
       setPreviewUrls((prev) => {
         const next = { ...prev };
         delete next[item.id];
@@ -1293,6 +1403,7 @@ function CampaignBoardPage({
       if (item.rendered_url) {
         try {
           const blobUrl = await fetchAuthenticatedBlobUrl(item.rendered_url);
+          previewBlobUrlsRef.current.add(blobUrl);
           setPreviewUrls((prev) => ({ ...prev, [item.id]: blobUrl }));
           return;
         } catch (err) {
@@ -1422,8 +1533,8 @@ function CampaignBoardPage({
             </div>
             <div className="meta-line">
               {independentActive
-                ? 'Your AI Manager automatically researches topics, writes detailed voiceover scripts, renders synced videos, approves them, and schedules uploads in your posting window.'
-                : 'Turn on Independent Auto-Pilot so your AI Manager creates videos, renders voiceover + synced images, approves, and schedules uploads on its own.'}
+                ? 'Your AI Manager strictly follows your channel daily plan, filters off-plan topics, selects the single best script per slot, renders synced videos, and schedules uploads.'
+                : 'Turn on Independent Auto-Pilot so your AI Manager filters topics for your plan, chooses the best script per slot, and renders only what your schedule needs.'}
             </div>
           </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -1468,7 +1579,7 @@ function CampaignBoardPage({
           <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
             <Bot size={18} color="#1d4ed8" />
             <input
-              style={{ flex: 1, minWidth: 240 }}
+              className="quick-command-input"
               value={quickPrompt}
               onChange={(e) => setQuickPrompt(e.target.value)}
               placeholder='Tell your AI Manager what to do (e.g. "Check analytics and publish my ready video")…'
@@ -1731,7 +1842,7 @@ function CampaignBoardPage({
                         </div>
                       </div>
                       {previewUrls[it.id] && (
-                        <div>
+                        <div className="video-preview-wrap">
                           <video className="video-preview" controls src={previewUrls[it.id]} />
                         </div>
                       )}
@@ -2106,9 +2217,9 @@ function LiveAiManagerPage({
         <div className="chat-toolbar">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <select
+              className="chat-channel-select"
               value={selectedChannelId}
               onChange={(e) => setSelectedChannelId(e.target.value)}
-              style={{ width: 'auto', minWidth: 210 }}
             >
               {channels.map((c) => (
                 <option key={c.id} value={c.id}>
@@ -2154,7 +2265,7 @@ function LiveAiManagerPage({
               </div>
               <b>Hi! I’m {selectedChannel?.name}’s AI Manager</b>
               <p>
-                Ask me by typing or pressing Talk below. I can find trending topics, create scripts with voiceover &amp; subtitles, inspect live analytics, and schedule or upload videos.
+                Ask me by typing or pressing Talk below. I inspect real analytics, write topic-focused scripts with voiceover &amp; matched scene visuals, and automatically fail over between free AI models if one hits a limit.
               </p>
             </div>
           ) : (
@@ -2373,7 +2484,7 @@ function LiveAiManagerPage({
           <form className="checklist" style={{ marginTop: 12 }} onSubmit={saveAutoPilotPolicy}>
             <label className="checkbox-row">
               <input type="checkbox" checked={agentEnabled} onChange={(e) => setAgentEnabled(e.target.checked)} />
-              <span>Auto-create &amp; render videos when fewer than 3 are ready</span>
+              <span>Strictly follow daily plan: filter topics &amp; render only best script per open slot</span>
             </label>
             <label className="checkbox-row">
               <input
@@ -2472,6 +2583,7 @@ function ChannelsAndInsightsPage({
   niches,
   trends,
   settings,
+  trainingProfiles = [],
   act,
   busy,
   setError,
@@ -2505,6 +2617,7 @@ function ChannelsAndInsightsPage({
           channels={channels}
           niches={niches}
           settings={settings}
+          trainingProfiles={trainingProfiles}
           act={act}
           busy={busy}
           setError={setError}
@@ -2514,7 +2627,7 @@ function ChannelsAndInsightsPage({
         />
       ) : (
         <div style={{ display: 'grid', gap: 18 }}>
-          <AnalyticsSection channels={channels} />
+          <AnalyticsSection channels={channels} setError={setError} />
           <TopicDiscoverySection
             trends={trends}
             niches={niches}
@@ -2531,13 +2644,14 @@ function ChannelsAndInsightsPage({
   );
 }
 
-function ChannelManagerSection({ channels, niches, settings, act, busy, setError, setNotice, load, syncStateRef }) {
+function ChannelManagerSection({ channels, niches, settings, trainingProfiles = [], act, busy, setError, setNotice, load, syncStateRef }) {
   const [name, setName] = useState('');
   const [platform, setPlatform] = useState('youtube');
   const [niche, setNiche] = useState('');
   const [language, setLanguage] = useState('English');
   const [contentKind, setContentKind] = useState('Educational Explainer');
   const [contentBrief, setContentBrief] = useState('');
+  const [trainingProfileId, setTrainingProfileId] = useState('');
   const [timezone, setTimezone] = useState('Asia/Kolkata');
   const [windowStart, setWindowStart] = useState('09:00');
   const [windowEnd, setWindowEnd] = useState('21:00');
@@ -2593,6 +2707,7 @@ function ChannelManagerSection({ channels, niches, settings, act, busy, setError
           publish_window_start: windowStart,
           publish_window_end: windowEnd,
           posts_per_day: Number(postsPerDay),
+          training_profile_id: trainingProfileId ? Number(trainingProfileId) : null,
           automation_mode: enableAutoPilotOnCreate ? 'auto' : 'manual',
           agent_enabled: enableAutoPilotOnCreate,
           agent_auto_approve: enableAutoPilotOnCreate,
@@ -2601,6 +2716,7 @@ function ChannelManagerSection({ channels, niches, settings, act, busy, setError
     }, 'Channel added');
     setName('');
     setContentBrief('');
+    setTrainingProfileId('');
   }
 
   async function startOAuthPopup(channel) {
@@ -2691,18 +2807,29 @@ function ChannelManagerSection({ channels, niches, settings, act, busy, setError
           </label>
           <label>
             Daily posting hours &amp; max videos/day
-            <div style={{ display: 'flex', gap: 8 }}>
+            <div className="inline-schedule-row">
               <input type="time" value={windowStart} onChange={(e) => setWindowStart(e.target.value)} />
               <input type="time" value={windowEnd} onChange={(e) => setWindowEnd(e.target.value)} />
               <input
                 type="number"
+                className="posts-per-day-input"
                 min={1}
                 max={20}
                 value={postsPerDay}
                 onChange={(e) => setPostsPerDay(e.target.value)}
-                style={{ width: 78 }}
               />
             </div>
+          </label>
+          <label>
+            Trained AI &amp; Character Profile
+            <select value={trainingProfileId} onChange={(e) => setTrainingProfileId(e.target.value)}>
+              <option value="">Use Studio Default</option>
+              {trainingProfiles.map((tp) => (
+                <option key={tp.id} value={tp.id}>
+                  {tp.name} ({tp.character_design?.characterName || 'Alex'})
+                </option>
+              ))}
+            </select>
           </label>
         </div>
         <label className="checkbox-row" style={{ marginTop: 10, marginBottom: 4 }}>
@@ -2766,6 +2893,35 @@ function ChannelManagerSection({ channels, niches, settings, act, busy, setError
                     <b>{c.timezone}</b>
                   </div>
                 </div>
+
+                {trainingProfiles.length > 0 && (
+                  <label style={{ fontSize: 12 }}>
+                    Assigned AI Character &amp; Training Profile
+                    <select
+                      value={c.training_profile_id || ''}
+                      disabled={busy}
+                      onChange={(e) =>
+                        act(
+                          () =>
+                            api(`/channels/${c.id}`, {
+                              method: 'PATCH',
+                              body: JSON.stringify({
+                                training_profile_id: e.target.value ? Number(e.target.value) : null,
+                              }),
+                            }),
+                          `Updated trained character profile for ${c.name}`,
+                        )
+                      }
+                    >
+                      <option value="">Use Global Default</option>
+                      {trainingProfiles.map((tp) => (
+                        <option key={tp.id} value={tp.id}>
+                          {tp.name} ({tp.character_design?.characterName || 'Alex'})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
 
                 <div className="draft-actions">
                   <button
@@ -2863,7 +3019,7 @@ function ChannelManagerSection({ channels, niches, settings, act, busy, setError
   );
 }
 
-function AnalyticsSection({ channels }) {
+function AnalyticsSection({ channels, setError }) {
   const [selectedId, setSelectedId] = useState('');
   const [days, setDays] = useState(28);
   const [report, setReport] = useState(null);
@@ -2876,9 +3032,12 @@ function AnalyticsSection({ channels }) {
   async function fetchReport() {
     if (!selectedId) return;
     setLoading(true);
+    setError?.('');
     try {
       const data = await api(`/analytics/${selectedId}?days=${days}`);
       setReport(data);
+    } catch (err) {
+      setError?.(err?.message || 'Could not load channel analytics.');
     } finally {
       setLoading(false);
     }
@@ -3045,7 +3204,7 @@ function TopicDiscoverySection({ trends, niches, channels, act, busy, setNotice,
         </div>
       </div>
 
-      <div className="form-grid" style={{ gridTemplateColumns: '1fr 1fr 1fr auto', alignItems: 'end' }}>
+      <div className="form-grid-discovery">
         <label>
           Topic category
           <select value={niche} onChange={(e) => setNiche(e.target.value)}>
@@ -3098,10 +3257,10 @@ function TopicDiscoverySection({ trends, niches, channels, act, busy, setNotice,
 
       <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', marginBottom: 14 }}>
         <input
+          className="story-filter-input"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           placeholder="Filter stories…"
-          style={{ width: 220 }}
         />
         <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} style={{ width: 'auto' }}>
           <option value="all">All stories</option>
@@ -3310,6 +3469,7 @@ function VideoStudioPage({
   published,
   dashboard,
   settings,
+  trainingProfiles = [],
   firebaseUser,
   preselectedTrend,
   onClearPreselectedTrend,
@@ -3317,30 +3477,74 @@ function VideoStudioPage({
   onClearFocusedDraft,
   onCampaignStarted,
   onOpenChannels,
+  onOpenTraining,
   onDownloadSrt,
+  onWipeVideos,
   act,
   busy,
   setError,
   showToast,
 }) {
+  const [confirmWipeOpen, setConfirmWipeOpen] = useState(false);
+
   return (
     <>
-      <div className="subtabs">
-        <button
-          type="button"
-          className={`subtab ${subtab === 'create' ? 'active' : ''}`}
-          onClick={() => setSubtab('create')}
-        >
-          Create &amp; Plan Campaign
-        </button>
-        <button
-          type="button"
-          className={`subtab ${subtab === 'review' ? 'active' : ''}`}
-          onClick={() => setSubtab('review')}
-        >
-          Review, Captions &amp; Upload ({drafts.length})
-        </button>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 14 }}>
+        <div className="subtabs" style={{ marginBottom: 0 }}>
+          <button
+            type="button"
+            className={`subtab ${subtab === 'create' ? 'active' : ''}`}
+            onClick={() => setSubtab('create')}
+          >
+            Create &amp; Plan Campaign
+          </button>
+          <button
+            type="button"
+            className={`subtab ${subtab === 'review' ? 'active' : ''}`}
+            onClick={() => setSubtab('review')}
+          >
+            Review, Captions &amp; Upload ({drafts.length})
+          </button>
+        </div>
+
+        {drafts.length > 0 && onWipeVideos && (
+          <button
+            type="button"
+            className="button danger-soft sm"
+            disabled={busy}
+            onClick={() => setConfirmWipeOpen((v) => !v)}
+          >
+            <Trash2 size={14} /> Wipe Videos &amp; Scripts
+          </button>
+        )}
       </div>
+
+      {confirmWipeOpen && (
+        <div className="panel" style={{ marginBottom: 16, borderColor: 'var(--err-border)', background: 'var(--err-bg)' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+            <div>
+              <b style={{ color: 'var(--err-text)' }}>Wipe all current renders, queue jobs &amp; scripts</b>
+              <div className="meta-line">Stops active video renders and clears scripts while keeping your channels and AI settings intact.</div>
+            </div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button
+                type="button"
+                className="danger-btn"
+                disabled={busy}
+                onClick={async () => {
+                  await onWipeVideos();
+                  setConfirmWipeOpen(false);
+                }}
+              >
+                Confirm Wipe
+              </button>
+              <button type="button" className="button secondary" onClick={() => setConfirmWipeOpen(false)}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {subtab === 'create' ? (
         <CreateAndPlanSection
@@ -3348,12 +3552,15 @@ function VideoStudioPage({
           trends={trends}
           assets={assets}
           settings={settings}
+          trainingProfiles={trainingProfiles}
           preselectedTrend={preselectedTrend}
           onClearPreselectedTrend={onClearPreselectedTrend}
           onCampaignStarted={onCampaignStarted}
           onOpenChannels={onOpenChannels}
+          onOpenTraining={onOpenTraining}
           act={act}
           busy={busy}
+          setError={setError}
           showToast={showToast}
         />
       ) : (
@@ -3364,6 +3571,7 @@ function VideoStudioPage({
           published={published}
           dashboard={dashboard}
           settings={settings}
+          trainingProfiles={trainingProfiles}
           firebaseUser={firebaseUser}
           focusedDraftId={focusedDraftId}
           onClearFocusedDraft={onClearFocusedDraft}
@@ -3372,6 +3580,7 @@ function VideoStudioPage({
           act={act}
           busy={busy}
           setError={setError}
+          showToast={showToast}
         />
       )}
     </>
@@ -3383,12 +3592,15 @@ function CreateAndPlanSection({
   trends,
   assets,
   settings,
+  trainingProfiles = [],
   preselectedTrend,
   onClearPreselectedTrend,
   onCampaignStarted,
   onOpenChannels,
+  onOpenTraining,
   act,
   busy,
+  setError,
   showToast,
 }) {
   const [channelId, setChannelId] = useState('');
@@ -3404,6 +3616,9 @@ function CreateAndPlanSection({
   const [rights, setRights] = useState('user_owned');
   const [includeNarration, setIncludeNarration] = useState(true);
   const [subtitleStyle, setSubtitleStyle] = useState('Bold');
+  const [presenterMode, setPresenterMode] = useState(settings.presenter_mode || 'auto');
+  const [selectedTrainingId, setSelectedTrainingId] = useState('');
+  const [ttsEffect, setTtsEffect] = useState(settings.tts_effect || 'studio');
 
   const [contentKind, setContentKind] = useState('Educational Explainer');
   const [audience, setAudience] = useState('General viewers & beginners');
@@ -3479,6 +3694,8 @@ function CreateAndPlanSection({
             language,
             tone,
             duration_seconds: Number(durationSeconds),
+            presenter_mode: presenterMode,
+            training_profile_id: selectedTrainingId ? Number(selectedTrainingId) : undefined,
             provider,
             model: selectedModel || undefined,
           }),
@@ -3489,6 +3706,9 @@ function CreateAndPlanSection({
             body: JSON.stringify({
               include_narration: includeNarration,
               subtitle_style: subtitleStyle,
+              presenter_mode: presenterMode,
+              tts_effect: ttsEffect,
+              training_profile_id: selectedTrainingId ? Number(selectedTrainingId) : undefined,
               async: true,
             }),
           });
@@ -3522,6 +3742,8 @@ function CreateAndPlanSection({
           tone,
           duration_seconds: Number(durationSeconds),
           subtitle_style: subtitleStyle,
+          presenter_mode: presenterMode,
+          training_profile_id: selectedTrainingId ? Number(selectedTrainingId) : undefined,
           auto_research: planAutoResearch,
           auto_render: planAutoRender,
           include_narration: includeNarration,
@@ -3649,8 +3871,8 @@ function CreateAndPlanSection({
           <label>
             Captions style
             <select value={subtitleStyle} onChange={(e) => setSubtitleStyle(e.target.value)}>
-              <option value="Bold">Bold Shorts/Reels captions</option>
-              <option value="High Contrast">Boxed high contrast</option>
+              <option value="Bold">Clean bold outline (Recommended)</option>
+              <option value="High Contrast">High contrast strong outline</option>
               <option value="Minimal">Minimal clean</option>
               <option value="None">No burned-in captions (.srt only)</option>
             </select>
@@ -3679,6 +3901,52 @@ function CreateAndPlanSection({
             </select>
           </label>
           <label>
+            Voiceover mastering effect
+            <select
+              value={ttsEffect}
+              disabled={busy || !includeNarration}
+              onChange={(e) => {
+                const nextEffect = e.target.value;
+                setTtsEffect(nextEffect);
+                void act(
+                  () =>
+                    api('/settings', {
+                      method: 'PATCH',
+                      body: JSON.stringify({ tts_effect: nextEffect }),
+                    }),
+                  'Voiceover mastering preset updated',
+                );
+              }}
+            >
+              {TTS_EFFECT_OPTIONS.map((fx) => (
+                <option key={fx.id} value={fx.id}>
+                  {fx.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Video presenter visuals
+            <select value={presenterMode} onChange={(e) => setPresenterMode(e.target.value)}>
+              {PRESENTER_MODE_OPTIONS.map((pm) => (
+                <option key={pm.id} value={pm.id}>
+                  {pm.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            AI character &amp; style profile
+            <select value={selectedTrainingId} onChange={(e) => setSelectedTrainingId(e.target.value)}>
+              <option value="">Use Channel / Studio Default</option>
+              {trainingProfiles.map((tp) => (
+                <option key={tp.id} value={tp.id}>
+                  {tp.name} ({tp.character_design?.characterName || 'Alex'})
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
             AI Provider
             <select value={provider} onChange={(e) => setProvider(e.target.value)}>
               <option value="gemini">Google Gemini (Free Tier)</option>
@@ -3700,6 +3968,23 @@ function CreateAndPlanSection({
             )}
           </label>
         </div>
+
+        <div className="helper-hint" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <span>
+            When a scene needs real-world visuals, ContentOS searches verified photos. When explaining steps, facts, or numbers (or in <b>Animated Character Always</b> mode), your animated explainer character presents on stage—no random AI shapes or distracting wave bars.
+          </span>
+          {onOpenTraining && (
+            <button type="button" className="button secondary sm" onClick={onOpenTraining}>
+              <Palette size={13} /> Customize Character &amp; Train AI
+            </button>
+          )}
+        </div>
+
+        <VoiceoverCheckerWidget
+          defaultVoice={settings.tts_voice || 'Kore'}
+          defaultEffect={ttsEffect}
+          compact
+        />
 
         {modelError && (
           <div className="error-banner" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 8 }}>
@@ -3886,6 +4171,7 @@ function ReviewAndUploadSection({
   act,
   busy,
   setError,
+  showToast,
 }) {
   const [selectedDraftId, setSelectedDraftId] = useState('');
   const [privacyStatus, setPrivacyStatus] = useState('private');
@@ -3900,7 +4186,19 @@ function ReviewAndUploadSection({
   const [showSrtEditor, setShowSrtEditor] = useState(false);
   const [srtDraftText, setSrtDraftText] = useState('');
   const [previewUrls, setPreviewUrls] = useState({});
+  const previewBlobUrlsRef = useRef(new Set());
+  const [regeneratingId, setRegeneratingId] = useState(null);
   const uploadBoxRef = useRef(null);
+
+  useEffect(() => {
+    const tracked = previewBlobUrlsRef.current;
+    return () => {
+      for (const u of tracked) {
+        URL.revokeObjectURL(u);
+      }
+      tracked.clear();
+    };
+  }, []);
 
   const selectedDraft = drafts.find((d) => String(d.id) === selectedDraftId) || null;
   const selectedChannel = selectedDraft ? channels.find((c) => c.id === selectedDraft.channel_id) : null;
@@ -3974,9 +4272,15 @@ function ReviewAndUploadSection({
   async function loadVideoPreview(draft) {
     try {
       setError('');
+      const prevUrl = previewUrls[draft.id];
+      if (prevUrl && prevUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(prevUrl);
+        previewBlobUrlsRef.current.delete(prevUrl);
+      }
       if (draft.rendered_url) {
         try {
           const blobUrl = await fetchAuthenticatedBlobUrl(draft.rendered_url);
+          previewBlobUrlsRef.current.add(blobUrl);
           setPreviewUrls((prev) => ({ ...prev, [draft.id]: blobUrl }));
           return;
         } catch (localErr) {
@@ -3988,6 +4292,36 @@ function ReviewAndUploadSection({
       }
     } catch (err) {
       setError(err.message);
+    }
+  }
+
+  async function regenerateDraft(draft, options = {}) {
+    if (!draft?.id) return;
+    setRegeneratingId(draft.id);
+    try {
+      const res = await act(() =>
+        api(`/content/${draft.id}/regenerate`, {
+          method: 'POST',
+          body: JSON.stringify({
+            prefer_alternate_model: options.prefer_alternate_model !== false,
+          }),
+        }),
+      );
+      if (res) {
+        const oldUrl = previewUrls[draft.id];
+        if (oldUrl && oldUrl.startsWith('blob:')) {
+          URL.revokeObjectURL(oldUrl);
+          previewBlobUrlsRef.current.delete(oldUrl);
+        }
+        setPreviewUrls((prev) => {
+          const next = { ...prev };
+          delete next[draft.id];
+          return next;
+        });
+        showToast?.(`Script & scenes refreshed using ${res.provider}:${res.model}. Click Render Video to rebuild MP4.`);
+      }
+    } finally {
+      setRegeneratingId(null);
     }
   }
 
@@ -4444,11 +4778,9 @@ function ReviewAndUploadSection({
                   {d.hashtags?.length > 0 && (
                     <div>
                       <h4>Hashtags</h4>
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <div className="hashtag-inline-list">
                         {d.hashtags.map((tag, idx) => (
-                          <span key={idx} className="meta-line" style={{ background: '#f1f5f9', padding: '2px 8px', borderRadius: 6 }}>
-                            {tag}
-                          </span>
+                          <span key={idx}>{tag}</span>
                         ))}
                       </div>
                     </div>
@@ -4456,12 +4788,25 @@ function ReviewAndUploadSection({
                   {d.suggested_scenes?.length > 0 && (
                     <div>
                       <h4>Synced Scenes ({d.suggested_scenes.length})</h4>
-                      <ul style={{ display: 'grid', gap: 6 }}>
+                      <ul style={{ display: 'grid', gap: 8 }}>
                         {d.suggested_scenes.map((sc, idx) => (
                           <li key={idx}>
-                            <b>{sc.timestamp_range || `Scene ${idx + 1}`}:</b> {sc.narration_line || sc.visual_cue}
+                            <b>{sc.timestamp_range || `Scene ${idx + 1}`}:</b> {sc.narration_line || sc.visual_cue}{' '}
+                            <span className="status-text" style={{ fontSize: 11, padding: '1px 6px' }}>
+                              {sc.visual_mode === 'character' ? 'Character Explainer' : 'Relevant Photo + Character Backup'}
+                            </span>
+                            {(sc.key_term || sc.term_explanation || sc.relevant_example) && (
+                              <div className="meta-line" style={{ marginTop: 3 }}>
+                                {sc.key_term ? <strong>Term: {sc.key_term}</strong> : null}
+                                {sc.term_explanation ? ` — ${sc.term_explanation}` : ''}
+                                {sc.relevant_example ? ` · Example: ${sc.relevant_example}` : ''}
+                              </div>
+                            )}
                             {sc.visual_cue && sc.narration_line && (
                               <div className="meta-line">Visual: {sc.visual_cue}</div>
+                            )}
+                            {sc.image_search_query && sc.visual_mode !== 'character' && (
+                              <div className="scene-query-hint">Photo query: {sc.image_search_query}</div>
                             )}
                           </li>
                         ))}
@@ -4527,7 +4872,12 @@ function ReviewAndUploadSection({
                         () =>
                           api(`/content/${d.id}/render`, {
                             method: 'POST',
-                            body: JSON.stringify({ include_narration: true, async: true }),
+                            body: JSON.stringify({
+                              include_narration: true,
+                              presenter_mode: d.presenter_mode || settings.presenter_mode || 'auto',
+                              tts_effect: settings.tts_effect || 'studio',
+                              async: true,
+                            }),
                           }),
                         'Video render started',
                       )
@@ -4535,6 +4885,47 @@ function ReviewAndUploadSection({
                   >
                     <Video size={14} /> {d.status === 'rendering' ? 'Rendering…' : d.rendered_url ? 'Re-Render Video' : 'Render Video'}
                   </button>
+                  {d.status !== 'canceled' && d.status !== 'published' && d.status !== 'rendering' && (
+                    <button
+                      type="button"
+                      className="button subtle sm"
+                      disabled={busy}
+                      title="Render this video using the Animated Explainer Character on every scene"
+                      onClick={() =>
+                        act(
+                          () =>
+                            api(`/content/${d.id}/render`, {
+                              method: 'POST',
+                              body: JSON.stringify({
+                                include_narration: true,
+                                presenter_mode: 'character_only',
+                                tts_effect: settings.tts_effect || 'studio',
+                                async: true,
+                              }),
+                            }),
+                          'Re-rendering with Animated Character presenter…',
+                        )
+                      }
+                    >
+                      <UserCheck size={13} /> Character Render
+                    </button>
+                  )}
+                  {d.status !== 'canceled' && d.status !== 'published' && (
+                    <button
+                      type="button"
+                      className="button secondary sm"
+                      disabled={busy || regeneratingId === d.id}
+                      title="Ask an alternate free AI model to rewrite a sharper, topic-locked script and scene queries"
+                      onClick={() => regenerateDraft(d, { prefer_alternate_model: true })}
+                    >
+                      {regeneratingId === d.id ? (
+                        <LoaderCircle size={13} className="spin" />
+                      ) : (
+                        <RefreshCw size={13} />
+                      )}{' '}
+                      Switch Model &amp; Regenerate
+                    </button>
+                  )}
                   {(d.rendered_url || d.staged_video_url) && (
                     <>
                       <button type="button" className="button secondary sm" onClick={() => loadVideoPreview(d)}>
@@ -4567,7 +4958,7 @@ function ReviewAndUploadSection({
                 </div>
 
                 {previewUrls[d.id] && (
-                  <div>
+                  <div className="video-preview-wrap">
                     <video className="video-preview" controls src={previewUrls[d.id]} />
                   </div>
                 )}
@@ -4594,6 +4985,7 @@ function AccountSettingsPage({
   firebaseUser,
   verifiedMe,
   settings,
+  trainingProfiles = [],
   onRefreshAuth,
   onLogout,
   act,
@@ -4610,7 +5002,7 @@ function AccountSettingsPage({
   const [ollamaStatusErr, setOllamaStatusErr] = useState('');
   const [testingOllama, setTestingOllama] = useState(false);
 
-  const [resetChannelsToo, setResetChannelsToo] = useState(true);
+  const [resetChannelsToo, setResetChannelsToo] = useState(false);
   const [confirmResetStep, setConfirmResetStep] = useState(false);
   const [confirmText, setConfirmText] = useState('');
   const [delError, setDelError] = useState('');
@@ -4836,6 +5228,73 @@ function AccountSettingsPage({
               </select>
             </div>
             <div className="checklist-item">
+              <span>Voiceover Mastering Effect</span>
+              <select
+                style={{ width: 'auto' }}
+                value={settings.tts_effect || 'studio'}
+                disabled={busy || settings.tts_provider === 'none'}
+                onChange={(e) =>
+                  act(
+                    () => api('/settings', { method: 'PATCH', body: JSON.stringify({ tts_effect: e.target.value }) }),
+                    `Voiceover effect changed to ${e.target.value}`,
+                  )
+                }
+              >
+                {TTS_EFFECT_OPTIONS.map((fx) => (
+                  <option key={fx.id} value={fx.id}>
+                    {fx.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="checklist-item">
+              <span>Default Video Visual Mode</span>
+              <select
+                style={{ width: 'auto' }}
+                value={settings.presenter_mode || 'auto'}
+                disabled={busy}
+                onChange={(e) =>
+                  act(
+                    () => api('/settings', { method: 'PATCH', body: JSON.stringify({ presenter_mode: e.target.value }) }),
+                    'Default presenter mode updated',
+                  )
+                }
+              >
+                {PRESENTER_MODE_OPTIONS.map((pm) => (
+                  <option key={pm.id} value={pm.id}>
+                    {pm.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="checklist-item">
+              <span>Active Trained AI Profile</span>
+              <select
+                style={{ width: 'auto' }}
+                value={settings.active_training_profile_id || ''}
+                disabled={busy}
+                onChange={(e) =>
+                  act(
+                    () =>
+                      api('/settings', {
+                        method: 'PATCH',
+                        body: JSON.stringify({
+                          active_training_profile_id: e.target.value ? Number(e.target.value) : null,
+                        }),
+                      }),
+                    e.target.value ? 'Default AI training profile updated' : 'Cleared global AI training profile',
+                  )
+                }
+              >
+                <option value="">None (Standard Studio AI)</option>
+                {trainingProfiles.map((tp) => (
+                  <option key={tp.id} value={tp.id}>
+                    {tp.name} ({tp.character_design?.characterName || 'Alex'})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="checklist-item">
               <span>Test Mode (Blocks live platform uploads)</span>
               <button
                 type="button"
@@ -4883,14 +5342,22 @@ function AccountSettingsPage({
               </div>
             </div>
           </div>
+
+          <VoiceoverCheckerWidget
+            defaultVoice={settings.tts_voice || 'Kore'}
+            defaultEffect={settings.tts_effect || 'studio'}
+          />
         </section>
 
         <form className="panel" onSubmit={saveAndTestOllama}>
           <div className="panel-header">
             <div>
               <h2>AI Brain &amp; Local Ollama Setup</h2>
-              <p>Use free-tier Gemini automatically or connect your PC’s Ollama via a live Cloudflare / ngrok tunnel.</p>
+              <p>Use free-tier Gemini automatically (with built-in backup failover between free models) or connect your PC’s Ollama via a live Cloudflare / ngrok tunnel.</p>
             </div>
+          </div>
+          <div className="helper-hint" style={{ marginTop: 12, marginBottom: 4 }}>
+            Automatic Model Failover is active: if your chosen free model stalls or hits a quota limit, ContentOS automatically tries backup free models (Gemini 4 Hydrogen ↔ Gemini 3.1 Flash Lite) or your alternate configured provider.
           </div>
           <div className="form-grid">
             <label>
@@ -4982,8 +5449,8 @@ function AccountSettingsPage({
             <div className="meta-line">
               1. Start Ollama locally (leave open):
             </div>
-            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-              <code style={{ flex: 1, fontSize: 12 }}>ollama serve</code>
+            <div className="code-cmd-row">
+              <code>ollama serve</code>
               <button
                 type="button"
                 className="button secondary sm"
@@ -4998,8 +5465,8 @@ function AccountSettingsPage({
             <div className="meta-line">
               2. Expose port 11434 with Cloudflare Tunnel (note the required <code>--http-host-header</code> flag):
             </div>
-            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-              <code style={{ flex: 1, fontSize: 12, wordBreak: 'break-all' }}>
+            <div className="code-cmd-row">
+              <code>
                 cloudflared tunnel --url http://localhost:11434 --http-host-header=&quot;localhost:11434&quot;
               </code>
               <button
@@ -5172,6 +5639,978 @@ function AccountSettingsPage({
             </button>
           </div>
         </section>
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================================
+   6. VOICEOVER TESTER & ANIMATED CHARACTER / AI TRAINING STUDIO
+   ============================================================================ */
+
+function VoiceoverCheckerWidget({ defaultVoice = 'Kore', defaultEffect = 'studio', compact = false }) {
+  const [sampleText, setSampleText] = useState(
+    'Here is how your AI presenter delivers clear, studio-mastered voiceover for every detail scene.',
+  );
+  const [testing, setTesting] = useState(false);
+  const [testError, setTestError] = useState('');
+  const [audioUrl, setAudioUrl] = useState('');
+  const [lastMeta, setLastMeta] = useState(null);
+  const audioRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (audioUrl) URL.revokeObjectURL(audioUrl);
+    };
+  }, [audioUrl]);
+
+  async function runVoiceCheck() {
+    setTesting(true);
+    setTestError('');
+    try {
+      const res = await api('/ai/tts/preview', {
+        method: 'POST',
+        body: JSON.stringify({
+          text: sampleText,
+          tts_voice: defaultVoice,
+          tts_effect: defaultEffect,
+        }),
+      });
+      const binary = atob(res.audio_base64 || '');
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      const blob = new Blob([bytes], { type: res.audio_mime || 'audio/wav' });
+      const nextUrl = URL.createObjectURL(blob);
+      setAudioUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return nextUrl;
+      });
+      setLastMeta({
+        voice: res.tts_voice || defaultVoice,
+        effect: res.tts_effect || defaultEffect,
+        duration: res.duration_seconds || 0,
+      });
+      setTimeout(() => {
+        try {
+          audioRef.current?.play?.().catch(() => {});
+        } catch {
+          // autoplay prevented by browser policy
+        }
+      }, 60);
+    } catch (err) {
+      setTestError(err.message || 'Voiceover preview failed.');
+    } finally {
+      setTesting(false);
+    }
+  }
+
+  return (
+    <div className="voice-check-card">
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <Headphones size={15} style={{ color: 'var(--accent)' }} />
+          <b style={{ fontSize: 13 }}>Check Voiceover &amp; Mastering Effect</b>
+          <span className="meta-line" style={{ margin: 0 }}>
+            Voice: {defaultVoice} · Effect: {TTS_EFFECT_OPTIONS.find((x) => x.id === defaultEffect)?.label || defaultEffect}
+          </span>
+        </div>
+        <button
+          type="button"
+          className="button secondary sm"
+          disabled={testing || sampleText.trim().length < 3}
+          onClick={runVoiceCheck}
+        >
+          {testing ? <LoaderCircle size={13} className="spin" /> : <Volume2 size={13} />}
+          {testing ? 'Mastering…' : 'Check Voiceover & Effect'}
+        </button>
+      </div>
+
+      {!compact && (
+        <input
+          value={sampleText}
+          onChange={(e) => setSampleText(e.target.value)}
+          placeholder="Type a line to hear how this speaker and mastering effect sound…"
+        />
+      )}
+
+      {testError && (
+        <div className="error-banner" style={{ margin: 0 }}>
+          <AlertTriangle size={14} />
+          <span>{testError}</span>
+        </div>
+      )}
+
+      {audioUrl && (
+        <div style={{ display: 'grid', gap: 6 }}>
+          <audio ref={audioRef} className="voice-audio-player" controls src={audioUrl} />
+          {lastMeta && (
+            <div className="meta-line" style={{ margin: 0 }}>
+              Mastered {lastMeta.duration}s clip · {lastMeta.voice} · {lastMeta.effect}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function CharacterStagePreview({ design = DEFAULT_CHARACTER_DESIGN, sampleLine = '' }) {
+  const [animating, setAnimating] = useState(true);
+  const [poseIndex, setPoseIndex] = useState(1);
+
+  useEffect(() => {
+    if (!animating) return;
+    const id = setInterval(() => {
+      setPoseIndex((p) => (p + 1) % 4);
+    }, 340);
+    return () => clearInterval(id);
+  }, [animating]);
+
+  const d = { ...DEFAULT_CHARACTER_DESIGN, ...(design || {}) };
+  const bobY = poseIndex === 1 ? -8 : poseIndex === 2 ? -4 : poseIndex === 3 ? -2 : 0;
+  const headTilt = poseIndex === 1 ? -1.8 : poseIndex === 2 ? 1.5 : 0;
+  const isBlinking = poseIndex === 3;
+  const displayHeadline = (sampleLine || 'Today we break down 3 simple steps any creator can start using right away.').slice(0, 96);
+
+  return (
+    <div className="character-preview-shell">
+      <div className="character-stage-frame" aria-label={`Live animated character preview for ${d.characterName}`}>
+        <svg viewBox="0 0 1080 1920" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <linearGradient id="charStudioBg" x1="0" y1="0" x2="0.8" y2="1">
+              <stop offset="0%" stopColor={d.bgColor || '#0f172a'} />
+              <stop offset="100%" stopColor="#04060d" />
+            </linearGradient>
+            <radialGradient id="charStageGlow" cx="50%" cy="62%" r="54%">
+              <stop offset="0%" stopColor={d.accentColor || '#38bdf8'} stopOpacity="0.22" />
+              <stop offset="100%" stopColor={d.bgColor || '#0f172a'} stopOpacity="0" />
+            </radialGradient>
+          </defs>
+
+          <rect width="1080" height="1920" fill="url(#charStudioBg)" />
+          <rect width="1080" height="1920" fill="url(#charStageGlow)" />
+
+          {/* Upper-Stage Explainer Detail Board */}
+          <rect
+            x="76"
+            y="232"
+            width="928"
+            height="480"
+            rx="28"
+            fill="#090d16"
+            fillOpacity="0.88"
+            stroke={d.accentColor || '#38bdf8'}
+            strokeOpacity="0.55"
+            strokeWidth="3"
+          />
+          <rect x="76" y="232" width="928" height="72" rx="28" fill={d.accentColor || '#38bdf8'} fillOpacity="0.14" />
+          <text
+            x="128"
+            y="278"
+            fill={d.accentColor || '#38bdf8'}
+            fontFamily="Noto Sans, sans-serif"
+            fontSize="26"
+            fontWeight="700"
+            letterSpacing="2"
+          >
+            EXPLAINER 01 / 04
+          </text>
+          <rect
+            x="800"
+            y="262"
+            width={110 + poseIndex * 22}
+            height="10"
+            rx="5"
+            fill={d.accentColor || '#38bdf8'}
+            fillOpacity="0.72"
+          />
+          <foreignObject x="122" y="340" width="836" height="330">
+            <div
+              xmlns="http://www.w3.org/1999/xhtml"
+              style={{
+                color: '#f8fafc',
+                fontFamily: 'Plus Jakarta Sans, DM Sans, sans-serif',
+                fontSize: '42px',
+                fontWeight: 700,
+                lineHeight: 1.32,
+              }}
+            >
+              {displayHeadline}
+            </div>
+          </foreignObject>
+
+          {/* Animated Character */}
+          <g transform={`translate(540, ${1180 + bobY})`}>
+            <ellipse cx="0" cy="315" rx="220" ry="30" fill="#020617" opacity="0.55" />
+
+            {/* Left arm */}
+            {poseIndex === 2 ? (
+              <>
+                <path d="M -118 145 Q -198 125 -208 42" fill="none" stroke={d.outfitColor} strokeWidth="48" strokeLinecap="round" />
+                <circle cx="-210" cy="28" r="26" fill={d.skinTone} />
+              </>
+            ) : (
+              <>
+                <path d="M -118 145 Q -184 180 -178 260" fill="none" stroke={d.outfitColor} strokeWidth="48" strokeLinecap="round" />
+                <circle cx="-176" cy="264" r="25" fill={d.skinTone} />
+              </>
+            )}
+
+            {/* Right arm */}
+            {poseIndex === 1 ? (
+              <>
+                <path d="M 118 145 Q 198 115 215 10" fill="none" stroke={d.outfitColor} strokeWidth="48" strokeLinecap="round" />
+                <circle cx="218" cy="-4" r="26" fill={d.skinTone} />
+                <path d="M 218 -14 L 222 -52" stroke={d.skinTone} strokeWidth="15" strokeLinecap="round" />
+              </>
+            ) : poseIndex === 2 ? (
+              <>
+                <path d="M 118 145 Q 204 128 228 36" fill="none" stroke={d.outfitColor} strokeWidth="48" strokeLinecap="round" />
+                <circle cx="230" cy="22" r="27" fill={d.skinTone} />
+                <path d="M 225 6 L 246 -28" stroke={d.skinTone} strokeWidth="14" strokeLinecap="round" />
+              </>
+            ) : (
+              <>
+                <path d="M 118 145 Q 186 175 182 260" fill="none" stroke={d.outfitColor} strokeWidth="48" strokeLinecap="round" />
+                <circle cx="180" cy="264" r="25" fill={d.skinTone} />
+              </>
+            )}
+
+            {/* Torso */}
+            <path d="M -154 310 L -132 142 Q -122 104 -60 96 L 60 96 Q 122 104 132 142 L 154 310 Z" fill={d.outfitColor} />
+            <path d="M -46 96 L 0 198 L 46 96 Z" fill="#f8fafc" opacity="0.92" />
+            <path d="M -78 100 L -24 205 L -62 214 Z" fill={d.accentColor} opacity="0.9" />
+            <path d="M 78 100 L 24 205 L 62 214 Z" fill={d.accentColor} opacity="0.9" />
+            {d.accessories === 'collar_mic' && (
+              <g transform="translate(46, 178)">
+                <rect x="-10" y="-16" width="20" height="32" rx="6" fill="#0f172a" stroke={d.accentColor} strokeWidth="3" />
+                <circle cx="0" cy="-4" r="3.5" fill="#22c55e" />
+              </g>
+            )}
+
+            {/* Neck */}
+            <rect x="-28" y="42" width="56" height="72" rx="24" fill={d.skinTone} />
+
+            {/* Head */}
+            <g transform={`rotate(${headTilt} 0 -10)`}>
+              {d.hairStyle === 'wavy' && (
+                <path
+                  d="M -98 -28 Q -114 45 -86 105 L 86 105 Q 114 45 98 -28 Q 92 -118 0 -122 Q -92 -118 -98 -28 Z"
+                  fill={d.hairColor}
+                />
+              )}
+              {d.hairStyle === 'bun' && (
+                <>
+                  <circle cx="0" cy="-126" r="42" fill={d.hairColor} />
+                  <ellipse cx="0" cy="-35" rx="92" ry="86" fill={d.hairColor} />
+                </>
+              )}
+              {d.hairStyle === 'spiky' && <ellipse cx="0" cy="-36" rx="90" ry="82" fill={d.hairColor} />}
+              {d.hairStyle === 'hijab' && (
+                <path
+                  d="M -102 -20 Q -112 78 -78 135 L 78 135 Q 112 78 102 -20 Q 94 -120 0 -122 Q -94 -120 -102 -20 Z"
+                  fill={d.accentColor}
+                />
+              )}
+              {(d.hairStyle === 'short' || !d.hairStyle) && (
+                <ellipse cx="0" cy="-42" rx="90" ry="76" fill={d.hairColor} />
+              )}
+
+              <circle cx="-82" cy="-4" r="18" fill={d.skinTone} />
+              <circle cx="82" cy="-4" r="18" fill={d.skinTone} />
+              <rect x="-78" y="-92" width="156" height="170" rx="74" fill={d.skinTone} />
+              <ellipse cx="-48" cy="14" rx="15" ry="8" fill="#fb7185" opacity="0.22" />
+              <ellipse cx="48" cy="14" rx="15" ry="8" fill="#fb7185" opacity="0.22" />
+
+              {/* Eyebrows & Eyes */}
+              <path
+                d={`M -46 ${poseIndex === 1 || poseIndex === 2 ? -35 : -31} Q -28 ${poseIndex === 1 || poseIndex === 2 ? -43 : -39} -12 ${poseIndex === 1 || poseIndex === 2 ? -35 : -31}`}
+                fill="none"
+                stroke="#0f172a"
+                strokeWidth="6"
+                strokeLinecap="round"
+              />
+              <path
+                d={`M 12 ${poseIndex === 1 || poseIndex === 2 ? -35 : -31} Q 28 ${poseIndex === 1 || poseIndex === 2 ? -43 : -39} 46 ${poseIndex === 1 || poseIndex === 2 ? -35 : -31}`}
+                fill="none"
+                stroke="#0f172a"
+                strokeWidth="6"
+                strokeLinecap="round"
+              />
+              {isBlinking ? (
+                <>
+                  <path d="M -42 -12 Q -28 -4 -14 -12" fill="none" stroke="#0f172a" strokeWidth="5.5" strokeLinecap="round" />
+                  <path d="M 14 -12 Q 28 -4 42 -12" fill="none" stroke="#0f172a" strokeWidth="5.5" strokeLinecap="round" />
+                </>
+              ) : (
+                <>
+                  <ellipse cx="-28" cy="-12" rx="12" ry="14" fill="#ffffff" />
+                  <ellipse cx="28" cy="-12" rx="12" ry="14" fill="#ffffff" />
+                  <circle cx={poseIndex === 1 ? -26 : -28} cy="-13" r="7.5" fill="#0f172a" />
+                  <circle cx={poseIndex === 1 ? 30 : 28} cy="-13" r="7.5" fill="#0f172a" />
+                  <circle cx="-31" cy="-17" r="2.8" fill="#ffffff" />
+                  <circle cx="25" cy="-17" r="2.8" fill="#ffffff" />
+                </>
+              )}
+
+              {/* Talking Mouth */}
+              {poseIndex === 0 && (
+                <path d="M -24 28 Q 0 42 24 28" fill="none" stroke="#1e293b" strokeWidth="5.5" strokeLinecap="round" />
+              )}
+              {poseIndex === 1 && (
+                <>
+                  <ellipse cx="0" cy="32" rx="16" ry="12" fill="#7f1d1d" stroke="#1e293b" strokeWidth="4" />
+                  <path d="M -10 27 Q 0 24 10 27" stroke="#f8fafc" strokeWidth="3.5" strokeLinecap="round" />
+                </>
+              )}
+              {poseIndex === 2 && (
+                <>
+                  <ellipse cx="0" cy="33" rx="20" ry="15" fill="#7f1d1d" stroke="#1e293b" strokeWidth="4" />
+                  <path d="M -13 27 Q 0 24 13 27" stroke="#f8fafc" strokeWidth="3.5" strokeLinecap="round" />
+                  <ellipse cx="0" cy="40" rx="10" ry="5" fill="#f87171" />
+                </>
+              )}
+              {poseIndex === 3 && (
+                <ellipse cx="0" cy="31" rx="13" ry="7" fill="#7f1d1d" stroke="#1e293b" strokeWidth="4" />
+              )}
+
+              {/* Front hair */}
+              {d.hairStyle === 'wavy' && (
+                <path d="M -88 -36 Q -42 -106 8 -96 Q 68 -102 88 -34 Q 54 -62 0 -54 Q -52 -64 -88 -36 Z" fill={d.hairColor} />
+              )}
+              {d.hairStyle === 'bun' && (
+                <path d="M -84 -32 Q -38 -96 0 -86 Q 42 -96 84 -32 Q 44 -58 0 -54 Q -46 -58 -84 -32 Z" fill={d.hairColor} />
+              )}
+              {d.hairStyle === 'spiky' && (
+                <path d="M -88 -26 L -74 -92 L -36 -74 L -8 -124 L 24 -76 L 68 -108 L 88 -26 Q 44 -58 0 -54 Q -46 -58 -88 -26 Z" fill={d.hairColor} />
+              )}
+              {d.hairStyle === 'hijab' && (
+                <path d="M -86 -20 Q -74 -100 0 -104 Q 74 -100 86 -20 Q 52 -58 0 -58 Q -52 -58 -86 -20 Z" fill={d.accentColor} />
+              )}
+              {(d.hairStyle === 'short' || !d.hairStyle) && (
+                <path d="M -84 -30 Q -52 -96 4 -94 Q 62 -92 84 -30 Q 44 -56 0 -52 Q -46 -56 -84 -30 Z" fill={d.hairColor} />
+              )}
+
+              {/* Glasses / Headset */}
+              {d.accessories === 'glasses' && (
+                <g fill="none" stroke="#e2e8f0" strokeWidth="5">
+                  <rect x="-56" y="-29" width="48" height="34" rx="10" fill="#38bdf8" fillOpacity="0.1" />
+                  <rect x="8" y="-29" width="48" height="34" rx="10" fill="#38bdf8" fillOpacity="0.1" />
+                  <line x1="-8" y1="-14" x2="8" y2="-14" />
+                </g>
+              )}
+              {d.accessories === 'headset' && (
+                <g>
+                  <path d="M -88 -16 A 90 96 0 0 1 88 -16" fill="none" stroke={d.accentColor} strokeWidth="11" strokeLinecap="round" />
+                  <rect x="-98" y="-28" width="22" height="48" rx="10" fill="#1e293b" stroke={d.accentColor} strokeWidth="4" />
+                  <rect x="76" y="-28" width="22" height="48" rx="10" fill="#1e293b" stroke={d.accentColor} strokeWidth="4" />
+                  <path d="M 86 14 Q 62 46 22 42" fill="none" stroke="#cbd5e1" strokeWidth="5" strokeLinecap="round" />
+                  <circle cx="18" cy="42" r="7" fill={d.accentColor} />
+                </g>
+              )}
+            </g>
+          </g>
+
+          {/* Bottom Presenter Label */}
+          <rect
+            x="240"
+            y="1456"
+            width="600"
+            height="58"
+            rx="14"
+            fill="#090d16"
+            fillOpacity="0.88"
+            stroke={d.accentColor || '#38bdf8'}
+            strokeOpacity="0.45"
+            strokeWidth="2"
+          />
+          <circle cx="282" cy="1485" r="8" fill={d.accentColor || '#38bdf8'} />
+          <text x="308" y="1494" fill="#e2e8f0" fontFamily="Noto Sans, sans-serif" fontSize="26" fontWeight="600">
+            {(d.characterName || 'Alex').slice(0, 20)}
+            {d.roleTitle ? ` · ${d.roleTitle.slice(0, 22)}` : ''}
+          </text>
+        </svg>
+      </div>
+
+      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+        <button type="button" className="button secondary sm" onClick={() => setAnimating((v) => !v)}>
+          {animating ? <Pause size={13} /> : <Play size={13} />}
+          {animating ? 'Pause Motion' : 'Animate Character'}
+        </button>
+        <span className="meta-line" style={{ margin: 0 }}>
+          Pose {poseIndex + 1}/4
+        </span>
+      </div>
+    </div>
+  );
+}
+
+function AiTrainingAndCharactersPage({ trainingData, settings, channels, act, busy, setError, showToast }) {
+  const profiles = trainingData?.profiles || [];
+  const presets = trainingData?.presets || [];
+  const activeProfileId = trainingData?.active_training_profile_id ?? settings?.active_training_profile_id ?? null;
+
+  const [editingId, setEditingId] = useState(null);
+  const [name, setName] = useState('Creator Explainer Studio');
+  const [targetType, setTargetType] = useState('character_and_script');
+  const [baseProvider, setBaseProvider] = useState(settings?.llm_provider || 'gemini');
+  const [baseModel, setBaseModel] = useState(settings?.ollama_model || '');
+  const [systemInstructions, setSystemInstructions] = useState(
+    'Speak like a trusted human teacher. Start with a concrete relatable question, explain numbers cleanly on stage, and avoid vague buzzwords.',
+  );
+  const [styleRules, setStyleRules] = useState(
+    'Keep spoken sentences concise (10-18 words). Use animated character scenes whenever explaining steps, rules, or comparisons.',
+  );
+  const [examples, setExamples] = useState([
+    {
+      user_prompt: 'Why 80% of beginners quit coding in week 2',
+      ideal_output:
+        'Stop memorizing syntax on day one. Here are the two small daily habits that keep beginners building real projects.',
+    },
+  ]);
+  const [characterDesign, setCharacterDesign] = useState({ ...DEFAULT_CHARACTER_DESIGN });
+  const [setActiveOnSave, setSetActiveOnSave] = useState(true);
+
+  const [autoGoal, setAutoGoal] = useState('');
+  const [autoBusy, setAutoBusy] = useState(false);
+  const [ollamaModelName, setOllamaModelName] = useState('');
+  const [trainingOllamaBusy, setTrainingOllamaBusy] = useState(false);
+  const [sampleHeadline, setSampleHeadline] = useState(
+    'No messy stock pictures: when explaining concepts, your animated character takes the stage.',
+  );
+
+  function loadProfileIntoEditor(profile) {
+    setEditingId(profile.id);
+    setName(profile.name || 'Trained Profile');
+    setTargetType(profile.target_type || 'character_and_script');
+    setBaseProvider(profile.base_provider || 'gemini');
+    setBaseModel(profile.base_model || '');
+    setSystemInstructions(profile.system_instructions || '');
+    setStyleRules(profile.style_rules || '');
+    setExamples(Array.isArray(profile.sample_examples) && profile.sample_examples.length ? profile.sample_examples : []);
+    setCharacterDesign({ ...DEFAULT_CHARACTER_DESIGN, ...(profile.character_design || {}) });
+    setOllamaModelName(
+      profile.ollama_custom_model ||
+        `creator-${(profile.character_design?.characterName || 'host').toLowerCase().replace(/[^a-z0-9]/g, '')}-v1`,
+    );
+  }
+
+  function resetToNewProfile() {
+    setEditingId(null);
+    setName('New Character & Script Profile');
+    setTargetType('character_and_script');
+    setBaseProvider(settings?.llm_provider || 'gemini');
+    setBaseModel(settings?.ollama_model || '');
+    setSystemInstructions('');
+    setStyleRules('');
+    setExamples([{ user_prompt: '', ideal_output: '' }]);
+    setCharacterDesign({ ...DEFAULT_CHARACTER_DESIGN });
+    setOllamaModelName('');
+  }
+
+  function updateDesign(patch) {
+    setCharacterDesign((prev) => ({ ...prev, ...patch }));
+  }
+
+  async function runAutoDesign(e) {
+    e.preventDefault();
+    if (autoGoal.trim().length < 4) return;
+    setAutoBusy(true);
+    try {
+      const bp = await api('/training/profiles/auto-design', {
+        method: 'POST',
+        body: JSON.stringify({
+          goal: autoGoal.trim(),
+          target_type: targetType,
+          provider: baseProvider,
+        }),
+      });
+      if (bp) {
+        setName(bp.name || name);
+        setSystemInstructions(bp.system_instructions || '');
+        setStyleRules(bp.style_rules || '');
+        setExamples(Array.isArray(bp.sample_examples) ? bp.sample_examples : []);
+        setCharacterDesign({ ...DEFAULT_CHARACTER_DESIGN, ...(bp.character_design || {}) });
+        if (bp.sample_examples?.[0]?.ideal_output) {
+          setSampleHeadline(bp.sample_examples[0].ideal_output);
+        }
+        showToast?.(`AI designed "${bp.character_design?.characterName || bp.name}" using ${bp.provider}:${bp.model}`);
+      }
+    } catch (err) {
+      const msg = err?.message || 'Auto-design failed';
+      setError?.(msg);
+      showToast?.(msg);
+    } finally {
+      setAutoBusy(false);
+    }
+  }
+
+  async function saveProfile(e) {
+    e.preventDefault();
+    const payload = {
+      name,
+      target_type: targetType,
+      base_provider: baseProvider,
+      base_model: baseModel,
+      system_instructions: systemInstructions,
+      style_rules: styleRules,
+      sample_examples: examples.filter((ex) => ex.user_prompt.trim() || ex.ideal_output.trim()),
+      character_design: characterDesign,
+      set_active: setActiveOnSave,
+    };
+    const saved = await act(async () => {
+      if (editingId) {
+        return api(`/training/profiles/${editingId}`, {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        });
+      }
+      return api('/training/profiles', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+    }, editingId ? 'AI training profile updated & activated' : 'New AI character & training profile saved!');
+    if (saved?.id) {
+      setEditingId(saved.id);
+    }
+  }
+
+  async function runOllamaCustomCompile(profileId) {
+    setTrainingOllamaBusy(true);
+    try {
+      const res = await act(
+        () =>
+          api(`/training/profiles/${profileId}/train-ollama`, {
+            method: 'POST',
+            body: JSON.stringify({
+              base_model: baseModel || settings?.ollama_model || 'llama3.2:latest',
+              custom_model_name:
+                ollamaModelName ||
+                `creator-${(characterDesign.characterName || 'host').toLowerCase().replace(/[^a-z0-9]/g, '')}-v1`,
+            }),
+          }),
+        `Custom Ollama model built successfully!`,
+      );
+      if (res?.trained_model) {
+        setOllamaModelName(res.trained_model);
+      }
+    } finally {
+      setTrainingOllamaBusy(false);
+    }
+  }
+
+  return (
+    <div style={{ display: 'grid', gap: 18 }}>
+      <div className="two-col">
+        <div style={{ display: 'grid', gap: 16 }}>
+          <form className="panel" onSubmit={runAutoDesign}>
+            <div className="panel-header">
+              <div>
+                <h2>Auto-Design Character &amp; Train AI</h2>
+                <p>Describe your channel host, tone, or explainer character and let AI design the full profile &amp; training examples.</p>
+              </div>
+            </div>
+
+            <div className="auth-form" style={{ marginTop: 12 }}>
+              <label>
+                Describe what you want to train
+                <input
+                  value={autoGoal}
+                  onChange={(e) => setAutoGoal(e.target.value)}
+                  placeholder="e.g. Friendly Indian tech mentor with glasses who explains AI apps in simple daily tips"
+                  minLength={4}
+                  required
+                />
+              </label>
+              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                <button type="submit" className="button primary" disabled={busy || autoBusy || autoGoal.trim().length < 4}>
+                  {autoBusy ? <LoaderCircle size={14} className="spin" /> : <Wand2 size={14} />}
+                  {autoBusy ? 'Designing Profile…' : 'Auto-Design with AI'}
+                </button>
+                <button type="button" className="button secondary" onClick={resetToNewProfile}>
+                  <Plus size={14} /> Blank Profile
+                </button>
+              </div>
+            </div>
+
+            {presets.length > 0 && (
+              <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border-subtle)' }}>
+                <div className="meta-line" style={{ marginBottom: 8, fontWeight: 600 }}>
+                  Quick Character Starter Presets
+                </div>
+                <div className="preset-row">
+                  {presets.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      className={`preset-btn ${characterDesign.characterName === p.design?.characterName ? 'active' : ''}`}
+                      onClick={() => updateDesign(p.design)}
+                    >
+                      <span className="preset-swatch" style={{ background: p.design?.outfitColor || '#1d4ed8' }} />
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </form>
+
+          <section className="panel">
+            <div className="panel-header">
+              <div>
+                <h2>Saved Trained Profiles ({profiles.length})</h2>
+                <p>Click any trained persona &amp; animated character to edit, set global default, or compile to Ollama.</p>
+              </div>
+            </div>
+
+            {profiles.length > 0 ? (
+              <div className="training-profile-list">
+                {profiles.map((prof) => {
+                  const isActive = activeProfileId === prof.id;
+                  const boundChannels = channels.filter((ch) => ch.training_profile_id === prof.id);
+                  return (
+                    <article
+                      key={prof.id}
+                      className={`training-profile-card ${isActive ? 'active' : ''}`}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, flexWrap: 'wrap' }}>
+                        <div>
+                          <b style={{ fontSize: 14.5 }}>{prof.name}</b>
+                          <div className="meta-line">
+                            Character: <b>{prof.character_design?.characterName}</b> ({prof.character_design?.roleTitle}) · Mode:{' '}
+                            {prof.character_design?.presenterMode || 'auto'}
+                          </div>
+                          {prof.ollama_custom_model && (
+                            <div className="meta-line">Custom Ollama Model: <code>{prof.ollama_custom_model}</code></div>
+                          )}
+                          {boundChannels.length > 0 && (
+                            <div className="meta-line">
+                              Used by channels: {boundChannels.map((ch) => ch.name).join(', ')}
+                            </div>
+                          )}
+                        </div>
+                        <span className={`status-text ${isActive ? 'ok' : ''}`}>
+                          {isActive ? 'Active Default' : `${prof.sample_examples?.length || 0} examples`}
+                        </span>
+                      </div>
+                      <div className="draft-actions">
+                        <button type="button" className="button secondary sm" onClick={() => loadProfileIntoEditor(prof)}>
+                          Edit Designer
+                        </button>
+                        {!isActive && (
+                          <button
+                            type="button"
+                            className="button primary sm"
+                            disabled={busy}
+                            onClick={() =>
+                              act(
+                                () =>
+                                  api('/settings', {
+                                    method: 'PATCH',
+                                    body: JSON.stringify({
+                                      active_training_profile_id: prof.id,
+                                      presenter_mode: prof.character_design?.presenterMode || 'auto',
+                                    }),
+                                  }),
+                                `Set "${prof.name}" as Studio default`,
+                              )
+                            }
+                          >
+                            Set Default
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="delete-link"
+                          disabled={busy}
+                          onClick={() =>
+                            act(async () => {
+                              const out = await api(`/training/profiles/${prof.id}`, { method: 'DELETE' });
+                              if (editingId === prof.id) setEditingId(null);
+                              return out;
+                            }, 'Training profile deleted')
+                          }
+                        >
+                          <Trash2 size={13} /> Delete
+                        </button>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            ) : (
+              <Empty
+                icon={UserCheck}
+                title="No trained profiles saved yet"
+                body="Use the designer on the right or click Auto-Design above to train your first animated presenter & AI script profile."
+              />
+            )}
+          </section>
+
+          <section className="panel">
+            <div className="panel-header">
+              <div>
+                <h2>Live Voiceover Studio Check</h2>
+                <p>Preview your chosen speaker &amp; FFmpeg mastering filter before generating videos.</p>
+              </div>
+            </div>
+            <VoiceoverCheckerWidget
+              defaultVoice={settings?.tts_voice || 'Kore'}
+              defaultEffect={settings?.tts_effect || 'studio'}
+            />
+          </section>
+        </div>
+
+        <form className="panel" onSubmit={saveProfile}>
+          <div className="panel-header">
+            <div>
+              <h2>{editingId ? `Edit Profile #${editingId}` : 'Character & AI Behavior Designer'}</h2>
+              <p>Customize the animated explainer character, stage colors, AI rules, and training examples.</p>
+            </div>
+          </div>
+
+          <div style={{ marginTop: 14 }}>
+            <CharacterStagePreview design={characterDesign} sampleLine={sampleHeadline} />
+          </div>
+
+          <label style={{ marginTop: 12 }}>
+            Preview explainer board text
+            <input
+              value={sampleHeadline}
+              onChange={(e) => setSampleHeadline(e.target.value)}
+              placeholder="Test how details appear on the character board…"
+            />
+          </label>
+
+          <div className="form-grid">
+            <label>
+              Training Profile Name
+              <input value={name} onChange={(e) => setName(e.target.value)} required minLength={2} />
+            </label>
+            <label>
+              Training Focus
+              <select value={targetType} onChange={(e) => setTargetType(e.target.value)}>
+                <option value="character_and_script">Character + Script Persona</option>
+                <option value="character_design">Animated Character Design</option>
+                <option value="writing_style">Script &amp; Hook Style</option>
+                <option value="channel_persona">Channel Niche Expert</option>
+              </select>
+            </label>
+            <label>
+              Character Name
+              <input
+                value={characterDesign.characterName}
+                onChange={(e) => updateDesign({ characterName: e.target.value })}
+                required
+              />
+            </label>
+            <label>
+              Character Role Title
+              <input
+                value={characterDesign.roleTitle}
+                onChange={(e) => updateDesign({ roleTitle: e.target.value })}
+                placeholder="e.g. Tech Explainer"
+              />
+            </label>
+            <label>
+              Hair Style
+              <select value={characterDesign.hairStyle} onChange={(e) => updateDesign({ hairStyle: e.target.value })}>
+                <option value="short">Short Clean</option>
+                <option value="wavy">Wavy Medium</option>
+                <option value="bun">Top Bun</option>
+                <option value="spiky">Spiky / Dynamic</option>
+                <option value="hijab">Hijab Wrap</option>
+              </select>
+            </label>
+            <label>
+              Accessories
+              <select value={characterDesign.accessories} onChange={(e) => updateDesign({ accessories: e.target.value })}>
+                <option value="glasses">Studio Glasses</option>
+                <option value="headset">Creator Headset Mic</option>
+                <option value="collar_mic">Lapel Collar Mic</option>
+                <option value="none">None</option>
+              </select>
+            </label>
+            <label>
+              Presenter Video Behavior
+              <select
+                value={characterDesign.presenterMode}
+                onChange={(e) => updateDesign({ presenterMode: e.target.value })}
+              >
+                {PRESENTER_MODE_OPTIONS.map((pm) => (
+                  <option key={pm.id} value={pm.id}>
+                    {pm.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Base AI Engine
+              <select value={baseProvider} onChange={(e) => setBaseProvider(e.target.value)}>
+                <option value="gemini">Google Gemini (Free Tier)</option>
+                <option value="ollama">Local Ollama</option>
+              </select>
+            </label>
+          </div>
+
+          <div className="color-grid">
+            <div className="color-field">
+              Skin Tone
+              <div className="color-picker-row">
+                <input type="color" value={characterDesign.skinTone} onChange={(e) => updateDesign({ skinTone: e.target.value })} />
+                <span>{characterDesign.skinTone}</span>
+              </div>
+            </div>
+            <div className="color-field">
+              Hair Color
+              <div className="color-picker-row">
+                <input type="color" value={characterDesign.hairColor} onChange={(e) => updateDesign({ hairColor: e.target.value })} />
+                <span>{characterDesign.hairColor}</span>
+              </div>
+            </div>
+            <div className="color-field">
+              Jacket / Outfit
+              <div className="color-picker-row">
+                <input type="color" value={characterDesign.outfitColor} onChange={(e) => updateDesign({ outfitColor: e.target.value })} />
+                <span>{characterDesign.outfitColor}</span>
+              </div>
+            </div>
+            <div className="color-field">
+              Accent Glow
+              <div className="color-picker-row">
+                <input type="color" value={characterDesign.accentColor} onChange={(e) => updateDesign({ accentColor: e.target.value })} />
+                <span>{characterDesign.accentColor}</span>
+              </div>
+            </div>
+            <div className="color-field">
+              Stage Backdrop
+              <div className="color-picker-row">
+                <input type="color" value={characterDesign.bgColor} onChange={(e) => updateDesign({ bgColor: e.target.value })} />
+                <span>{characterDesign.bgColor}</span>
+              </div>
+            </div>
+          </div>
+
+          <div className="auth-form">
+            <label>
+              AI Persona &amp; System Instructions
+              <textarea
+                rows={3}
+                value={systemInstructions}
+                onChange={(e) => setSystemInstructions(e.target.value)}
+                placeholder="Tell the AI who it is, what domain expertise it brings, and how the explainer character teaches viewers…"
+              />
+            </label>
+            <label>
+              Writing Style &amp; Scene Rules
+              <textarea
+                rows={2}
+                value={styleRules}
+                onChange={(e) => setStyleRules(e.target.value)}
+                placeholder="e.g. Open with a surprising question, keep lines punchy, mark teaching/rule scenes as animated character…"
+              />
+            </label>
+
+            <div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                <b style={{ fontSize: 13 }}>Few-Shot Script Training Examples ({examples.length}/8)</b>
+                {examples.length < 8 && (
+                  <button
+                    type="button"
+                    className="button secondary sm"
+                    onClick={() => setExamples((prev) => [...prev, { user_prompt: '', ideal_output: '' }])}
+                  >
+                    <Plus size={13} /> Add Example
+                  </button>
+                )}
+              </div>
+              <div style={{ display: 'grid', gap: 10 }}>
+                {examples.map((ex, idx) => (
+                  <div className="example-pair-card" key={idx}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <b style={{ fontSize: 12 }}>Example {idx + 1}</b>
+                      <button
+                        type="button"
+                        className="delete-link"
+                        onClick={() => setExamples((prev) => prev.filter((_, j) => j !== idx))}
+                      >
+                        Remove
+                      </button>
+                    </div>
+                    <input
+                      value={ex.user_prompt}
+                      onChange={(e) =>
+                        setExamples((prev) =>
+                          prev.map((item, j) => (j === idx ? { ...item, user_prompt: e.target.value } : item)),
+                        )
+                      }
+                      placeholder="Topic prompt (e.g. Explain compound interest in 30 seconds)"
+                    />
+                    <textarea
+                      rows={2}
+                      value={ex.ideal_output}
+                      onChange={(e) =>
+                        setExamples((prev) =>
+                          prev.map((item, j) => (j === idx ? { ...item, ideal_output: e.target.value } : item)),
+                        )
+                      }
+                      placeholder="Ideal hook & character explanation wording in your voice…"
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={setActiveOnSave}
+                onChange={(e) => setSetActiveOnSave(e.target.checked)}
+              />
+              <span>Set as active Studio default when saved</span>
+            </label>
+
+            <button type="submit" className="button primary wide" disabled={busy || name.trim().length < 2}>
+              <CheckCircle2 size={15} /> {editingId ? 'Save Trained Profile Updates' : 'Save & Activate Training Profile'}
+            </button>
+
+            {editingId && (settings?.ollama_configured || settings?.ollama_url) && (
+              <div className="draft-detail-box" style={{ marginTop: 6 }}>
+                <b style={{ fontSize: 13 }}>Optional: Compile Real Custom Ollama Model</b>
+                <p className="meta-line" style={{ margin: 0 }}>
+                  Builds a persistent Modelfile model on your connected Ollama server baked with these instructions and examples.
+                </p>
+                <div className="form-grid" style={{ margin: '4px 0' }}>
+                  <label>
+                    Base Ollama Model
+                    <input
+                      value={baseModel || settings?.ollama_model || ''}
+                      onChange={(e) => setBaseModel(e.target.value)}
+                      placeholder="llama3.2:latest"
+                    />
+                  </label>
+                  <label>
+                    New Custom Model Name
+                    <input
+                      value={ollamaModelName}
+                      onChange={(e) => setOllamaModelName(e.target.value)}
+                      placeholder="creator-alex-v1"
+                    />
+                  </label>
+                </div>
+                <button
+                  type="button"
+                  className="button secondary sm"
+                  disabled={busy || trainingOllamaBusy}
+                  onClick={() => runOllamaCustomCompile(editingId)}
+                >
+                  {trainingOllamaBusy ? <LoaderCircle size={13} className="spin" /> : <Sparkles size={13} />}
+                  {trainingOllamaBusy ? 'Compiling in Ollama…' : 'Compile Custom Model on Ollama'}
+                </button>
+              </div>
+            )}
+          </div>
+        </form>
       </div>
     </div>
   );

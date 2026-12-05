@@ -1,9 +1,10 @@
 import type Database from 'better-sqlite3';
 import { config } from '../config.ts';
 import { addOwnerLog, getOrInitUserSettings, nowIso } from '../db.ts';
-import { createLlmProvider } from './llm.ts';
+import { generateDraftWithProviderFallback } from './llm.ts';
 import { runPersistentRenderJob } from './media.ts';
 import { publishToInstagramReel, publishToYouTube, createDeterministicIdempotencyKey } from './publishing.ts';
+import { buildTrainedPromptBlock, resolveEffectiveTrainingProfile } from './training.ts';
 
 let workerPaused = false;
 let workerActive = false;
@@ -62,7 +63,29 @@ export function recoverInterruptedJobs(db: Database.Database): number {
 
     addOwnerLog(db, job.owner_uid, 'scheduler', `Recovered interrupted job #${job.id} -> ${nextStatus}`, job.channel_id, 'WARN');
   }
-  return running.length;
+
+  // Restore any already-rendered project erroneously marked 'failed' only because an upload/publish failed
+  const restored = db
+    .prepare(
+      `UPDATE content_projects
+       SET status = 'ready', updated_at = ?
+       WHERE status = 'failed'
+         AND (rendered_path IS NOT NULL OR staged_video_url IS NOT NULL)
+         AND NOT EXISTS (
+           SELECT 1 FROM publishing_jobs pj
+           WHERE pj.content_id = content_projects.id
+             AND pj.job_type IN ('generate', 'render')
+             AND pj.status = 'failed'
+         )`,
+    )
+    .run(now);
+
+  db.prepare(
+    `UPDATE agent_runs SET status = 'failed', error = 'Interrupted by server restart', completed_at = ?
+     WHERE status = 'running'`,
+  ).run(now);
+
+  return running.length + restored.changes;
 }
 
 export async function processNextPendingJob(db: Database.Database, chainNext = true): Promise<boolean> {
@@ -118,15 +141,24 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
       posts_per_day: number;
       automation_mode: string;
       agent_auto_approve?: number;
+      training_profile_id?: number | null;
     };
 
-    const isJobRunnable = (cand: (typeof candidates)[number]): { ok: true; channel: ChannelSchedulerRow } | { ok: false; missingChannel?: boolean } => {
+    const isJobRunnable = (
+      cand: (typeof candidates)[number],
+    ): { ok: true; channel: ChannelSchedulerRow } | { ok: false; missingChannel?: boolean; oauthRequired?: boolean } => {
       const ch = db
         .prepare('SELECT * FROM channels WHERE id = ? AND owner_uid = ?')
         .get(cand.channel_id, cand.owner_uid) as ChannelSchedulerRow | undefined;
       if (!ch) return { ok: false, missingChannel: true };
 
       if (cand.job_type.startsWith('publish_')) {
+        const oauthAcc = db
+          .prepare('SELECT connected FROM platform_accounts WHERE channel_id = ? AND owner_uid = ?')
+          .get(ch.id, cand.owner_uid) as { connected: number } | undefined;
+        if (!oauthAcc?.connected) {
+          return { ok: false, oauthRequired: true };
+        }
         const userSettings = getOrInitUserSettings(db, cand.owner_uid);
         if (!userSettings.automation_enabled || userSettings.simulation_mode) {
           return { ok: false };
@@ -163,6 +195,12 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
           cand.id,
         );
         return true;
+      } else if ('oauthRequired' in check && check.oauthRequired) {
+        db.prepare(
+          "UPDATE publishing_jobs SET status = 'failed', stage = 'oauth_required', error = 'Connect this channel via OAuth before publishing.', updated_at = ? WHERE id = ?",
+        ).run(nowIso(), cand.id);
+        addOwnerLog(db, cand.owner_uid, 'scheduler', `Publish job #${cand.id} paused: connect OAuth in Channels first.`, cand.channel_id, 'WARN');
+        return true;
       }
     }
 
@@ -193,6 +231,7 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
               approval_status: string;
               status: string;
               production_brief_json?: string;
+              training_profile_id?: number | null;
             }
           | undefined;
         if (!project) throw new Error('Draft record missing');
@@ -225,16 +264,20 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
         }
 
         const userSettings = getOrInitUserSettings(db, job.owner_uid);
+        const trainingProfile = resolveEffectiveTrainingProfile(db, job.owner_uid, {
+          channelId: channel.id,
+          explicitProfileId: project.training_profile_id ?? channel.training_profile_id,
+        });
+        const trainedContext = buildTrainedPromptBlock(trainingProfile);
         const providerName = (project.provider_name || userSettings.llm_provider || 'gemini') as 'gemini' | 'ollama';
         const fallbackGeminiModel = (userSettings.gemini_model || config.geminiModel || config.geminiAgentModel || 'gemini-4-hydrogen').trim();
-        const provider = createLlmProvider(providerName, {
-          geminiModel: fallbackGeminiModel,
-          ollamaUrl: userSettings.ollama_url,
-          ollamaModel: userSettings.ollama_model,
-        });
+        const effectiveOllamaModel =
+          providerName === 'ollama' && trainingProfile?.ollama_custom_model
+            ? trainingProfile.ollama_custom_model
+            : userSettings.ollama_model;
 
-        const generated = await provider.generateDraft(
-          {
+        const generated = await generateDraftWithProviderFallback({
+          input: {
             platform: channel.platform,
             niche: niche?.name || 'General',
             topic: project.topic,
@@ -245,6 +288,7 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
             style: brief.content_kind || channel.content_kind || channel.style,
             cta: brief.cta,
             angle: brief.angle,
+            trainedSystemContext: trainedContext || undefined,
             sourceMaterial: trend
               ? {
                   title: trend.source_title,
@@ -256,9 +300,13 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
                 }
               : null,
           },
-          project.model_id || (providerName === 'gemini' ? fallbackGeminiModel : undefined),
-          { freeTierOnly: Boolean(userSettings.free_tier_only) },
-        );
+          primaryProvider: providerName,
+          geminiModel: fallbackGeminiModel,
+          ollamaUrl: userSettings.ollama_url,
+          ollamaModel: effectiveOllamaModel,
+          modelOverride: project.model_id || (providerName === 'gemini' ? fallbackGeminiModel : effectiveOllamaModel || undefined),
+          freeTierOnly: Boolean(userSettings.free_tier_only),
+        });
 
         const ts = nowIso();
         const shouldAutoApprove =
@@ -324,7 +372,7 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
 
         const project = db
           .prepare(
-            'SELECT title, hook, topic, tone, duration_seconds, script, scenes_json, production_brief_json, include_narration, subtitle_style, auto_publish, approval_status, scheduled_publish_at, staged_video_url, status FROM content_projects WHERE id = ? AND owner_uid = ?',
+            'SELECT title, hook, topic, tone, duration_seconds, script, scenes_json, production_brief_json, include_narration, subtitle_style, auto_publish, approval_status, scheduled_publish_at, staged_video_url, status, training_profile_id, presenter_mode FROM content_projects WHERE id = ? AND owner_uid = ?',
           )
           .get(job.content_id, job.owner_uid) as
           | {
@@ -343,6 +391,8 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
               scheduled_publish_at: string | null;
               staged_video_url: string | null;
               status: string;
+              training_profile_id?: number | null;
+              presenter_mode?: string;
             }
           | undefined;
         if (!project) throw new Error('Content project not found for rendering.');
@@ -357,12 +407,25 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
         );
 
         const userSettings = getOrInitUserSettings(db, job.owner_uid);
+        const trainingProfile = resolveEffectiveTrainingProfile(db, job.owner_uid, {
+          channelId: channel.id,
+          explicitProfileId: project.training_profile_id ?? channel.training_profile_id,
+        });
+        const presenterMode = (
+          ['auto', 'character_only', 'photo_first'].includes(String(project.presenter_mode || ''))
+            ? project.presenter_mode
+            : userSettings.presenter_mode || 'auto'
+        ) as 'auto' | 'character_only' | 'photo_first';
         const suggestedScenes = JSON.parse(project.scenes_json || '[]') as Array<{
           timestamp_range?: string;
           visual_cue?: string;
           narration_line?: string;
           image_search_query?: string;
           visual_motif?: string;
+          visual_mode?: 'photo' | 'character';
+          key_term?: string;
+          term_explanation?: string;
+          relevant_example?: string;
         }>;
         let campaignStyle = channel.content_kind || channel.style || 'Educational Explainer';
         try {
@@ -382,6 +445,9 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
           includeNarration: Boolean(project.include_narration),
           ttsProvider: userSettings.tts_provider,
           ttsVoice: userSettings.tts_voice,
+          ttsEffect: userSettings.tts_effect,
+          presenterMode,
+          characterDesign: trainingProfile?.character_design,
           tone: project.tone || channel.tone,
           campaignStyle,
           subtitleStyle: project.subtitle_style || 'Bold',
@@ -401,7 +467,14 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
           job.id,
         );
 
-        const autoPublishWanted = project.auto_publish === 1 || channel.automation_mode === 'auto' || Boolean(channel.agent_auto_approve);
+        const oauthAccount = db
+          .prepare('SELECT connected FROM platform_accounts WHERE channel_id = ? AND owner_uid = ?')
+          .get(channel.id, job.owner_uid) as { connected: number } | undefined;
+        const autoPublishWanted =
+          (project.auto_publish === 1 || channel.automation_mode === 'auto' || Boolean(channel.agent_auto_approve)) &&
+          Boolean(oauthAccount?.connected) &&
+          Boolean(userSettings.automation_enabled) &&
+          !userSettings.simulation_mode;
         if (autoPublishWanted && project.approval_status === 'approved') {
           if (channel.platform === 'youtube') {
             db.prepare(
@@ -455,14 +528,15 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const nextAttempts = job.attempts + 1;
-      const canRetry = nextAttempts < job.max_attempts && !/canceled/i.test(msg);
+      const isPublishOauthMissing = job.job_type.startsWith('publish_') && /oauth|connect this/i.test(msg);
+      const canRetry = !isPublishOauthMissing && nextAttempts < job.max_attempts && !/canceled/i.test(msg);
       const backoffSeconds = 30 * Math.pow(2, nextAttempts);
       const nextRetryAt = canRetry ? new Date(Date.now() + backoffSeconds * 1000).toISOString() : null;
       const ts = nowIso();
       db.prepare(
-        `UPDATE publishing_jobs SET status = ?, error = ?, next_retry_at = ?, updated_at = ? WHERE id = ?`,
-      ).run(canRetry ? 'pending' : 'failed', msg.slice(0, 800), nextRetryAt, ts, job.id);
-      if (job.content_id && !canRetry) {
+        `UPDATE publishing_jobs SET status = ?, stage = CASE WHEN ? THEN 'oauth_required' ELSE stage END, error = ?, next_retry_at = ?, updated_at = ? WHERE id = ?`,
+      ).run(canRetry ? 'pending' : 'failed', isPublishOauthMissing ? 1 : 0, msg.slice(0, 800), nextRetryAt, ts, job.id);
+      if (job.content_id && !canRetry && !job.job_type.startsWith('publish_')) {
         db.prepare("UPDATE content_projects SET status = 'failed', updated_at = ? WHERE id = ?").run(ts, job.content_id);
       }
       addOwnerLog(db, job.owner_uid, 'scheduler', `Job #${job.id} error: ${msg}`, channel.id, 'ERROR');

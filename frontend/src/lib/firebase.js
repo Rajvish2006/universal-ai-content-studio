@@ -292,12 +292,16 @@ async function upsertDocGuarded(colName, docId, mutablePayload, createOnlyPayloa
     let existsOnServer = meta?.exists;
     let docStatus = meta?.status || '';
 
-    if (meta === undefined && colName === 'userSettings') {
-      const existingSnap = await getDoc(docRef);
-      if (existingSnap.exists()) {
-        existsOnServer = true;
-        docStatus = existingSnap.data()?.status || 'active';
-        syncState.knownDocs.set(docPath, { exists: true, status: docStatus });
+    if (meta === undefined) {
+      try {
+        const existingSnap = await getDoc(docRef);
+        if (existingSnap.exists()) {
+          existsOnServer = true;
+          docStatus = existingSnap.data()?.status || 'active';
+          syncState.knownDocs.set(docPath, { exists: true, status: docStatus });
+        }
+      } catch {
+        // Non-existent docs may trigger permission-denied on rules inspecting resource.data.ownerId; fall through to setDoc create.
       }
     }
 
@@ -493,9 +497,12 @@ export async function deleteChannelFromFirestore(channelCloudId, cascadeCloudIds
   await delDoc('channels', channelCloudId);
 }
 
-export async function purgeUserCreationsFromFirestore(uid) {
+export async function purgeUserCreationsFromFirestore(uid, options = {}) {
   if (!uid || !auth.currentUser?.emailVerified) return 0;
-  const cols = ['publishedPosts', 'contentDrafts', 'trends', 'channels'];
+  const keepChannels = Boolean(options?.keepChannels);
+  const cols = keepChannels
+    ? ['publishedPosts', 'contentDrafts', 'trends']
+    : ['publishedPosts', 'contentDrafts', 'trends', 'channels'];
   let deletedCount = 0;
   for (const colName of cols) {
     try {

@@ -28,18 +28,36 @@ import {
   type UserRole,
 } from './auth.ts';
 import { resolveSafePath } from './security.ts';
-import { createLlmProvider, OllamaProvider, ProviderError } from './services/llm.ts';
+import {
+  buildGeminiFallbackChain,
+  createLlmProvider,
+  generateDraftWithProviderFallback,
+  OllamaProvider,
+  ProviderError,
+} from './services/llm.ts';
 import { discoverNicheTrends } from './services/research.ts';
 import {
   VALID_GEMINI_TTS_VOICES,
+  VALID_TTS_EFFECTS,
   buildSrtSubtitles,
   cancelRenderJobProcess,
   detectMediaToolchain,
   getOwnerAssetDir,
   probeMediaDuration,
   runPersistentRenderJob,
+  synthesizeVoiceoverPreview,
   transcribeAudioBuffer,
 } from './services/media.ts';
+import {
+  CHARACTER_PRESETS,
+  buildTrainedPromptBlock,
+  createOllamaTrainedModel,
+  generateTrainedCharacterBlueprint,
+  parseCharacterDesign,
+  parseTrainingExamples,
+  parseTrainingProfileRow,
+  resolveEffectiveTrainingProfile,
+} from './services/training.ts';
 import { converseWithChannelAgent, runChannelAutomationAgent } from './services/agent.ts';
 import {
   disconnectChannelAccount,
@@ -865,6 +883,7 @@ export function createStudioApp(
       db.prepare('DELETE FROM platform_accounts WHERE owner_uid = ?').run(targetUid);
       db.prepare('DELETE FROM oauth_nonces WHERE owner_uid = ?').run(targetUid);
       db.prepare('DELETE FROM channels WHERE owner_uid = ?').run(targetUid);
+      db.prepare('DELETE FROM ai_training_profiles WHERE owner_uid = ?').run(targetUid);
       db.prepare('DELETE FROM niches WHERE owner_uid = ?').run(targetUid);
       db.prepare('DELETE FROM system_logs WHERE owner_uid = ?').run(targetUid);
       db.prepare('DELETE FROM user_settings WHERE owner_uid = ?').run(targetUid);
@@ -982,6 +1001,7 @@ export function createStudioApp(
       db.prepare('DELETE FROM platform_accounts WHERE owner_uid = ?').run(uid);
       db.prepare('DELETE FROM oauth_nonces WHERE owner_uid = ?').run(uid);
       db.prepare('DELETE FROM channels WHERE owner_uid = ?').run(uid);
+      db.prepare('DELETE FROM ai_training_profiles WHERE owner_uid = ?').run(uid);
       db.prepare('DELETE FROM niches WHERE owner_uid = ?').run(uid);
       db.prepare('DELETE FROM system_logs WHERE owner_uid = ?').run(uid);
       db.prepare('DELETE FROM user_settings WHERE owner_uid = ?').run(uid);
@@ -1088,6 +1108,293 @@ export function createStudioApp(
         normalized_url: normalizedUrl,
         models: [],
       });
+    }
+  });
+
+  app.post('/api/ai/tts/preview', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const userSettings = getOrInitUserSettings(db, uid);
+    const rawText = String(
+      req.body?.text ||
+        'Here is how our Studio masters your AI voiceover clearly, with crisp presence and zero clipping.',
+    )
+      .trim()
+      .slice(0, 450);
+    if (rawText.length < 3) {
+      return res.status(422).json({ detail: 'Enter at least 3 characters of sample text to preview voiceover.' });
+    }
+    const ttsVoice =
+      typeof req.body?.tts_voice === 'string' &&
+      VALID_GEMINI_TTS_VOICES.includes(req.body.tts_voice as (typeof VALID_GEMINI_TTS_VOICES)[number])
+        ? req.body.tts_voice
+        : userSettings.tts_voice || 'Kore';
+    const ttsEffect =
+      typeof req.body?.tts_effect === 'string' &&
+      VALID_TTS_EFFECTS.includes(req.body.tts_effect as (typeof VALID_TTS_EFFECTS)[number])
+        ? req.body.tts_effect
+        : userSettings.tts_effect || 'studio';
+    const providerOverride =
+      req.body?.tts_provider === 'elevenlabs'
+        ? 'elevenlabs'
+        : req.body?.tts_provider === 'gemini'
+          ? 'gemini'
+          : userSettings.tts_provider === 'elevenlabs'
+            ? 'elevenlabs'
+            : 'gemini';
+
+    try {
+      const result = await synthesizeVoiceoverPreview({
+        text: rawText,
+        voiceName: ttsVoice,
+        ttsEffect,
+        styleTone: typeof req.body?.tone === 'string' ? req.body.tone : undefined,
+        providerOverride,
+      });
+      res.json({
+        audio_base64: result.base64Audio,
+        audio_mime: result.mimeType,
+        tts_voice: ttsVoice,
+        tts_effect: result.effect,
+        duration_seconds: result.durationSeconds,
+      });
+    } catch (err) {
+      res.status(422).json({ detail: redactSecrets(err) });
+    }
+  });
+
+  // --- AI Model Training & Character Design Studio ---
+  app.get('/api/training/profiles', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const userSettings = getOrInitUserSettings(db, uid);
+    const rows = db
+      .prepare('SELECT * FROM ai_training_profiles WHERE owner_uid = ? ORDER BY updated_at DESC, id DESC')
+      .all(uid) as Array<Record<string, unknown>>;
+    res.json({
+      active_training_profile_id: userSettings.active_training_profile_id ?? null,
+      presets: CHARACTER_PRESETS,
+      profiles: rows.map((r) => parseTrainingProfileRow(r)),
+    });
+  });
+
+  app.post('/api/training/profiles/auto-design', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const userSettings = getOrInitUserSettings(db, uid);
+    const goal = String(req.body?.goal || '').trim();
+    if (goal.length < 4) {
+      return res.status(422).json({ detail: 'Describe the character or style you want to train (min 4 chars).' });
+    }
+    const targetType = ['character_and_script', 'character_design', 'writing_style', 'channel_persona'].includes(
+      String(req.body?.target_type),
+    )
+      ? (String(req.body.target_type) as 'character_and_script' | 'character_design' | 'writing_style' | 'channel_persona')
+      : 'character_and_script';
+    const provider = req.body?.provider === 'ollama' ? 'ollama' : req.body?.provider === 'gemini' ? 'gemini' : userSettings.llm_provider === 'ollama' ? 'ollama' : 'gemini';
+
+    try {
+      const blueprint = await generateTrainedCharacterBlueprint({
+        goal,
+        targetType,
+        provider,
+        model: typeof req.body?.model === 'string' ? req.body.model : userSettings.gemini_model,
+        ollamaUrl: userSettings.ollama_url || config.ollamaUrl,
+        ollamaModel: userSettings.ollama_model || config.ollamaModel,
+        freeTierOnly: Boolean(userSettings.free_tier_only),
+      });
+      res.json(blueprint);
+    } catch (err) {
+      if (err instanceof ProviderError) {
+        return res.status(err.status).json({ detail: err.message, code: err.code });
+      }
+      return res.status(502).json({ detail: redactSecrets(err) });
+    }
+  });
+
+  app.post('/api/training/profiles', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    getOrInitUserSettings(db, uid);
+    const name = String(req.body?.name || '').trim().slice(0, 80);
+    if (name.length < 2) {
+      return res.status(422).json({ detail: 'Training profile name must be at least 2 characters.' });
+    }
+    const targetType = ['character_and_script', 'character_design', 'writing_style', 'channel_persona'].includes(
+      String(req.body?.target_type),
+    )
+      ? String(req.body.target_type)
+      : 'character_and_script';
+    const baseProvider = req.body?.base_provider === 'ollama' ? 'ollama' : 'gemini';
+    const baseModel = String(req.body?.base_model || '').trim().slice(0, 120);
+    const systemInstructions = String(req.body?.system_instructions || '').trim().slice(0, 3000);
+    const styleRules = String(req.body?.style_rules || '').trim().slice(0, 2000);
+    const examples = parseTrainingExamples(req.body?.sample_examples);
+    const charDesign = parseCharacterDesign(req.body?.character_design, name);
+    const now = nowIso();
+
+    const info = db
+      .prepare(
+        `INSERT INTO ai_training_profiles (
+           owner_uid, name, target_type, base_provider, base_model,
+           system_instructions, style_rules, sample_examples_json, character_design_json,
+           ollama_custom_model, last_trained_at, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)`,
+      )
+      .run(
+        uid,
+        name,
+        targetType,
+        baseProvider,
+        baseModel,
+        systemInstructions,
+        styleRules,
+        JSON.stringify(examples),
+        JSON.stringify(charDesign),
+        now,
+        now,
+        now,
+      );
+
+    const profileId = Number(info.lastInsertRowid);
+    if (req.body?.set_active === true) {
+      db.prepare('UPDATE user_settings SET active_training_profile_id = ?, presenter_mode = ?, updated_at = ? WHERE owner_uid = ?').run(
+        profileId,
+        charDesign.presenterMode,
+        now,
+        uid,
+      );
+    }
+    addOwnerLog(db, uid, 'training', `Created AI training & character profile "${name}" (#${profileId}).`);
+    const createdRow = db.prepare('SELECT * FROM ai_training_profiles WHERE id = ? AND owner_uid = ?').get(profileId, uid) as Record<string, unknown>;
+    res.status(201).json(parseTrainingProfileRow(createdRow));
+  });
+
+  app.patch('/api/training/profiles/:id', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const profileId = Number(req.params.id);
+    const existing = db
+      .prepare('SELECT * FROM ai_training_profiles WHERE id = ? AND owner_uid = ?')
+      .get(profileId, uid) as Record<string, unknown> | undefined;
+    if (!existing) return res.status(404).json({ detail: 'AI training profile not found' });
+
+    const updates: string[] = [];
+    const params: unknown[] = [];
+
+    if (typeof req.body?.name === 'string') {
+      const nm = req.body.name.trim().slice(0, 80);
+      if (nm.length < 2) return res.status(422).json({ detail: 'Name must be at least 2 characters.' });
+      updates.push('name = ?');
+      params.push(nm);
+    }
+    if (['character_and_script', 'character_design', 'writing_style', 'channel_persona'].includes(String(req.body?.target_type))) {
+      updates.push('target_type = ?');
+      params.push(String(req.body.target_type));
+    }
+    if (req.body?.base_provider === 'gemini' || req.body?.base_provider === 'ollama') {
+      updates.push('base_provider = ?');
+      params.push(req.body.base_provider);
+    }
+    if (typeof req.body?.base_model === 'string') {
+      updates.push('base_model = ?');
+      params.push(req.body.base_model.trim().slice(0, 120));
+    }
+    if (typeof req.body?.system_instructions === 'string') {
+      updates.push('system_instructions = ?');
+      params.push(req.body.system_instructions.trim().slice(0, 3000));
+    }
+    if (typeof req.body?.style_rules === 'string') {
+      updates.push('style_rules = ?');
+      params.push(req.body.style_rules.trim().slice(0, 2000));
+    }
+    if (req.body?.sample_examples !== undefined) {
+      updates.push('sample_examples_json = ?');
+      params.push(JSON.stringify(parseTrainingExamples(req.body.sample_examples)));
+    }
+    let parsedChar = parseTrainingProfileRow(existing).character_design;
+    if (req.body?.character_design && typeof req.body.character_design === 'object') {
+      parsedChar = parseCharacterDesign(req.body.character_design, String(existing.name || 'Alex'));
+      updates.push('character_design_json = ?');
+      params.push(JSON.stringify(parsedChar));
+    }
+
+    const now = nowIso();
+    if (updates.length > 0) {
+      updates.push('last_trained_at = ?', 'updated_at = ?');
+      params.push(now, now, profileId, uid);
+      db.prepare(`UPDATE ai_training_profiles SET ${updates.join(', ')} WHERE id = ? AND owner_uid = ?`).run(...params);
+    }
+    if (req.body?.set_active === true) {
+      db.prepare('UPDATE user_settings SET active_training_profile_id = ?, presenter_mode = ?, updated_at = ? WHERE owner_uid = ?').run(
+        profileId,
+        parsedChar.presenterMode,
+        now,
+        uid,
+      );
+    }
+    const updatedRow = db.prepare('SELECT * FROM ai_training_profiles WHERE id = ? AND owner_uid = ?').get(profileId, uid) as Record<string, unknown>;
+    res.json(parseTrainingProfileRow(updatedRow));
+  });
+
+  app.delete('/api/training/profiles/:id', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const profileId = Number(req.params.id);
+    const existing = db.prepare('SELECT id FROM ai_training_profiles WHERE id = ? AND owner_uid = ?').get(profileId, uid);
+    if (!existing) return res.status(404).json({ detail: 'AI training profile not found' });
+
+    const tx = db.transaction(() => {
+      db.prepare('UPDATE user_settings SET active_training_profile_id = NULL WHERE owner_uid = ? AND active_training_profile_id = ?').run(uid, profileId);
+      db.prepare('UPDATE channels SET training_profile_id = NULL WHERE owner_uid = ? AND training_profile_id = ?').run(uid, profileId);
+      db.prepare('UPDATE content_projects SET training_profile_id = NULL WHERE owner_uid = ? AND training_profile_id = ?').run(uid, profileId);
+      db.prepare('DELETE FROM ai_training_profiles WHERE id = ? AND owner_uid = ?').run(profileId, uid);
+    });
+    tx();
+    res.json({ deleted: true, id: profileId });
+  });
+
+  app.post('/api/training/profiles/:id/train-ollama', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const profileId = Number(req.params.id);
+    const row = db
+      .prepare('SELECT * FROM ai_training_profiles WHERE id = ? AND owner_uid = ?')
+      .get(profileId, uid) as Record<string, unknown> | undefined;
+    if (!row) return res.status(404).json({ detail: 'AI training profile not found' });
+
+    const profile = parseTrainingProfileRow(row);
+    const userSettings = getOrInitUserSettings(db, uid);
+    const ollamaUrl = String(req.body?.ollama_url || userSettings.ollama_url || config.ollamaUrl || '').trim();
+    const baseModel = String(req.body?.base_model || profile.base_model || userSettings.ollama_model || config.ollamaModel || 'llama3.2:latest').trim();
+    const customModelName = String(
+      req.body?.custom_model_name ||
+        profile.ollama_custom_model ||
+        `creator-${profile.character_design.characterName.toLowerCase().replace(/[^a-z0-9]/g, '') || 'custom'}-v1`,
+    ).trim();
+
+    try {
+      const result = await createOllamaTrainedModel({
+        ollamaUrl,
+        baseModel,
+        customModelName,
+        profile: {
+          system_instructions: profile.system_instructions,
+          style_rules: profile.style_rules,
+          sample_examples: profile.sample_examples,
+          character_design: profile.character_design,
+        },
+        fetchFn,
+      });
+      const now = nowIso();
+      db.prepare(
+        'UPDATE ai_training_profiles SET ollama_custom_model = ?, base_model = ?, last_trained_at = ?, updated_at = ? WHERE id = ? AND owner_uid = ?',
+      ).run(result.model, baseModel, now, now, profileId, uid);
+      addOwnerLog(db, uid, 'training', `Trained custom Ollama model "${result.model}" from base "${baseModel}".`);
+      const updated = db.prepare('SELECT * FROM ai_training_profiles WHERE id = ? AND owner_uid = ?').get(profileId, uid) as Record<string, unknown>;
+      res.json({
+        trained_model: result.model,
+        status: result.status,
+        profile: parseTrainingProfileRow(updated),
+      });
+    } catch (err) {
+      if (err instanceof ProviderError) {
+        return res.status(err.status).json({ detail: err.message, code: err.code });
+      }
+      return res.status(502).json({ detail: redactSecrets(err) });
     }
   });
 
@@ -1236,6 +1543,14 @@ export function createStudioApp(
     const automationMode = req.body?.automation_mode === 'auto' ? 'auto' : 'manual';
     const agentEnabled = req.body?.agent_enabled === true ? 1 : 0;
     const agentAutoApprove = req.body?.agent_auto_approve === true ? 1 : 0;
+    let trainingProfileId: number | null = null;
+    if (req.body?.training_profile_id !== undefined && req.body?.training_profile_id !== null && req.body?.training_profile_id !== '') {
+      const candidatePid = Number(req.body.training_profile_id);
+      if (Number.isInteger(candidatePid) && candidatePid > 0) {
+        const ownsProfile = db.prepare('SELECT id FROM ai_training_profiles WHERE id = ? AND owner_uid = ?').get(candidatePid, uid);
+        if (ownsProfile) trainingProfileId = candidatePid;
+      }
+    }
     const info = db
       .prepare(
         `INSERT INTO channels (
@@ -1243,9 +1558,9 @@ export function createStudioApp(
            content_kind, content_brief, preferred_feed_url,
            duration_seconds, subtitle_style, posts_per_day, preferred_times_json,
            publish_window_start, publish_window_end, timezone, automation_mode,
-           agent_enabled, agent_auto_approve,
+           agent_enabled, agent_auto_approve, training_profile_id,
            approval_required, active, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?)`,
       )
       .run(
         uid,
@@ -1269,6 +1584,7 @@ export function createStudioApp(
         automationMode,
         agentEnabled,
         agentAutoApprove,
+        trainingProfileId,
         now,
         now,
       );
@@ -1317,6 +1633,13 @@ export function createStudioApp(
         params.push(req.body[field].trim().slice(0, maxLen));
       }
     }
+    if (typeof req.body?.content_kind === 'string' && typeof req.body?.style !== 'string') {
+      updates.push('style = ?');
+      params.push(req.body.content_kind.trim().slice(0, 80));
+    } else if (typeof req.body?.style === 'string' && typeof req.body?.content_kind !== 'string') {
+      updates.push('content_kind = ?');
+      params.push(req.body.style.trim().slice(0, 80));
+    }
     if (typeof req.body?.posts_per_day === 'number') {
       updates.push('posts_per_day = ?');
       params.push(Math.min(20, Math.max(1, Math.round(req.body.posts_per_day))));
@@ -1337,6 +1660,17 @@ export function createStudioApp(
       updates.push('agent_auto_approve = ?');
       params.push(req.body.agent_auto_approve ? 1 : 0);
     }
+    if (req.body?.training_profile_id === null || req.body?.training_profile_id === '') {
+      updates.push('training_profile_id = NULL');
+    } else if (req.body?.training_profile_id !== undefined) {
+      const pid = Number(req.body.training_profile_id);
+      if (Number.isInteger(pid) && pid > 0) {
+        const ownsProfile = db.prepare('SELECT id FROM ai_training_profiles WHERE id = ? AND owner_uid = ?').get(pid, uid);
+        if (!ownsProfile) return res.status(404).json({ detail: 'AI training profile not found' });
+        updates.push('training_profile_id = ?');
+        params.push(pid);
+      }
+    }
     if (updates.length > 0) {
       updates.push('updated_at = ?');
       params.push(nowIso(), channelId, uid);
@@ -1345,7 +1679,27 @@ export function createStudioApp(
     if (req.body?.agent_enabled === true || req.body?.automation_mode === 'auto') {
       options?.onAutomationWakeup?.();
     }
-    res.json(db.prepare('SELECT * FROM channels WHERE id = ? AND owner_uid = ?').get(channelId, uid));
+    const updatedRow = db
+      .prepare(
+        `SELECT c.*,
+                COALESCE(pa.connected, 0) as connected,
+                COALESCE(pa.account_id, '') as account_id,
+                COALESCE(pa.account_label, '') as account_label,
+                COALESCE(pa.account_type, '') as account_type,
+                COALESCE(pa.granted_scopes, '') as granted_scopes,
+                pa.expires_at,
+                pa.last_refreshed_at,
+                pa.last_error
+         FROM channels c
+         LEFT JOIN platform_accounts pa ON pa.channel_id = c.id AND pa.owner_uid = c.owner_uid
+         WHERE c.id = ? AND c.owner_uid = ?`,
+      )
+      .get(channelId, uid) as Record<string, unknown>;
+    res.json({
+      ...updatedRow,
+      connected: Boolean(updatedRow.connected),
+      preferred_times: JSON.parse(String(updatedRow.preferred_times_json || '["12:30"]')),
+    });
   });
 
   app.delete('/api/channels/:channel_id', requireAuth, async (req: AuthedRequest, res) => {
@@ -1594,10 +1948,25 @@ export function createStudioApp(
     }
 
     const userSettings = getOrInitUserSettings(db, uid);
+    const explicitProfileId = req.body?.training_profile_id ? Number(req.body.training_profile_id) : null;
+    const trainingProfile = resolveEffectiveTrainingProfile(db, uid, {
+      explicitProfileId,
+      channelId: channel.id,
+    });
+    const trainedContext = buildTrainedPromptBlock(trainingProfile);
+    const presenterMode = ['auto', 'character_only', 'photo_first'].includes(String(req.body?.presenter_mode))
+      ? String(req.body.presenter_mode)
+      : trainingProfile?.character_design?.presenterMode || userSettings.presenter_mode || 'auto';
+
     const providerName = String(req.body?.provider || userSettings.llm_provider || 'gemini').toLowerCase() as
       | 'gemini'
       | 'ollama';
-    const modelOverride = typeof req.body?.model === 'string' ? req.body.model.trim() : undefined;
+    const modelOverride =
+      typeof req.body?.model === 'string' && req.body.model.trim()
+        ? req.body.model.trim()
+        : providerName === 'ollama' && trainingProfile?.ollama_custom_model
+          ? trainingProfile.ollama_custom_model
+          : undefined;
     const language = String(req.body?.language || channel.language).slice(0, 40);
     const tone = String(req.body?.tone || channel.tone).slice(0, 80);
     const durationSeconds = Math.min(180, Math.max(10, Number(req.body?.duration_seconds) || channel.duration_seconds));
@@ -1610,14 +1979,9 @@ export function createStudioApp(
 
     try {
       const effectiveGeminiModel = (userSettings.gemini_model || config.geminiModel || config.geminiAgentModel || 'gemini-4-hydrogen').trim();
-      const provider = createLlmProvider(providerName, {
-        geminiModel: effectiveGeminiModel,
-        ollamaUrl: userSettings.ollama_url,
-        ollamaModel: userSettings.ollama_model,
-      });
 
-      const generated = await provider.generateDraft(
-        {
+      const generated = await generateDraftWithProviderFallback({
+        input: {
           platform: channel.platform,
           niche: niche?.name || 'General',
           topic,
@@ -1628,6 +1992,7 @@ export function createStudioApp(
           style: contentKind,
           cta: cta || undefined,
           angle: angle || undefined,
+          trainedSystemContext: trainedContext || undefined,
           sourceMaterial: trend
             ? {
                 title: trend.source_title,
@@ -1639,9 +2004,16 @@ export function createStudioApp(
               }
             : null,
         },
+        primaryProvider: providerName,
+        geminiModel: effectiveGeminiModel,
+        ollamaUrl: userSettings.ollama_url,
+        ollamaModel:
+          providerName === 'ollama' && trainingProfile?.ollama_custom_model
+            ? trainingProfile.ollama_custom_model
+            : userSettings.ollama_model,
         modelOverride,
-        { freeTierOnly: Boolean(userSettings.free_tier_only) },
-      );
+        freeTierOnly: Boolean(userSettings.free_tier_only),
+      });
 
       const now = nowIso();
       const briefJson = JSON.stringify({ content_kind: contentKind, audience, cta, angle });
@@ -1651,8 +2023,9 @@ export function createStudioApp(
              owner_uid, channel_id, trend_id, title, hook, topic, language, duration_seconds, tone,
              script, description, hashtags_json, scenes_json, claims_to_check_json, source_urls_json,
              sourced_facts_json, creative_suggestions_json, provider_name, model_id,
+             training_profile_id, presenter_mode,
              production_brief_json, approval_status, status, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', 'draft', ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', 'draft', ?, ?)`,
         )
         .run(
           uid,
@@ -1674,22 +2047,229 @@ export function createStudioApp(
           JSON.stringify(generated.creative_suggestions),
           generated.provider,
           generated.model,
+          trainingProfile?.id ?? null,
+          presenterMode,
           briefJson,
           now,
           now,
         );
 
       const projectId = Number(info.lastInsertRowid);
-      addOwnerLog(db, uid, 'pipeline', `Generated draft #${projectId} via ${generated.provider}:${generated.model}.`, channel.id);
+      addOwnerLog(
+        db,
+        uid,
+        'pipeline',
+        `Generated draft #${projectId} via ${generated.provider}:${generated.model}${generated.fallback_from ? ` (fallback from ${generated.fallback_from})` : ''}.`,
+        channel.id,
+      );
       res.status(201).json({
         id: projectId,
         ...generated,
+        training_profile_id: trainingProfile?.id ?? null,
+        presenter_mode: presenterMode,
         approval_status: 'pending_review',
         status: 'draft',
       });
     } catch (err) {
       if (err instanceof ProviderError) {
         addOwnerLog(db, uid, 'pipeline', `Draft generation failed (${err.code}): ${err.message}`, channel.id, 'ERROR');
+        return res.status(err.status).json({ detail: err.message, code: err.code, retryable: err.retryable });
+      }
+      return res.status(502).json({ detail: redactSecrets(err) });
+    }
+  });
+
+  app.post('/api/content/:content_id/regenerate', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const contentId = Number(req.params.content_id);
+    const existing = db
+      .prepare('SELECT * FROM content_projects WHERE id = ? AND owner_uid = ?')
+      .get(contentId, uid) as
+      | {
+          id: number;
+          channel_id: number;
+          trend_id: number | null;
+          topic: string;
+          language: string;
+          duration_seconds: number;
+          tone: string;
+          provider_name: string;
+          model_id: string;
+          rendered_path: string | null;
+          subtitle_path: string | null;
+          production_brief_json?: string;
+        }
+      | undefined;
+    if (!existing) return res.status(404).json({ detail: 'Content project not found' });
+
+    const channel = db
+      .prepare('SELECT * FROM channels WHERE id = ? AND owner_uid = ?')
+      .get(existing.channel_id, uid) as
+      | {
+          id: number;
+          platform: 'youtube' | 'instagram';
+          niche_id: number;
+          language: string;
+          audience: string;
+          style: string;
+          content_kind?: string;
+          tone: string;
+          duration_seconds: number;
+        }
+      | undefined;
+    if (!channel) return res.status(404).json({ detail: 'Channel not found' });
+
+    const niche = db.prepare('SELECT name FROM niches WHERE id = ?').get(channel.niche_id) as { name: string } | undefined;
+    const trend = existing.trend_id
+      ? (db
+          .prepare('SELECT * FROM trends WHERE id = ? AND owner_uid = ?')
+          .get(existing.trend_id, uid) as
+          | {
+              source_title: string;
+              source_url: string;
+              publisher: string;
+              published_at: string | null;
+              summary: string;
+              verified: number;
+            }
+          | undefined)
+      : undefined;
+
+    let brief: { content_kind?: string; audience?: string; cta?: string; angle?: string } = {};
+    try {
+      brief = JSON.parse(existing.production_brief_json || '{}') as typeof brief;
+    } catch {
+      brief = {};
+    }
+
+    const userSettings = getOrInitUserSettings(db, uid);
+    const trainingProfile = resolveEffectiveTrainingProfile(db, uid, {
+      explicitProfileId: req.body?.training_profile_id ? Number(req.body.training_profile_id) : null,
+      contentId: existing.id,
+      channelId: channel.id,
+    });
+    const trainedContext = buildTrainedPromptBlock(trainingProfile);
+    const freeTierOnly = Boolean(userSettings.free_tier_only);
+    const topic = typeof req.body?.topic === 'string' && req.body.topic.trim().length >= 3
+      ? req.body.topic.trim().slice(0, 300)
+      : existing.topic;
+    const angle = typeof req.body?.angle === 'string' ? req.body.angle.trim().slice(0, 300) : brief.angle;
+    const requestedProvider = (req.body?.provider === 'gemini' || req.body?.provider === 'ollama'
+      ? req.body.provider
+      : userSettings.llm_provider || existing.provider_name || 'gemini') as 'gemini' | 'ollama';
+
+    let modelOverride = typeof req.body?.model === 'string' && req.body.model.trim()
+      ? req.body.model.trim()
+      : undefined;
+    const effectiveGeminiModel = (userSettings.gemini_model || config.geminiModel || config.geminiAgentModel || 'gemini-4-hydrogen').trim();
+
+    if (!modelOverride && req.body?.prefer_alternate_model !== false && requestedProvider === 'gemini') {
+      const chain = buildGeminiFallbackChain(effectiveGeminiModel, freeTierOnly);
+      const alternate = chain.find((m) => m !== existing.model_id);
+      if (alternate) modelOverride = alternate;
+    }
+
+    try {
+      const generated = await generateDraftWithProviderFallback({
+        input: {
+          platform: channel.platform,
+          niche: niche?.name || 'General',
+          topic,
+          language: existing.language || channel.language,
+          audience: brief.audience || channel.audience || '',
+          durationSeconds: existing.duration_seconds || channel.duration_seconds || 35,
+          tone: existing.tone || channel.tone || 'Clear and informative',
+          style: brief.content_kind || channel.content_kind || channel.style || 'Educational Explainer',
+          cta: brief.cta,
+          angle: angle || undefined,
+          trainedSystemContext: trainedContext || undefined,
+          sourceMaterial: trend
+            ? {
+                title: trend.source_title,
+                url: trend.source_url,
+                publisher: trend.publisher,
+                publishedAt: trend.published_at,
+                summary: trend.summary,
+                verified: Boolean(trend.verified),
+              }
+            : null,
+        },
+        primaryProvider: requestedProvider,
+        geminiModel: effectiveGeminiModel,
+        ollamaUrl: userSettings.ollama_url,
+        ollamaModel:
+          requestedProvider === 'ollama' && trainingProfile?.ollama_custom_model
+            ? trainingProfile.ollama_custom_model
+            : userSettings.ollama_model,
+        modelOverride,
+        freeTierOnly,
+      });
+
+      if (existing.rendered_path) {
+        try {
+          fs.rmSync(resolveSafePath(EXPORTS_DIR, existing.rendered_path), { force: true });
+        } catch {
+          // ignore
+        }
+      }
+      if (existing.subtitle_path) {
+        try {
+          fs.rmSync(resolveSafePath(EXPORTS_DIR, existing.subtitle_path), { force: true });
+        } catch {
+          // ignore
+        }
+      }
+
+      const now = nowIso();
+      const nextBriefJson = JSON.stringify({ ...brief, angle: angle || '' });
+      db.prepare(
+        `UPDATE content_projects
+         SET topic = ?, title = ?, hook = ?, script = ?, description = ?,
+             hashtags_json = ?, scenes_json = ?, claims_to_check_json = ?, source_urls_json = ?,
+             sourced_facts_json = ?, creative_suggestions_json = ?,
+             provider_name = ?, model_id = ?, production_brief_json = ?,
+             training_profile_id = COALESCE(?, training_profile_id),
+             rendered_path = NULL, subtitle_path = NULL, staged_video_url = NULL, staged_storage_path = NULL,
+             approval_status = 'pending_review', approved_at = NULL, status = 'draft', updated_at = ?
+         WHERE id = ? AND owner_uid = ?`,
+      ).run(
+        topic,
+        generated.title,
+        generated.hook,
+        generated.script,
+        generated.description,
+        JSON.stringify(generated.hashtags),
+        JSON.stringify(generated.suggested_scenes),
+        JSON.stringify(generated.claims_to_check),
+        JSON.stringify(generated.cited_source_urls),
+        JSON.stringify(generated.sourced_facts),
+        JSON.stringify(generated.creative_suggestions),
+        generated.provider,
+        generated.model,
+        nextBriefJson,
+        trainingProfile?.id ?? null,
+        now,
+        contentId,
+        uid,
+      );
+
+      addOwnerLog(
+        db,
+        uid,
+        'pipeline',
+        `Regenerated draft #${contentId} via ${generated.provider}:${generated.model}${generated.fallback_from ? ` (fallback from ${generated.fallback_from})` : ''}.`,
+        channel.id,
+      );
+
+      res.json({
+        id: contentId,
+        ...generated,
+        approval_status: 'pending_review',
+        status: 'draft',
+      });
+    } catch (err) {
+      if (err instanceof ProviderError) {
+        addOwnerLog(db, uid, 'pipeline', `Draft regeneration failed (${err.code}): ${err.message}`, channel.id, 'ERROR');
         return res.status(err.status).json({ detail: err.message, code: err.code, retryable: err.retryable });
       }
       return res.status(502).json({ detail: redactSecrets(err) });
@@ -1936,6 +2516,8 @@ export function createStudioApp(
           production_brief_json?: string;
           include_narration?: number;
           subtitle_style?: string;
+          training_profile_id?: number | null;
+          presenter_mode?: string;
         }
       | undefined;
     if (!project) return res.status(404).json({ detail: 'Content project not found' });
@@ -1965,9 +2547,26 @@ export function createStudioApp(
     }
 
     const userSettings = getOrInitUserSettings(db, uid);
+    const trainingProfile = resolveEffectiveTrainingProfile(db, uid, {
+      explicitProfileId: req.body?.training_profile_id ? Number(req.body.training_profile_id) : null,
+      contentId: project.id,
+      channelId: project.channel_id,
+    });
     const subtitleStyle = ['Bold', 'Minimal', 'High Contrast', 'None'].includes(String(req.body?.subtitle_style))
       ? String(req.body.subtitle_style)
       : project.subtitle_style || 'Bold';
+    const presenterMode = (
+      ['auto', 'character_only', 'photo_first'].includes(String(req.body?.presenter_mode))
+        ? String(req.body.presenter_mode)
+        : ['auto', 'character_only', 'photo_first'].includes(String(project.presenter_mode || ''))
+          ? String(project.presenter_mode)
+          : userSettings.presenter_mode || 'auto'
+    ) as 'auto' | 'character_only' | 'photo_first';
+    const ttsEffect =
+      typeof req.body?.tts_effect === 'string' &&
+      VALID_TTS_EFFECTS.includes(req.body.tts_effect as (typeof VALID_TTS_EFFECTS)[number])
+        ? req.body.tts_effect
+        : userSettings.tts_effect || 'studio';
     const includeNarration =
       req.body?.include_narration !== undefined
         ? Boolean(req.body.include_narration)
@@ -1984,8 +2583,8 @@ export function createStudioApp(
         .run(uid, project.channel_id, project.id, createDeterministicIdempotencyKey(`render-${project.id}`), now, now);
       const jobId = Number(queuedJob.lastInsertRowid);
       db.prepare(
-        "UPDATE content_projects SET include_narration = ?, subtitle_style = ?, status = 'rendering', updated_at = ? WHERE id = ?",
-      ).run(includeNarration ? 1 : 0, subtitleStyle, now, project.id);
+        "UPDATE content_projects SET include_narration = ?, subtitle_style = ?, presenter_mode = ?, training_profile_id = COALESCE(?, training_profile_id), status = 'rendering', updated_at = ? WHERE id = ?",
+      ).run(includeNarration ? 1 : 0, subtitleStyle, presenterMode, trainingProfile?.id ?? null, now, project.id);
       void processNextPendingJob(db);
       return res.status(202).json({
         queued: true,
@@ -1994,6 +2593,7 @@ export function createStudioApp(
         batch_id: project.batch_id || `single-${project.id}`,
         status: 'rendering',
         subtitle_style: subtitleStyle,
+        presenter_mode: presenterMode,
         include_narration: includeNarration,
       });
     }
@@ -2007,8 +2607,8 @@ export function createStudioApp(
     const jobId = Number(jobRes.lastInsertRowid);
 
     db.prepare(
-      "UPDATE content_projects SET include_narration = ?, subtitle_style = ?, status = 'rendering', updated_at = ? WHERE id = ?",
-    ).run(includeNarration ? 1 : 0, subtitleStyle, now, project.id);
+      "UPDATE content_projects SET include_narration = ?, subtitle_style = ?, presenter_mode = ?, training_profile_id = COALESCE(?, training_profile_id), status = 'rendering', updated_at = ? WHERE id = ?",
+    ).run(includeNarration ? 1 : 0, subtitleStyle, presenterMode, trainingProfile?.id ?? null, now, project.id);
 
     const suggestedScenes = JSON.parse(project.scenes_json || '[]') as Array<{
       timestamp_range?: string;
@@ -2016,6 +2616,10 @@ export function createStudioApp(
       narration_line?: string;
       image_search_query?: string;
       visual_motif?: string;
+      visual_mode?: 'photo' | 'character';
+      key_term?: string;
+      term_explanation?: string;
+      relevant_example?: string;
     }>;
 
     try {
@@ -2030,6 +2634,9 @@ export function createStudioApp(
           includeNarration,
           ttsProvider: userSettings.tts_provider,
           ttsVoice: userSettings.tts_voice,
+          ttsEffect,
+          presenterMode,
+          characterDesign: trainingProfile?.character_design,
           tone: project.tone,
           campaignStyle,
           subtitleStyle,
@@ -2092,6 +2699,15 @@ export function createStudioApp(
         tone: typeof req.body?.tone === 'string' ? req.body.tone : undefined,
         durationSeconds: req.body?.duration_seconds ? Number(req.body.duration_seconds) : undefined,
         subtitleStyle: typeof req.body?.subtitle_style === 'string' ? req.body.subtitle_style : undefined,
+        presenterMode:
+          typeof req.body?.presenter_mode === 'string' &&
+          ['auto', 'character_only', 'photo_first'].includes(req.body.presenter_mode)
+            ? (req.body.presenter_mode as 'auto' | 'character_only' | 'photo_first')
+            : undefined,
+        trainingProfileId:
+          req.body?.training_profile_id !== undefined && req.body?.training_profile_id !== null && req.body?.training_profile_id !== ''
+            ? Number(req.body.training_profile_id)
+            : undefined,
         autoResearch: req.body?.auto_research !== false,
         autoRender: req.body?.auto_render !== false,
         includeNarration: Boolean(req.body?.include_narration),
@@ -2421,31 +3037,42 @@ export function createStudioApp(
         }
 
         const hasItemVideo = (i: Record<string, unknown>) => Boolean(i.rendered_path) || Boolean(i.staged_video_url);
+        const isNotCanceled = (i: Record<string, unknown>) => i.status !== 'canceled';
         const totalItems = sortedItems.length;
-        const scriptsCompleted = sortedItems.filter((i) => String(i.script || '').trim().length > 0).length;
+        const canceledCount = sortedItems.filter((i) => i.status === 'canceled').length;
+        const activeTarget = Math.max(0, totalItems - canceledCount);
+        const scriptsCompleted = sortedItems.filter((i) => isNotCanceled(i) && String(i.script || '').trim().length > 0).length;
         const scriptsPending = sortedItems.filter(
           (i) => String(i.script || '').trim().length === 0 && i.status !== 'canceled' && i.status !== 'failed',
         ).length;
-        const videosCompleted = sortedItems.filter(hasItemVideo).length;
+        const videosCompleted = sortedItems.filter((i) => isNotCanceled(i) && hasItemVideo(i)).length;
         const videosRendering = sortedItems.filter(
-          (i) => i.status === 'rendering' || (i.job_type === 'render' && (i.job_status === 'pending' || i.job_status === 'running')),
+          (i) => isNotCanceled(i) && (i.status === 'rendering' || (i.job_type === 'render' && (i.job_status === 'pending' || i.job_status === 'running'))),
         ).length;
         const publishedCount = sortedItems.filter((i) => i.status === 'published').length;
-        const approvedCount = sortedItems.filter((i) => i.approval_status === 'approved').length;
-        const failedCount = sortedItems.filter((i) => i.status === 'failed' || i.job_status === 'failed').length;
-        const canceledCount = sortedItems.filter((i) => i.status === 'canceled').length;
-        const expectsRender = sortedItems.some((i) => Number(i.auto_render) === 1 || hasItemVideo(i) || i.job_type === 'render');
+        const approvedCount = sortedItems.filter((i) => isNotCanceled(i) && i.approval_status === 'approved').length;
+        const failedCount = sortedItems.filter((i) => {
+          if (!isNotCanceled(i)) return false;
+          if (i.status === 'failed') return true;
+          if (i.job_status === 'failed') {
+            // Do not mark a rendered ready video as failed merely because an optional OAuth publish failed
+            if (String(i.job_type || '').startsWith('publish_') && hasItemVideo(i)) return false;
+            return true;
+          }
+          return false;
+        }).length;
+        const expectsRender = sortedItems.some((i) => isNotCanceled(i) && (Number(i.auto_render) === 1 || hasItemVideo(i) || i.job_type === 'render'));
 
         let currentPhase = 'ready_for_review';
         if (canceledCount === totalItems) {
           currentPhase = 'canceled';
-        } else if (publishedCount === totalItems) {
+        } else if (activeTarget > 0 && publishedCount >= activeTarget) {
           currentPhase = 'published';
-        } else if (scriptsPending > 0 && sortedItems.some((i) => i.job_type === 'generate' && (i.job_status === 'pending' || i.job_status === 'running'))) {
+        } else if (scriptsPending > 0 && sortedItems.some((i) => isNotCanceled(i) && i.job_type === 'generate' && (i.job_status === 'pending' || i.job_status === 'running'))) {
           currentPhase = 'generating_scripts';
         } else if (videosRendering > 0) {
           currentPhase = 'rendering_videos';
-        } else if (expectsRender && videosCompleted >= totalItems - canceledCount && totalItems - canceledCount > 0) {
+        } else if (expectsRender && videosCompleted >= activeTarget && activeTarget > 0) {
           currentPhase = 'completed';
         } else if (failedCount > 0 && scriptsPending === 0 && videosRendering === 0) {
           currentPhase = 'failed';
@@ -2739,7 +3366,16 @@ export function createStudioApp(
       ollama_model: userSettings.ollama_model || config.ollamaModel,
       tts_provider: userSettings.tts_provider,
       tts_voice: userSettings.tts_voice || config.geminiTtsVoice || 'Kore',
+      tts_effect: userSettings.tts_effect || 'studio',
+      presenter_mode: userSettings.presenter_mode || 'auto',
+      active_training_profile_id: userSettings.active_training_profile_id ?? null,
       cloud_purge_pending: Boolean(userSettings.cloud_purge_pending),
+      cloud_purge_mode:
+        userSettings.cloud_purge_pending === 2
+          ? 'videos_only'
+          : userSettings.cloud_purge_pending === 1
+            ? 'all'
+            : null,
       timezone: config.timezone,
       gemini_configured: Boolean(config.geminiApiKey),
       ollama_configured: Boolean(userSettings.ollama_url || config.ollamaUrl),
@@ -2807,6 +3443,28 @@ export function createStudioApp(
     if (typeof req.body?.tts_voice === 'string' && VALID_GEMINI_TTS_VOICES.includes(req.body.tts_voice as (typeof VALID_GEMINI_TTS_VOICES)[number])) {
       updates.push('tts_voice = ?');
       params.push(req.body.tts_voice);
+    }
+    if (typeof req.body?.tts_effect === 'string' && VALID_TTS_EFFECTS.includes(req.body.tts_effect as (typeof VALID_TTS_EFFECTS)[number])) {
+      updates.push('tts_effect = ?');
+      params.push(req.body.tts_effect);
+    }
+    if (['auto', 'character_only', 'photo_first'].includes(String(req.body?.presenter_mode))) {
+      updates.push('presenter_mode = ?');
+      params.push(String(req.body.presenter_mode));
+    }
+    if (req.body?.active_training_profile_id === null || req.body?.active_training_profile_id === '') {
+      updates.push('active_training_profile_id = NULL');
+    } else if (req.body?.active_training_profile_id !== undefined) {
+      const pid = Number(req.body.active_training_profile_id);
+      if (!Number.isInteger(pid) || pid <= 0) {
+        return res.status(422).json({ detail: 'Invalid active_training_profile_id.' });
+      }
+      const ownsProfile = db.prepare('SELECT id FROM ai_training_profiles WHERE id = ? AND owner_uid = ?').get(pid, uid);
+      if (!ownsProfile) {
+        return res.status(404).json({ detail: 'AI training profile not found' });
+      }
+      updates.push('active_training_profile_id = ?');
+      params.push(pid);
     }
     if (updates.length > 0) {
       updates.push('updated_at = ?');
@@ -3192,14 +3850,12 @@ export function createStudioApp(
     });
   });
 
-  // --- Reset All Creations (Fresh Channel Start) ---
-  app.post('/api/workspace/reset', requireAuth, async (req: AuthedRequest, res) => {
-    const uid = req.authUser!.uid;
-    const includeChannels = req.body?.include_channels !== false;
+  // --- Reset All Creations / Wipe Current Videos & Scripts ---
+  const executeWorkspaceWipe = async (uid: string, includeChannels: boolean) => {
     const now = nowIso();
     getOrInitUserSettings(db, uid);
 
-    // Cancel any active in-flight render processes owned by this user
+    // Cancel any active in-flight render or publish processes owned by this user
     const activeJobs = db
       .prepare("SELECT id FROM publishing_jobs WHERE owner_uid = ? AND status IN ('pending', 'running', 'scheduled')")
       .all(uid) as Array<{ id: number }>;
@@ -3226,13 +3882,15 @@ export function createStudioApp(
     let deletedChannels = 0;
     let deletedTrends = 0;
     let deletedPublished = 0;
+    let deletedJobs = 0;
 
+    const purgeFlag = includeChannels ? 1 : 2;
     const tx = db.transaction(() => {
       db.prepare('DELETE FROM analytics_snapshots WHERE owner_uid = ?').run(uid);
       db.prepare('DELETE FROM agent_messages WHERE owner_uid = ?').run(uid);
       db.prepare('DELETE FROM agent_runs WHERE owner_uid = ?').run(uid);
       deletedPublished = db.prepare('DELETE FROM published_posts WHERE owner_uid = ?').run(uid).changes;
-      db.prepare('DELETE FROM publishing_jobs WHERE owner_uid = ?').run(uid);
+      deletedJobs = db.prepare('DELETE FROM publishing_jobs WHERE owner_uid = ?').run(uid).changes;
       db.prepare('DELETE FROM media_assets WHERE owner_uid = ?').run(uid);
       deletedDrafts = db.prepare('DELETE FROM content_projects WHERE owner_uid = ?').run(uid).changes;
       deletedTrends = db.prepare('DELETE FROM trends WHERE owner_uid = ?').run(uid).changes;
@@ -3242,7 +3900,11 @@ export function createStudioApp(
         deletedChannels = db.prepare('DELETE FROM channels WHERE owner_uid = ?').run(uid).changes;
         db.prepare('DELETE FROM niches WHERE owner_uid = ?').run(uid);
       }
-      db.prepare('UPDATE user_settings SET cloud_purge_pending = 1, updated_at = ? WHERE owner_uid = ?').run(now, uid);
+      db.prepare('UPDATE user_settings SET cloud_purge_pending = ?, updated_at = ? WHERE owner_uid = ?').run(
+        purgeFlag,
+        now,
+        uid,
+      );
     });
     tx();
 
@@ -3250,18 +3912,35 @@ export function createStudioApp(
       db,
       uid,
       'workspace',
-      `Workspace reset for fresh channel build (${deletedDrafts} draft(s), ${deletedChannels} channel(s), ${deletedTrends} trend(s) removed).`,
+      includeChannels
+        ? `Workspace reset for fresh channel build (${deletedDrafts} draft(s), ${deletedChannels} channel(s), ${deletedTrends} trend(s) removed).`
+        : `Wiped all current video renders & scripts (${deletedDrafts} draft(s), ${deletedJobs} job(s), ${deletedTrends} trend(s) removed; channels kept).`,
     );
 
-    res.json({
+    return {
       reset: true,
       include_channels: includeChannels,
       deleted_drafts: deletedDrafts,
+      deleted_jobs: deletedJobs,
       deleted_channels: deletedChannels,
       deleted_trends: deletedTrends,
       deleted_published: deletedPublished,
       cloud_purge_pending: true,
-    });
+      cloud_purge_mode: includeChannels ? 'all' : 'videos_only',
+    };
+  };
+
+  app.post('/api/workspace/reset', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const includeChannels = req.body?.include_channels !== false;
+    const summary = await executeWorkspaceWipe(uid, includeChannels);
+    res.json(summary);
+  });
+
+  app.post('/api/workspace/wipe-videos', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const summary = await executeWorkspaceWipe(uid, false);
+    res.json(summary);
   });
 
   app.post('/api/workspace/confirm-cloud-reset', requireAuth, (req: AuthedRequest, res) => {
@@ -3280,7 +3959,7 @@ export function createStudioApp(
     const idRe = /^[a-zA-Z0-9_-]{1,128}$/;
 
     const preSettings = getOrInitUserSettings(db, uid);
-    if (preSettings.cloud_purge_pending === 1) {
+    if (preSettings.cloud_purge_pending >= 1) {
       return res.json({
         restored_channels: 0,
         restored_trends: 0,

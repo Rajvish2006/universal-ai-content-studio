@@ -4,18 +4,20 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import { openDatabase } from '../server/db.ts';
+import { getOrInitUserSettings, openDatabase } from '../server/db.ts';
 import { createStudioApp } from '../server/app.ts';
 import type { TokenVerifier } from '../server/auth.ts';
 import {
   GeminiProvider,
   OllamaProvider,
+  buildGeminiFallbackChain,
   extractJsonFromModelText,
   isPaidOnlyGeminiModel,
+  selectBestScriptCandidate,
   validateStructuredDraftPayload,
 } from '../server/services/llm.ts';
 import { getMediaStorageStatus, isValidDefaultBucketUrl } from '../server/services/storage.ts';
-import { buildGoogleNewsRssUrl, parseFeedXml } from '../server/services/research.ts';
+import { buildGoogleNewsRssUrl, evaluateTrendForChannelPlan, filterAndScoreTrendsForChannel, parseFeedXml } from '../server/services/research.ts';
 import { buildMonthScheduleSlots, planChannelMonth } from '../server/services/autopilot.ts';
 import { assertSafeExternalHttpUrl, decryptJson, encryptJson, signOAuthState, verifyOAuthState } from '../server/security.ts';
 import {
@@ -29,18 +31,31 @@ import { getRedirectUri, isLegacyDeadPort8000Redirect } from '../server/services
 import { EXPORTS_DIR, config, validateOllamaUrl } from '../server/config.ts';
 import { Resvg } from '@resvg/resvg-js';
 import {
+  buildGeminiTtsModelChain,
   buildSpokenNarrationScript,
   buildSrtSubtitles,
+  buildStoryboardAss,
+  buildVoiceoverAudioFilter,
+  cleanCaptionText,
   detectMediaToolchain,
   ensureValidWavBuffer,
   extractCaptionSegments,
+  masterAudioFileWithEffect,
   probeMediaDuration,
   resolveFfmpegBinary,
   runPersistentRenderJob,
   synthesizeShortVoiceReply,
 } from '../server/services/media.ts';
-import { buildSceneSearchQuery } from '../server/services/visuals.ts';
-import { runDueChannelAgents } from '../server/services/agent.ts';
+import {
+  buildCharacterExplainerFrameSvg,
+  buildSceneSearchQuery,
+  deriveSceneTeachingContent,
+  generateSynchronizedSceneVisuals,
+  isPhotoCandidateRelevant,
+  rankPhotoCandidates,
+} from '../server/services/visuals.ts';
+import { DEFAULT_CHARACTER_DESIGN, buildTrainedPromptBlock } from '../server/services/training.ts';
+import { getChannelPlanQuota, pauseOrResumeAutomation, runDueChannelAgents } from '../server/services/agent.ts';
 
 function makeTempDb() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-test-'));
@@ -1675,7 +1690,10 @@ test('Synchronized Relatable Multi-Scene Visuals & RIFF WAV Voiceover Normalizat
         return new Response(
           JSON.stringify({
             results: [
-              { url: `https://mock-photos.example.org/scene-${photoQueries}.png`, title: `Scene ${photoQueries}` },
+              {
+                url: `https://mock-photos.example.org/quantum-computer-lab-${photoQueries}.png`,
+                title: `Quantum computer chip cryogenic cloud data lab ${photoQueries}`,
+              },
             ],
           }),
           { status: 200, headers: { 'content-type': 'application/json' } },
@@ -3181,5 +3199,1333 @@ test('Regression: Scene synthesis, unclipped captions, graceful TTS render fallb
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Gemini free-tier fallback chain recovers from 429 and strips abstract buzzwords from scene image queries', async () => {
+  const attemptedModels: string[] = [];
+  const mockClient = {
+    models: {
+      generateContent: async (args: { model: string }) => {
+        attemptedModels.push(args.model);
+        if (args.model === 'gemini-4-hydrogen') {
+          throw new Error('429 RESOURCE_EXHAUSTED quota exceeded');
+        }
+        return {
+          text: JSON.stringify({
+            title: 'Home Solar Battery Costs Explained',
+            hook: 'Most homeowners size their solar battery pack wrong and overpay by thousands.',
+            script:
+              'Here is the real math behind sizing a home lithium iron phosphate solar battery pack in 2026 so blackouts never shut down your fridge or router.',
+            description:
+              'Learn how to calculate kilowatt-hour capacity, inverter surge watts, and federal tax credit payback timelines for residential solar battery systems.',
+            hashtags: ['#solar', '#battery', '#homeenergy', '#cleanpower'],
+            suggested_scenes: [
+              {
+                timestamp_range: '0-8s',
+                visual_cue: 'Technician inspecting wall-mounted lithium solar battery',
+                narration_line: 'Most homeowners size their solar battery pack wrong.',
+                image_search_query: 'abstract futuristic innovation success',
+                visual_motif: 'tech',
+              },
+            ],
+            claims_to_check: [],
+            cited_source_urls: [],
+            sourced_facts: [],
+            creative_suggestions: ['Show breaker box meter overlay'],
+          }),
+        };
+      },
+      list: async () => ({ page: [] }),
+    },
+  };
+
+  const chain = buildGeminiFallbackChain('gemini-4-hydrogen', true);
+  assert.deepEqual(chain, ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
+
+  const provider = new GeminiProvider(
+    'test-key-123',
+    'gemini-4-hydrogen',
+    mockClient as unknown as ConstructorParameters<typeof GeminiProvider>[2],
+  );
+  const draft = await provider.generateDraft(
+    {
+      platform: 'youtube',
+      niche: 'Clean Energy',
+      topic: 'Home Solar Battery Sizing',
+      language: 'English',
+      audience: 'Homeowners',
+      durationSeconds: 30,
+      tone: 'Practical',
+      style: 'Educational Explainer',
+    },
+    undefined,
+    { freeTierOnly: true },
+  );
+
+  assert.deepEqual(Array.from(new Set(attemptedModels)), ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
+  assert.ok(attemptedModels.includes('gemini-3.1-flash-lite'));
+  assert.equal(draft.model, 'gemini-3.1-flash-lite');
+  assert.ok(draft.suggested_scenes[0]?.image_search_query);
+  const q = draft.suggested_scenes[0].image_search_query!.toLowerCase();
+  assert.ok(!q.includes('abstract') && !q.includes('innovation'), `Expected abstract words stripped, got "${q}"`);
+  assert.ok(q.includes('solar') || q.includes('battery'), `Expected topic keywords preserved, got "${q}"`);
+
+  // Paid model must still be blocked when freeTierOnly is true
+  await assert.rejects(
+    () =>
+      provider.generateDraft(
+        {
+          platform: 'youtube',
+          niche: 'Clean Energy',
+          topic: 'Home Solar Battery Sizing',
+          language: 'English',
+          audience: 'Homeowners',
+          durationSeconds: 30,
+          tone: 'Practical',
+          style: 'Educational Explainer',
+        },
+        'gemini-4-carbon',
+        { freeTierOnly: true },
+      ),
+    (err: Error & { code?: string }) => err.code === 'PAID_MODEL_BLOCKED',
+  );
+});
+
+test('rankPhotoCandidates filters logos/icons and prioritizes topic-matching photos', () => {
+  const ranked = rankPhotoCandidates(
+    [
+      {
+        url: 'https://commons.wikimedia.org/wiki/Special:FilePath/Solar_company_logo.jpg',
+        title: 'Solar company official logo icon',
+        source: 'wikimedia_photo',
+        width: 1200,
+        height: 1200,
+      },
+      {
+        url: 'https://upload.wikimedia.org/wikipedia/commons/mountain.jpg',
+        title: 'Snowy mountain sunset landscape',
+        source: 'openverse_photo',
+        width: 1600,
+        height: 900,
+      },
+      {
+        url: 'https://upload.wikimedia.org/wikipedia/commons/rooftop_solar_battery.jpg',
+        title: 'Solar battery storage unit installation',
+        source: 'wikimedia_photo',
+        width: 1080,
+        height: 1920,
+      },
+    ],
+    'solar battery unit',
+    'Home Solar Battery Sizing',
+  );
+
+  assert.equal(ranked.length, 2, 'Logo/icon candidate must be filtered out');
+  assert.equal(ranked[0].title, 'Solar battery storage unit installation');
+});
+
+test('POST /api/content/:content_id/regenerate enforces owner isolation and resets stale render metadata', async () => {
+  const { db, tmpDir } = makeTempDb();
+  const mockOllama = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => {
+      body += c.toString();
+    });
+    req.on('end', () => {
+      if (req.url === '/api/tags') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ models: [{ name: 'llama3.2:latest' }] }));
+        return;
+      }
+      if (req.url === '/api/chat') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            message: {
+              content: JSON.stringify({
+                title: 'Freshly Regenerated Electric Scooter Breakdown',
+                hook: 'Do not buy a commuter scooter before checking these two battery specs.',
+                script:
+                  'First check peak motor wattage and UL 2272 battery certification. Next compare pneumatic tires against solid rubber wheels on wet pavement.',
+                description: 'Detailed guide to picking a reliable daily electric commuter scooter in 2026.',
+                hashtags: ['#escooter', '#commute', '#tech'],
+                suggested_scenes: [
+                  {
+                    timestamp_range: '0-10s',
+                    visual_cue: 'Rider folding electric scooter beside city curb',
+                    narration_line: 'Do not buy a commuter scooter before checking these two specs.',
+                    image_search_query: 'electric scooter commuter street',
+                    visual_motif: 'tech',
+                  },
+                ],
+                claims_to_check: [],
+                cited_source_urls: [],
+                sourced_facts: [],
+                creative_suggestions: [],
+              }),
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  await new Promise<void>((resolve) => mockOllama.listen(0, '127.0.0.1', resolve));
+  const mockOllamaUrl = `http://127.0.0.1:${(mockOllama.address() as { port: number }).port}`;
+
+  try {
+    const srv = await startTestServer(db);
+    try {
+      await fetch(srv.baseUrl + '/api/settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+        body: JSON.stringify({
+          llm_provider: 'ollama',
+          ollama_url: mockOllamaUrl,
+          ollama_model: 'llama3.2:latest',
+        }),
+      });
+
+      const chRes = await fetch(srv.baseUrl + '/api/channels', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+        body: JSON.stringify({ name: 'Mobility Desk', platform: 'youtube', niche_id: 1 }),
+      });
+      const channel = await chRes.json();
+
+      const now = new Date().toISOString();
+      const ins = db
+        .prepare(
+          `INSERT INTO content_projects (owner_uid, channel_id, title, hook, topic, script, description, hashtags_json, approval_status, status, rendered_path, provider_name, model_id, created_at, updated_at)
+           VALUES ('user_a_uid', ?, 'Old Off-Topic Draft', 'Old Hook', 'Electric Scooter Commute Guide', 'Old thin script.', 'Old desc', '[]', 'approved', 'ready', '/tmp/nonexistent-stale.mp4', 'ollama', 'llama3.2:latest', ?, ?)`,
+        )
+        .run(channel.id, now, now);
+      const draftId = Number(ins.lastInsertRowid);
+
+      // User B must be denied (404)
+      const forbiddenRes = await fetch(`${srv.baseUrl}/api/content/${draftId}/regenerate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-b' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(forbiddenRes.status, 404);
+
+      // User A regenerates and resets stale approval/render metadata
+      const regenRes = await fetch(`${srv.baseUrl}/api/content/${draftId}/regenerate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+        body: JSON.stringify({ prefer_alternate_model: true }),
+      });
+      assert.equal(regenRes.status, 200);
+      const regenBody = await regenRes.json();
+      assert.equal(regenBody.title, 'Freshly Regenerated Electric Scooter Breakdown');
+      assert.equal(regenBody.provider, 'ollama');
+      assert.equal(regenBody.approval_status, 'pending_review');
+
+      const row = db
+        .prepare('SELECT rendered_path, approval_status, status, title FROM content_projects WHERE id = ?')
+        .get(draftId) as { rendered_path: string | null; approval_status: string; status: string; title: string };
+      assert.equal(row.rendered_path, null);
+      assert.equal(row.approval_status, 'pending_review');
+      assert.equal(row.status, 'draft');
+      assert.equal(row.title, 'Freshly Regenerated Electric Scooter Breakdown');
+    } finally {
+      await srv.close();
+    }
+  } finally {
+    await new Promise<void>((resolve) => mockOllama.close(() => resolve()));
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Voiceover audio mastering filters, WAV processing, and preview/settings validation work cleanly', async () => {
+  const studioFilter = buildVoiceoverAudioFilter('studio');
+  const warmFilter = buildVoiceoverAudioFilter('warm_podcast');
+  const shortsFilter = buildVoiceoverAudioFilter('energetic_shorts');
+  assert.ok(studioFilter.includes('acompressor') && studioFilter.includes('alimiter'));
+  assert.notEqual(studioFilter, warmFilter);
+  assert.notEqual(warmFilter, shortsFilter);
+
+  // Verify real FFmpeg mastering works on a synthetic PCM WAV file
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tts-master-'));
+  try {
+    const samples = new Int16Array(24000 * 1); // 1 second @ 24kHz
+    for (let i = 0; i < samples.length; i++) {
+      samples[i] = Math.round(Math.sin((2 * Math.PI * 220 * i) / 24000) * 6000);
+    }
+    const rawWav = ensureValidWavBuffer(Buffer.from(samples.buffer), 24000, 1, 16);
+    const inPath = path.join(tmpDir, 'raw.wav');
+    const outPath = path.join(tmpDir, 'mastered.wav');
+    fs.writeFileSync(inPath, rawWav);
+
+    await masterAudioFileWithEffect(inPath, outPath, 'energetic_shorts');
+    assert.ok(fs.existsSync(outPath), 'Mastered WAV should be produced');
+    const outBuf = fs.readFileSync(outPath);
+    assert.equal(outBuf.subarray(0, 4).toString('ascii'), 'RIFF');
+    assert.ok(outBuf.length > 20000);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // Test settings persistence & preview validation on /api/settings and /api/ai/tts/preview
+  const { db, tmpDir: dbDir } = makeTempDb();
+  const srv = await startTestServer(db);
+  try {
+    const patchRes = await fetch(srv.baseUrl + '/api/settings', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ tts_effect: 'warm_podcast', presenter_mode: 'character_only' }),
+    });
+    assert.equal(patchRes.status, 200);
+    const updated = await patchRes.json();
+    assert.equal(updated.tts_effect, 'warm_podcast');
+    assert.equal(updated.presenter_mode, 'character_only');
+
+    const badPreview = await fetch(srv.baseUrl + '/api/ai/tts/preview', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ text: 'ok' }),
+    });
+    assert.equal(badPreview.status, 422);
+  } finally {
+    await srv.close();
+    db.close();
+    fs.rmSync(dbDir, { recursive: true, force: true });
+  }
+});
+
+test('Animated 4-frame explainer character replaces ungrounded scenes and renders cleanly to MP4 via FFmpeg', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'char-render-'));
+  const { db, tmpDir: dbDir } = makeTempDb();
+  try {
+    // 1. Visuals service must output 4 animated character PNG poses when character_only or when visualMode='character'
+    const visuals = await generateSynchronizedSceneVisuals({
+      workDir: tmpDir,
+      topic: 'How Compound Interest Works',
+      title: 'Compound Interest in 30 Seconds',
+      presenterMode: 'character_only',
+      characterDesign: {
+        ...DEFAULT_CHARACTER_DESIGN,
+        characterName: 'Maya',
+        roleTitle: 'Finance Coach',
+        hairStyle: 'bun',
+        outfitColor: '#065f46',
+        accentColor: '#34d399',
+        accessories: 'glasses',
+      },
+      segments: [
+        {
+          index: 0,
+          start: 0,
+          end: 2.2,
+          main: 'Start investing early so your returns earn returns too.',
+          cue: 'Character explains compound growth curve',
+          visualMode: 'character',
+        },
+        {
+          index: 1,
+          start: 2.2,
+          end: 4.4,
+          main: 'Even small monthly savings multiply over 10 years.',
+          cue: 'Monthly habit breakdown',
+          visualMode: 'character',
+        },
+      ],
+      enableExternalPhotoSearch: false,
+    });
+
+    assert.equal(visuals.length, 2);
+    for (const v of visuals) {
+      assert.equal(v.sourceType, 'character_explainer');
+      assert.equal(v.label, 'Maya');
+      assert.ok(Array.isArray(v.framePaths) && v.framePaths.length === 4, 'Must render 4 animation poses per scene');
+      for (const fp of v.framePaths) {
+        assert.ok(fs.existsSync(fp) && fs.statSync(fp).size > 4000, `Expected valid PNG frame at ${fp}`);
+      }
+    }
+
+    // 2. End-to-end FFmpeg video render in character_only mode without any showwaves overlay
+    const now = new Date().toISOString();
+    const chIns = db
+      .prepare(
+        `INSERT INTO channels (owner_uid, name, platform, niche_id, language, style, tone, duration_seconds, posts_per_day, preferred_times_json, timezone, created_at, updated_at)
+         VALUES ('user_a_uid', 'Finance Lab', 'youtube', 1, 'English', 'Educational Explainer', 'Practical', 4, 1, '["12:00"]', 'UTC', ?, ?)`,
+      )
+      .run(now, now);
+    const channelId = Number(chIns.lastInsertRowid);
+
+    const contentIns = db
+      .prepare(
+        `INSERT INTO content_projects (owner_uid, channel_id, title, hook, topic, script, description, hashtags_json, scenes_json, duration_seconds, presenter_mode, status, created_at, updated_at)
+         VALUES ('user_a_uid', ?, 'Compound Interest Explained', 'Here is why starting small wins.', 'Compound Interest', 'Start small today. Reinvest every gain cleanly.', 'Desc', '[]', ?, 4, 'character_only', 'draft', ?, ?)`,
+      )
+      .run(
+        channelId,
+        JSON.stringify([
+          {
+            timestamp_range: '0-2s',
+            visual_cue: 'Maya introduces compounding',
+            narration_line: 'Start small today so every dollar works harder.',
+            visual_mode: 'character',
+          },
+          {
+            timestamp_range: '2-4s',
+            visual_cue: 'Maya shows long term effect',
+            narration_line: 'Reinvest every gain cleanly over time.',
+            visual_mode: 'character',
+          },
+        ]),
+        now,
+        now,
+      );
+    const contentId = Number(contentIns.lastInsertRowid);
+    const jobIns = db
+      .prepare(
+        `INSERT INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, attempts, idempotency_key, created_at, updated_at)
+         VALUES ('user_a_uid', ?, ?, 'render', 'running', 'ffmpeg_render', 10, 1, 'char-test-job', ?, ?)`,
+      )
+      .run(channelId, contentId, now, now);
+    const jobId = Number(jobIns.lastInsertRowid);
+
+    const renderRes = await runPersistentRenderJob(db, {
+      ownerUid: 'user_a_uid',
+      channelId,
+      contentId,
+      jobId,
+      title: 'Compound Interest Explained',
+      hook: 'Here is why starting small wins.',
+      topic: 'Compound Interest',
+      scriptText: 'Start small today. Reinvest every gain cleanly.',
+      suggestedScenes: [
+        {
+          timestamp_range: '0-2s',
+          visual_cue: 'Maya introduces compounding',
+          narration_line: 'Start small today so every dollar works harder.',
+          visual_mode: 'character',
+        },
+        {
+          timestamp_range: '2-4s',
+          visual_cue: 'Maya shows long term effect',
+          narration_line: 'Reinvest every gain cleanly over time.',
+          visual_mode: 'character',
+        },
+      ],
+      durationSeconds: 4,
+      includeNarration: false,
+      subtitleStyle: 'Bold',
+      presenterMode: 'character_only',
+      ttsEffect: 'studio',
+      characterDesign: {
+        ...DEFAULT_CHARACTER_DESIGN,
+        characterName: 'Maya',
+        roleTitle: 'Finance Coach',
+      },
+    });
+
+    assert.ok(fs.existsSync(renderRes.outputPath), 'Rendered MP4 must exist');
+    assert.ok(fs.statSync(renderRes.outputPath).size > 8000, 'Rendered MP4 must not be empty');
+    assert.equal(renderRes.visualSources.filter((s) => s === 'character_explainer').length, 2);
+    const probed = await probeMediaDuration(renderRes.outputPath);
+    assert.ok((probed || 0) >= 3.0, `Expected >= 3s MP4 duration, got ${probed}`);
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(dbDir, { recursive: true, force: true });
+  }
+});
+
+test('AI Training Profiles CRUD, owner isolation, prompt injection, and Ollama /api/create model training work cleanly', async () => {
+  const { db, tmpDir } = makeTempDb();
+  let createdOllamaPayload: Record<string, unknown> | null = null;
+  const availableOllamaModels = ['llama3.2:latest'];
+  const receivedPrompts: string[] = [];
+
+  const draftResponsePayload = {
+    title: 'AI Budget Rule With Aria',
+    hook: 'Do not buy tech gear before checking this 30-day purchase rule.',
+    script:
+      'Stop impulse buying tech gear without a simple 30-day cool-off list. First write the item name and price on paper and wait thirty full days before tapping checkout. Second move twenty percent of every paycheck into an automatic reserve account on payday. Third review your list at month end so you only fund tools you still actually need.',
+    description:
+      'Simple personal finance habit explained by Aria to help creators curb impulse purchases and grow emergency savings steadily over time.',
+    hashtags: ['#personalfinance', '#budgeting', '#savings', '#moneyhabits', '#creatorfinance'],
+    suggested_scenes: [
+      {
+        timestamp_range: '0-8s',
+        visual_cue: 'Aria explains the 30-day purchase delay rule',
+        narration_line: 'Stop impulse buying tech gear without checking this 30-day cool-off list.',
+        image_search_query: '',
+        visual_motif: 'finance',
+        visual_mode: 'character',
+      },
+      {
+        timestamp_range: '8-16s',
+        visual_cue: 'Aria breaks down the payday savings split',
+        narration_line: 'First move twenty percent of every paycheck into your reserve fund automatically.',
+        image_search_query: '',
+        visual_motif: 'savings',
+        visual_mode: 'character',
+      },
+      {
+        timestamp_range: '16-24s',
+        visual_cue: 'Aria compares impulsive spending vs planned goals',
+        narration_line: 'Write every non-essential purchase down and revisit it after thirty days.',
+        image_search_query: '',
+        visual_motif: 'checklist',
+        visual_mode: 'character',
+      },
+      {
+        timestamp_range: '24-30s',
+        visual_cue: 'Aria wraps up with clear action step',
+        narration_line: 'Try the thirty-day rule this month and share how much you keep.',
+        image_search_query: '',
+        visual_motif: 'summary',
+        visual_mode: 'character',
+      },
+    ],
+    claims_to_check: [],
+    cited_source_urls: [],
+    sourced_facts: [],
+    creative_suggestions: ['Highlight 30-day rule on upper board', 'Use Warm Podcast voiceover effect'],
+  };
+
+  const mockOllama = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => {
+      body += c.toString();
+    });
+    req.on('end', () => {
+      if (req.url === '/api/tags') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ models: availableOllamaModels.map((name) => ({ name })) }));
+        return;
+      }
+      if (req.url === '/api/create') {
+        createdOllamaPayload = JSON.parse(body || '{}');
+        if (typeof createdOllamaPayload?.model === 'string' && !availableOllamaModels.includes(createdOllamaPayload.model)) {
+          availableOllamaModels.push(createdOllamaPayload.model);
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'success' }));
+        return;
+      }
+      if (req.url === '/api/generate') {
+        const parsed = JSON.parse(body || '{}') as { prompt?: string };
+        if (parsed.prompt) receivedPrompts.push(parsed.prompt);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ response: JSON.stringify(draftResponsePayload) }));
+        return;
+      }
+      if (req.url === '/api/chat') {
+        const parsed = JSON.parse(body || '{}') as { messages?: Array<{ role: string; content: string }> };
+        receivedPrompts.push((parsed.messages || []).map((m) => m.content).join('\n'));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ message: { content: JSON.stringify(draftResponsePayload) } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  await new Promise<void>((resolve) => mockOllama.listen(0, '127.0.0.1', resolve));
+  const mockOllamaUrl = `http://127.0.0.1:${(mockOllama.address() as { port: number }).port}`;
+
+  try {
+    const srv = await startTestServer(db);
+    try {
+      await fetch(srv.baseUrl + '/api/settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+        body: JSON.stringify({
+          llm_provider: 'ollama',
+          ollama_url: mockOllamaUrl,
+          ollama_model: 'llama3.2:latest',
+        }),
+      });
+
+      // 1. Create training profile for User A and set active
+      const createRes = await fetch(srv.baseUrl + '/api/training/profiles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+        body: JSON.stringify({
+          name: 'Aria Finance Coach',
+          target_type: 'character_and_script',
+          base_provider: 'ollama',
+          base_model: 'llama3.2:latest',
+          system_instructions: 'Speak calmly like Aria the Finance Coach and give actionable numbers.',
+          style_rules: 'Always use character_explainer mode for rule breakdowns.',
+          sample_examples: [
+            {
+              user_prompt: 'Explain the 50/30/20 rule',
+              ideal_output: 'Split take-home pay: 50 needs, 30 wants, 20 savings.',
+            },
+          ],
+          character_design: {
+            characterName: 'Aria',
+            roleTitle: 'Money Mentor',
+            hairStyle: 'wavy',
+            outfitColor: '#0f766e',
+            accentColor: '#2dd4bf',
+            accessories: 'glasses',
+            presenterMode: 'character_only',
+          },
+          set_active: true,
+        }),
+      });
+      assert.equal(createRes.status, 201);
+      const profile = await createRes.json();
+      assert.equal(profile.character_design.characterName, 'Aria');
+      assert.equal(profile.character_design.presenterMode, 'character_only');
+
+      const promptBlock = buildTrainedPromptBlock(profile);
+      assert.ok(promptBlock.includes('Aria the Finance Coach'));
+      assert.ok(promptBlock.includes('Explain the 50/30/20 rule'));
+
+      // 2. Owner isolation: User B gets 404 when patching/deleting User A's profile
+      const forbiddenPatch = await fetch(`${srv.baseUrl}/api/training/profiles/${profile.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-b' },
+        body: JSON.stringify({ name: 'Hijacked' }),
+      });
+      assert.equal(forbiddenPatch.status, 404);
+
+      const forbiddenDelete = await fetch(`${srv.baseUrl}/api/training/profiles/${profile.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: 'Bearer token-user-b' },
+      });
+      assert.equal(forbiddenDelete.status, 404);
+
+      // 3. Compile custom Ollama model via /api/training/profiles/:id/train-ollama
+      const trainRes = await fetch(`${srv.baseUrl}/api/training/profiles/${profile.id}/train-ollama`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+        body: JSON.stringify({
+          base_model: 'llama3.2:latest',
+          custom_model_name: 'aria-finance-v1',
+        }),
+      });
+      assert.equal(trainRes.status, 200);
+      const trainBody = await trainRes.json();
+      assert.equal(trainBody.trained_model, 'aria-finance-v1');
+      assert.equal(createdOllamaPayload?.model, 'aria-finance-v1');
+      assert.equal(createdOllamaPayload?.from, 'llama3.2:latest');
+
+      // 4. Draft generation injects trained persona/examples & binds profile + character_only presenter mode
+      const chRes = await fetch(srv.baseUrl + '/api/channels', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+        body: JSON.stringify({ name: 'Aria Money', platform: 'youtube', niche_id: 1, training_profile_id: profile.id }),
+      });
+      const channel = await chRes.json();
+      assert.equal(channel.training_profile_id, profile.id);
+
+      const genRes = await fetch(srv.baseUrl + '/api/content/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+        body: JSON.stringify({
+          channel_id: channel.id,
+          topic: '30-Day Purchase Delay Budget Rule',
+          duration_seconds: 30,
+        }),
+      });
+      assert.equal(genRes.status, 201);
+      const draft = await genRes.json();
+      assert.equal(draft.presenter_mode, 'character_only');
+      assert.equal(draft.training_profile_id, profile.id);
+      assert.equal(draft.model, 'aria-finance-v1');
+      assert.ok(
+        receivedPrompts.some((p) => p.includes('Aria Finance Coach') && p.includes('Explain the 50/30/20 rule')),
+        'Trained system prompt and few-shot examples must be injected into LLM',
+      );
+
+      // 5. Delete profile clears bindings cleanly
+      const delRes = await fetch(`${srv.baseUrl}/api/training/profiles/${profile.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: 'Bearer token-user-a' },
+      });
+      assert.equal(delRes.status, 200);
+    } finally {
+      await srv.close();
+    }
+  } finally {
+    await new Promise<void>((resolve) => mockOllama.close(() => resolve()));
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Clean ASS/SRT Captions strip markdown/brackets, remove giant box & title clutter, and split into concise 1-2 line cues', () => {
+  const cleaned = cleanCaptionText('[Upbeat intro] **Narrator:** #1 Learn *Compound Interest* `fast` — every day.');
+  assert.ok(!cleaned.includes('**'), 'Markdown bold markers must be stripped');
+  assert.ok(!cleaned.includes('[Upbeat intro]'), 'Stage directions must be stripped');
+  assert.ok(!cleaned.includes('Narrator:'), 'Speaker prefix must be stripped');
+  assert.ok(cleaned.includes('Compound Interest'));
+
+  const ass = buildStoryboardAss({
+    duration: 12,
+    title: 'Compound Interest Explained',
+    hook: '[Pause] **Here is how** compound interest grows.',
+    subtitleStyle: 'Bold',
+    suggestedScenes: [
+      {
+        timestamp_range: '0-6s',
+        visual_cue: 'Character explains term',
+        narration_line: '**First**, your initial deposit earns steady returns every single year, and those returns also earn returns.',
+        visual_mode: 'character',
+      },
+      {
+        timestamp_range: '6-12s',
+        visual_cue: 'Example breakdown',
+        narration_line: '[Smile] Putting 100 dollars monthly at eight percent turns twelve thousand into over eighteen thousand.',
+        visual_mode: 'character',
+      },
+    ],
+  });
+
+  assert.ok(!ass.includes('Style: Title'), 'Permanent top Title box style must be removed');
+  assert.ok(!ass.includes(',3,18,0,') && !ass.includes(',3,20,0,'), 'Giant BorderStyle=3 boxes must not be rendered');
+  assert.ok(!ass.includes('**') && !ass.includes('[Smile]'), 'Markdown/stage brackets must not leak into ASS dialogues');
+  const dialogueCount = ass.split('\n').filter((l) => l.startsWith('Dialogue:')).length;
+  assert.ok(dialogueCount >= 3, `Expected multi-beat short caption cues, got ${dialogueCount}`);
+});
+
+test('Strict Photo Relevance rejects unrelated stock photos and routes to Character Term & Example Explainer', async () => {
+  // 1. Unrelated photo fails isPhotoCandidateRelevant, matching photo passes
+  assert.equal(
+    isPhotoCandidateRelevant(
+      { url: 'https://example.org/sunset-flower.jpg', title: 'Pink rose sunset beach garden', source: 'openverse_photo', width: 1200, height: 800 },
+      'quantum computer chip',
+      'Quantum Computing',
+    ),
+    false,
+  );
+  assert.equal(
+    isPhotoCandidateRelevant(
+      { url: 'https://example.org/qchip.jpg', title: 'Quantum computer chip inside lab', source: 'openverse_photo', width: 1200, height: 800 },
+      'quantum computer chip',
+      'Quantum Computing',
+    ),
+    true,
+  );
+
+  // 2. When Openverse returns only irrelevant images, generateSynchronizedSceneVisuals must fall back to character_explainer with keyTerm & relevantExample
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rel-visuals-'));
+  const samplePng = Buffer.from(
+    new Resvg('<svg xmlns="http://www.w3.org/2000/svg" width="600" height="600"><rect width="600" height="600" fill="#1e293b"/></svg>')
+      .render()
+      .asPng(),
+  );
+  const unrelatedFetch: typeof fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes('api.openverse.org/v1/images')) {
+      return new Response(
+        JSON.stringify({
+          results: [
+            { url: 'https://mock-bad.example.org/flower.png', title: 'Yellow flower in meadow', width: 1200, height: 900 },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    if (url.includes('commons.wikimedia.org')) {
+      return new Response(JSON.stringify({ query: { pages: {} } }), { status: 200 });
+    }
+    if (url.includes('mock-bad.example.org')) {
+      return new Response(samplePng, { status: 200, headers: { 'content-type': 'image/png' } });
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const visuals = await generateSynchronizedSceneVisuals({
+      workDir: tmpDir,
+      topic: 'Solar Panel Efficiency',
+      title: 'How Solar Panels Convert Sunlight',
+      presenterMode: 'photo_first',
+      fetchFn: unrelatedFetch,
+      enableExternalPhotoSearch: true,
+      segments: [
+        {
+          index: 0,
+          start: 0,
+          end: 4,
+          main: 'Photovoltaic cells convert sunlight directly into electric current.',
+          cue: 'Rooftop solar panel cells',
+          imageSearchQuery: 'solar panel technician roof',
+          visualMode: 'photo',
+          keyTerm: 'Photovoltaic Effect',
+          termExplanation: 'Silicon cells knock electrons loose when sunlight hits them to create electricity.',
+          relevantExample: 'A 400W rooftop panel powers a laptop and router all afternoon cleanly.',
+        },
+      ],
+    });
+
+    assert.equal(visuals.length, 1);
+    assert.equal(visuals[0].sourceType, 'character_explainer', 'Unrelated photo must be rejected in favor of animated character explainer');
+    assert.ok(Array.isArray(visuals[0].framePaths) && visuals[0].framePaths.length === 4);
+
+    // 3. Teaching board renders Key Term + Explanation + Relevant Example cleanly
+    const teaching = deriveSceneTeachingContent(
+      {
+        index: 0,
+        start: 0,
+        end: 4,
+        main: 'Photovoltaic cells convert sunlight directly into electric current.',
+        cue: 'Rooftop solar panel cells',
+        keyTerm: 'Photovoltaic Effect',
+        termExplanation: 'Silicon cells release electrons from sunlight to generate DC power.',
+        relevantExample: 'One 400W panel can run a refrigerator or home office setup.',
+      },
+      'Solar Panel Efficiency',
+    );
+    assert.equal(teaching.keyTerm, 'Photovoltaic Effect');
+    assert.ok(teaching.relevantExample.includes('400W panel'));
+
+    const svg = buildCharacterExplainerFrameSvg({
+      segment: {
+        index: 0,
+        start: 0,
+        end: 4,
+        main: 'Photovoltaic cells convert sunlight directly into electric current.',
+        cue: 'Rooftop solar panel cells',
+        keyTerm: 'Photovoltaic Effect',
+        termExplanation: 'Silicon cells release electrons from sunlight to generate DC power.',
+        relevantExample: 'One 400W panel can run a refrigerator or home office setup.',
+      },
+      totalSegments: 1,
+      topic: 'Solar Panel Efficiency',
+      poseIndex: 1,
+    });
+    assert.ok(svg.includes('RELEVANT EXAMPLE'));
+    assert.ok(svg.includes('Photovoltaic Effect'));
+    assert.ok(svg.includes('400W panel'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Strict Plan Quota, Content Filtering, Best-Script Selection & Videos-Only Wipe', async () => {
+  // 1. Content filter rejects off-plan trading spam, poultry PR, and duplicate topics while keeping on-plan tech tools
+  const filtered = filterAndScoreTrendsForChannel(
+    [
+      {
+        id: 1,
+        topic: 'Trade Spotlight: How should you trade Lenskart Solutions and Nykaa on October 29',
+        source_title: 'Trade Spotlight: How should you trade Lenskart Solutions, BSE, and Nykaa on October 29',
+        verified: 1,
+        published_at: new Date().toISOString(),
+      },
+      {
+        id: 2,
+        topic: 'Hyderabad expo to spotlight poultry technology and farm efficiency',
+        source_title: 'Hyderabad expo to spotlight poultry technology, trade and farm efficiency',
+        verified: 1,
+        published_at: new Date().toISOString(),
+      },
+      {
+        id: 3,
+        topic: 'AI Agent CLI Workflow Tool Launched',
+        source_title: 'New Open-Source AI Coding Agent CLI Tool Launches for Developers',
+        summary: 'CLI tool automates code review and terminal debugging for developers.',
+        verified: 1,
+        published_at: new Date().toISOString(),
+      },
+      {
+        id: 4,
+        topic: 'Local Video Compression Utility Update',
+        source_title: 'Local Video Compression App Update',
+        verified: 1,
+        published_at: new Date().toISOString(),
+      },
+    ],
+    {
+      nicheName: 'Technology',
+      contentKind: 'Product & Tool Spotlight',
+      contentBrief: 'Daily product and tool spotlight related to tech',
+      usedTopics: ['Local Video Compression App Update'],
+      usedTrendIds: [],
+    },
+  );
+  assert.equal(filtered.accepted.length, 1);
+  assert.equal(filtered.accepted[0].id, 3);
+  assert.equal(filtered.rejected.length, 3);
+  assert.equal(filtered.rejected.find((r) => r.id === 1)?.reason, 'off_plan_stock_tip');
+  assert.equal(filtered.rejected.find((r) => r.id === 2)?.reason, 'off_plan_unrelated_industry');
+  assert.equal(filtered.rejected.find((r) => r.id === 4)?.reason, 'duplicate_topic');
+
+  // 2. Best-script selector picks rich structured script over short filler script
+  const weakDraft = validateStructuredDraftPayload(
+    {
+      title: 'Quick Thought',
+      hook: 'Stay tuned.',
+      script: 'In todays fast paced world technology is a game changer so unlock your potential today.',
+      description: 'Short description about tech.',
+      hashtags: ['#tech'],
+      suggested_scenes: [
+        { timestamp_range: '0-5s', visual_cue: 'abstract', narration_line: 'Intro', image_search_query: 'abstract background' },
+      ],
+    },
+    'ollama',
+    'llama3.2',
+    undefined,
+    35,
+    'Open-Source AI Coding Agent CLI Tool',
+  );
+  const strongDraft = validateStructuredDraftPayload(
+    {
+      title: 'Open-Source AI CLI Tool That Cuts Debug Time In Half',
+      hook: 'Why spend forty minutes reading stack traces when one open-source AI CLI tool finds the bug in ten seconds?',
+      script:
+        'A new open-source AI coding agent runs directly inside your terminal and inspects failing tests locally. First, it indexes repository files without uploading private code to paid cloud APIs. Second, it runs a targeted stack-trace diff so junior and senior developers spot root causes three times faster. For example, a two-hundred-line TypeScript regression gets isolated in under twelve seconds. Try pairing it with strict unit checks and tell me your fastest workflow win.',
+      description:
+        'See how this open-source terminal AI coding tool inspects local repos, isolates TypeScript regressions cleanly, and speeds up debugging without cloud lock-in.',
+      hashtags: ['#ai', '#devtools', '#coding', '#opensource', '#tech'],
+      suggested_scenes: [
+        {
+          timestamp_range: '0-8s',
+          visual_cue: 'Developer laptop terminal running automated test diff',
+          narration_line: 'A new open-source AI coding agent runs directly inside your terminal and inspects failing tests locally.',
+          image_search_query: 'software developer terminal laptop',
+          visual_mode: 'photo',
+          key_term: 'Local CLI Indexing',
+          term_explanation: 'Scans project files on your own machine without sending private source code out.',
+          relevant_example: 'Finds a failing import across 40 files in 4 seconds.',
+        },
+        {
+          timestamp_range: '8-17s',
+          visual_cue: 'Character explaining code diff safety',
+          narration_line: 'First, it indexes repository files without uploading private code to paid cloud APIs.',
+          image_search_query: 'programmer coding dark desk',
+          visual_mode: 'character',
+          key_term: 'Zero-Upload Privacy',
+          term_explanation: 'Keeps proprietary tokens and business logic off external servers.',
+          relevant_example: 'Financial startups keep compliance clean while running local AI checks.',
+        },
+        {
+          timestamp_range: '17-26s',
+          visual_cue: 'Split-screen benchmark test speed graph',
+          narration_line: 'Second, it runs a targeted stack-trace diff so developers spot root causes three times faster.',
+          image_search_query: 'computer monitor analytics dashboard',
+          visual_mode: 'character',
+          key_term: 'Stack-Trace Diffing',
+          term_explanation: 'Compares failing assertions against recent edits to highlight exact breakage.',
+          relevant_example: 'A 200-line TypeScript regression isolated in 12 seconds.',
+        },
+        {
+          timestamp_range: '26-35s',
+          visual_cue: 'Engineer closing terminal after tests pass',
+          narration_line: 'Try pairing it with strict unit checks and share your fastest workflow win in comments.',
+          image_search_query: 'developer workspace keyboard monitor',
+          visual_mode: 'photo',
+          key_term: 'Verified Patch Loop',
+          term_explanation: 'Only accepts generated edits that pass automated tests locally.',
+          relevant_example: 'Cuts broken PR commits by over half on small teams.',
+        },
+      ],
+    },
+    'ollama',
+    'llama3.2',
+    undefined,
+    35,
+    'Open-Source AI Coding Agent CLI Tool',
+  );
+
+  const pick = selectBestScriptCandidate(
+    [
+      { draft: weakDraft, topic: 'Generic tech filler', trendScore: 45 },
+      { draft: strongDraft, topic: 'New Open-Source AI Coding Agent CLI Tool Launches for Developers', trendScore: 88 },
+    ],
+    {
+      niche: 'Technology',
+      contentKind: 'Product & Tool Spotlight',
+      contentBrief: 'Daily product and tool spotlight related to tech',
+      durationSeconds: 35,
+    },
+  );
+  assert.equal(pick.winner.draft.title, strongDraft.title);
+  assert.ok(pick.winnerScore.score > pick.rejected[0].score);
+
+  // 3. Strict plan quota prevents redundant agent creation + wipe-videos cleans scripts & jobs cleanly
+  const { db, tmpDir } = makeTempDb();
+  const mockOllama = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      if (req.url === '/api/chat') {
+        const parsed = JSON.parse(body || '{}');
+        const msg = JSON.stringify(parsed.messages || []);
+        const content = msg.includes('EXACT TOPIC TO COVER')
+          ? JSON.stringify({
+              title: 'Edge AI Coding Tool',
+              hook: 'One lightweight coding tool cuts build debug loops cleanly without external cloud fees.',
+              script:
+                'First, this local coding utility inspects your repository directly on your laptop. Second, it isolates broken types and missing tests in under ten seconds using structured rules. Third, teams see faster pull requests without leaking proprietary code. Try running it on your next project and drop your favorite workflow tip below.',
+              description: 'How a lightweight local coding tool speeds up developer debugging cleanly.',
+              hashtags: ['#tech', '#devtools', '#coding', '#ai', '#software'],
+              suggested_scenes: [
+                { timestamp_range: '0-8s', visual_cue: 'Laptop code editor', narration_line: 'First, this local coding utility inspects your repository directly on your laptop.', image_search_query: 'developer laptop code', visual_mode: 'photo' },
+                { timestamp_range: '8-17s', visual_cue: 'Character explaining rule', narration_line: 'Second, it isolates broken types and missing tests in under ten seconds using structured rules.', image_search_query: 'computer terminal desk', visual_mode: 'character', key_term: 'Type Isolation', term_explanation: 'Checks exact files changed before running full builds.', relevant_example: 'Drops test wait time from 6 minutes to 18 seconds.' },
+                { timestamp_range: '17-26s', visual_cue: 'Engineer reviewing code', narration_line: 'Third, teams see faster pull requests without leaking proprietary code.', image_search_query: 'software team workspace', visual_mode: 'character' },
+                { timestamp_range: '26-35s', visual_cue: 'Desktop monitor green check', narration_line: 'Try running it on your next project and drop your favorite workflow tip below.', image_search_query: 'keyboard monitor desk', visual_mode: 'photo' },
+              ],
+              claims_to_check: [],
+              sourced_facts: [],
+              creative_suggestions: ['Show terminal output clearly'],
+              cited_source_urls: [],
+            })
+          : JSON.stringify({
+              summary: 'Filtered niche trends, picked highest-scoring script per 1/day plan.',
+              actions: [
+                { tool: 'create_viral_video_drafts', args: { count: 3 } },
+                { tool: 'queue_voice_and_visual_renders', args: { include_narration: true } },
+              ],
+            });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ model: 'llama3.2:latest', message: { role: 'assistant', content } }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+
+  await new Promise<void>((resolve) => mockOllama.listen(0, '127.0.0.1', () => resolve()));
+  const ollamaAddr = mockOllama.address() as { port: number };
+  const srv = await startTestServer(db);
+  setSchedulerPaused(true);
+
+  try {
+    await fetch(`${srv.baseUrl}/api/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        llm_provider: 'ollama',
+        ollama_url: `http://127.0.0.1:${ollamaAddr.port}`,
+        ollama_model: 'llama3.2:latest',
+        tts_provider: 'none',
+        automation_enabled: true,
+        confirm_automation: true,
+        simulation_mode: true,
+      }),
+    });
+
+    const chRes = await fetch(`${srv.baseUrl}/api/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        name: 'Strict Tech Spotlight',
+        platform: 'youtube',
+        niche_id: 2,
+        posts_per_day: 1,
+        content_kind: 'Product & Tool Spotlight',
+        content_brief: 'Daily product and tool spotlight related to tech',
+        agent_enabled: true,
+        agent_auto_approve: true,
+        automation_mode: 'auto',
+      }),
+    });
+    const channel = await chRes.json();
+
+    // First manual run: even though mock LLM asks for count: 3, strict plan enforces posts_per_day=1 -> creates only 1 best video!
+    const run1 = await fetch(`${srv.baseUrl}/api/agent/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ channel_id: channel.id }),
+    });
+    assert.equal(run1.status, 200);
+    const draftsAfterRun1 = await (await fetch(`${srv.baseUrl}/api/content`, { headers: { Authorization: 'Bearer token-user-a' } })).json();
+    assert.equal(draftsAfterRun1.length, 1, 'Strict 1/day plan must cap draft creation at 1 best script even when LLM requests 3');
+
+    const quotaFull = getChannelPlanQuota(db, 'user_a_uid', channel);
+    assert.equal(quotaFull.openSlots, 0);
+
+    // First autonomous sweep may run strictly to auto-approve the pending draft, NEVER creating a 2nd video
+    db.prepare('UPDATE channels SET agent_last_run_at = NULL WHERE id = ?').run(channel.id);
+    await runDueChannelAgents(db);
+    const draftsAfterAutoApproveSweep = await (await fetch(`${srv.baseUrl}/api/content`, { headers: { Authorization: 'Bearer token-user-a' } })).json();
+    assert.equal(draftsAfterAutoApproveSweep.length, 1, 'Autonomous sweep must NEVER create extra video while plan is full');
+    assert.equal(draftsAfterAutoApproveSweep[0].approval_status, 'approved');
+
+    // Now with 1 approved active video and OAuth not connected / simulation ON, next sweep MUST skip completely (0 executed)
+    db.prepare('UPDATE channels SET agent_last_run_at = NULL WHERE id = ?').run(channel.id);
+    const bgRan = await runDueChannelAgents(db);
+    assert.equal(bgRan, 0, 'Autonomous sweep must skip channel completely once daily plan is stocked and approved');
+
+    // Second manual run while 1/day slot is occupied must also refuse extra creation
+    const run2 = await fetch(`${srv.baseUrl}/api/agent/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ channel_id: channel.id }),
+    });
+    assert.equal(run2.status, 200);
+    const draftsAfterRun2 = await (await fetch(`${srv.baseUrl}/api/content`, { headers: { Authorization: 'Bearer token-user-a' } })).json();
+    assert.equal(draftsAfterRun2.length, 1, 'Repeated run must not add redundant drafts once plan quota is full');
+
+    // 4. Wipe videos & scripts while keeping the channel intact
+    const wipeRes = await fetch(`${srv.baseUrl}/api/workspace/wipe-videos`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(wipeRes.status, 200);
+    const wipeJson = await wipeRes.json();
+    assert.equal(wipeJson.reset, true);
+    assert.equal(wipeJson.include_channels, false);
+    assert.equal(wipeJson.deleted_drafts, 1);
+    assert.equal(wipeJson.deleted_channels, 0);
+    assert.equal(wipeJson.cloud_purge_mode, 'videos_only');
+
+    const draftsAfterWipe = await (await fetch(`${srv.baseUrl}/api/content`, { headers: { Authorization: 'Bearer token-user-a' } })).json();
+    assert.equal(draftsAfterWipe.length, 0);
+    const jobsAfterWipe = await (await fetch(`${srv.baseUrl}/api/jobs`, { headers: { Authorization: 'Bearer token-user-a' } })).json();
+    assert.equal(jobsAfterWipe.length, 0);
+    const channelsAfterWipe = await (await fetch(`${srv.baseUrl}/api/channels`, { headers: { Authorization: 'Bearer token-user-a' } })).json();
+    assert.equal(channelsAfterWipe.length, 1);
+
+    const settingsAfterWipe = await (await fetch(`${srv.baseUrl}/api/settings`, { headers: { Authorization: 'Bearer token-user-a' } })).json();
+    assert.equal(settingsAfterWipe.cloud_purge_pending, true);
+    assert.equal(settingsAfterWipe.cloud_purge_mode, 'videos_only');
+  } finally {
+    setSchedulerPaused(false);
+    await srv.close();
+    await new Promise<void>((resolve) => mockOllama.close(() => resolve()));
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Regression: disconnected OAuth publish gating, recovery, /api/batches phase accuracy & PATCH /api/channels normalization', async () => {
+  const { db, tmpDir } = makeTempDb();
+  const srv = await startTestServer(db);
+  setSchedulerPaused(true);
+
+  try {
+    const chRes = await fetch(`${srv.baseUrl}/api/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        name: 'createxlocal',
+        platform: 'youtube',
+        niche_id: 2,
+        posts_per_day: 1,
+        content_kind: 'Educational Explainer',
+      }),
+    });
+    assert.equal(chRes.status, 201);
+    const channel = await chRes.json();
+
+    // PATCH content_kind syncs style & returns normalized booleans matching GET /api/channels
+    const patchRes = await fetch(`${srv.baseUrl}/api/channels/${channel.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ content_kind: 'Product & Tool Spotlight' }),
+    });
+    assert.equal(patchRes.status, 200);
+    const patchedChannel = await patchRes.json();
+    assert.equal(patchedChannel.content_kind, 'Product & Tool Spotlight');
+    assert.equal(patchedChannel.style, 'Product & Tool Spotlight');
+    assert.equal(patchedChannel.connected, false);
+    assert.equal(patchedChannel.active, 1);
+    assert.equal(Array.isArray(patchedChannel.preferred_times), true);
+
+    const now = new Date().toISOString();
+    const pastIso = new Date(Date.now() - 60_000).toISOString();
+    const fakeRenderPath = path.join(tmpDir, 'ready-video.mp4');
+    fs.writeFileSync(fakeRenderPath, Buffer.from('mp4-stub'));
+
+    // Ready rendered video with a queued publish_youtube job while OAuth is disconnected
+    const readyInsert = db
+      .prepare(
+        `INSERT INTO content_projects
+         (owner_uid, channel_id, title, hook, topic, language, duration_seconds, tone, script, description,
+          hashtags_json, scenes_json, batch_id, approval_status, status, rendered_path, created_at, updated_at)
+         VALUES (?, ?, ?, 'hook', 'topic', 'English', 35, 'Clear', 'script body', 'desc',
+                 '[]', '[]', 'batch-regression-1', 'approved', 'ready', ?, ?, ?)`,
+      )
+      .run('user_a_uid', channel.id, 'Ready Spotlight Video', fakeRenderPath, now, now);
+    const readyId = Number(readyInsert.lastInsertRowid);
+
+    // Sibling canceled draft in same campaign batch must not stall completion
+    db.prepare(
+      `INSERT INTO content_projects
+       (owner_uid, channel_id, title, hook, topic, language, duration_seconds, tone, script, description,
+        hashtags_json, scenes_json, batch_id, approval_status, status, created_at, updated_at)
+       VALUES (?, ?, 'Canceled Sibling', 'hook', 'topic', 'English', 35, 'Clear', 'script body', 'desc',
+               '[]', '[]', 'batch-regression-1', 'pending_review', 'canceled', ?, ?)`,
+    ).run('user_a_uid', channel.id, now, now);
+
+    db.prepare(
+      `INSERT INTO publishing_jobs
+       (owner_uid, channel_id, content_id, job_type, status, stage, progress, attempts, scheduled_at, idempotency_key, created_at, updated_at)
+       VALUES (?, ?, ?, 'publish_youtube', 'pending', 'queued', 0, 0, ?, 'pub-reg-1', ?, ?)`,
+    ).run('user_a_uid', channel.id, readyId, pastIso, now, now);
+
+    setSchedulerPaused(false);
+    const processed = await processNextPendingJob(db);
+    setSchedulerPaused(true);
+    assert.equal(processed, true);
+
+    const jobRow = db
+      .prepare('SELECT status, stage, attempts, error FROM publishing_jobs WHERE content_id = ?')
+      .get(readyId) as { status: string; stage: string; attempts: number; error: string };
+    assert.equal(jobRow.status, 'failed');
+    assert.equal(jobRow.stage, 'oauth_required');
+    assert.equal(jobRow.attempts, 0, 'OAuth missing publish job must not burn retries');
+
+    const projAfterPublishFail = db
+      .prepare('SELECT status FROM content_projects WHERE id = ?')
+      .get(readyId) as { status: string };
+    assert.equal(projAfterPublishFail.status, 'ready', 'Disconnected OAuth publish job must keep rendered video ready');
+
+    // Simulate legacy corrupted status='failed' with rendered_path and confirm recoverInterruptedJobs restores it to 'ready'
+    db.prepare("UPDATE content_projects SET status = 'failed' WHERE id = ?").run(readyId);
+    const recovered = recoverInterruptedJobs(db);
+    assert.equal(recovered >= 1, true);
+    const projAfterRecovery = db
+      .prepare('SELECT status FROM content_projects WHERE id = ?')
+      .get(readyId) as { status: string };
+    assert.equal(projAfterRecovery.status, 'ready');
+
+    // /api/batches should ignore canceled item and publish_youtube oauth_required failure -> phase === 'completed'
+    const batchesRes = await fetch(`${srv.baseUrl}/api/batches`, {
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(batchesRes.status, 200);
+    const batches = await batchesRes.json();
+    const targetBatch = batches.find((b: { batch_id: string }) => b.batch_id === 'batch-regression-1');
+    assert.ok(targetBatch);
+    assert.equal(targetBatch.current_phase, 'completed');
+    assert.equal(targetBatch.videos_completed, 1);
+  } finally {
+    setSchedulerPaused(false);
+    await srv.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Regression: legal/courtroom headline filter, pause_or_resume_automation & Gemini TTS chain', async () => {
+  const { db, tmpDir } = makeTempDb();
+  setSchedulerPaused(true);
+
+  try {
+    // 1. Off-plan legal/courtroom headline rejection for Product & Tool Spotlight channels
+    const rejectedCourtroom = evaluateTrendForChannelPlan(
+      {
+        topic: "Jensen Huang's Testimony Backfires in Antitrust Lawsuit",
+        source_title: "Jensen Huang's Testimony Backfires in Antitrust Lawsuit",
+        summary: 'Senate hearing and courtroom testimony spark antitrust investigation.',
+        publisher: 'Reuters',
+        verified: 1,
+      },
+      {
+        nicheName: 'Technology',
+        contentKind: 'Product & Tool Spotlight',
+        contentBrief: 'Practical free AI developer tools and coding workflow spotlights',
+      },
+    );
+    assert.equal(rejectedCourtroom.accepted, false);
+    assert.equal(rejectedCourtroom.reason, 'off_plan_legal_or_corporate_drama');
+
+    const acceptedTool = evaluateTrendForChannelPlan(
+      {
+        topic: 'New Open-Source Code Linter Cuts TypeScript Build Time in Half',
+        source_title: 'New Open-Source Code Linter Cuts TypeScript Build Time in Half',
+        summary: 'A practical open-source tool release benchmarks TypeScript workflow speedups.',
+        publisher: 'GitHub Blog',
+        verified: 1,
+      },
+      {
+        nicheName: 'Technology',
+        contentKind: 'Product & Tool Spotlight',
+        contentBrief: 'Practical free AI developer tools and coding workflow spotlights',
+      },
+    );
+    assert.equal(acceptedTool.accepted, true);
+
+    // 2. pauseOrResumeAutomation cancels ongoing queued/rendering work while keeping ready & published items intact
+    const now = new Date().toISOString();
+    getOrInitUserSettings(db, 'user_a_uid');
+    db.prepare("UPDATE user_settings SET automation_enabled = 1, updated_at = ? WHERE owner_uid = 'user_a_uid'").run(now);
+
+    const chIns = db
+      .prepare(
+        `INSERT INTO channels (owner_uid, name, platform, niche_id, language, audience, style, tone, duration_seconds, posts_per_day, agent_enabled, automation_mode, created_at, updated_at)
+         VALUES ('user_a_uid', 'Pause Test', 'youtube', 2, 'English', 'Devs', 'Product & Tool Spotlight', 'Clear', 35, 1, 1, 'auto', ?, ?)`,
+      )
+      .run(now, now);
+    const channelId = Number(chIns.lastInsertRowid);
+
+    const queuedId = Number(
+      db
+        .prepare(
+          `INSERT INTO content_projects
+           (owner_uid, channel_id, title, hook, topic, language, duration_seconds, tone, script, description, hashtags_json, scenes_json, status, created_at, updated_at)
+           VALUES ('user_a_uid', ?, 'Ongoing Queue Item', 'h', 't', 'English', 35, 'Clear', 's', 'd', '[]', '[]', 'rendering', ?, ?)`,
+        )
+        .run(channelId, now, now).lastInsertRowid,
+    );
+    const readyId = Number(
+      db
+        .prepare(
+          `INSERT INTO content_projects
+           (owner_uid, channel_id, title, hook, topic, language, duration_seconds, tone, script, description, hashtags_json, scenes_json, status, rendered_path, created_at, updated_at)
+           VALUES ('user_a_uid', ?, 'Finished Video', 'h', 't', 'English', 35, 'Clear', 's', 'd', '[]', '[]', 'ready', '/tmp/video.mp4', ?, ?)`,
+        )
+        .run(channelId, now, now).lastInsertRowid,
+    );
+    db.prepare(
+      `INSERT INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, idempotency_key, created_at, updated_at)
+       VALUES ('user_a_uid', ?, ?, 'render', 'pending', 'queued', 'pause-job-1', ?, ?)`,
+    ).run(channelId, queuedId, now, now);
+
+    const paused = pauseOrResumeAutomation(db, 'user_a_uid', channelId, {
+      action: 'pause',
+      scope: 'all_channels',
+      cancelActiveJobs: true,
+    });
+    assert.equal(paused.canceled_jobs, 1);
+    assert.equal(paused.canceled_projects, 1);
+    assert.equal(paused.automation_enabled, false);
+
+    const qProj = db.prepare('SELECT status FROM content_projects WHERE id = ?').get(queuedId) as { status: string };
+    const rProj = db.prepare('SELECT status FROM content_projects WHERE id = ?').get(readyId) as { status: string };
+    const job = db.prepare('SELECT status FROM publishing_jobs WHERE content_id = ?').get(queuedId) as { status: string };
+    const settingsRow = db.prepare('SELECT automation_enabled FROM user_settings WHERE owner_uid = ?').get('user_a_uid') as {
+      automation_enabled: number;
+    };
+    const chRow = db.prepare('SELECT agent_enabled, automation_mode FROM channels WHERE id = ?').get(channelId) as {
+      agent_enabled: number;
+      automation_mode: string;
+    };
+    assert.equal(qProj.status, 'canceled');
+    assert.equal(rProj.status, 'ready', 'Pausing ongoing creation must never clobber already rendered videos');
+    assert.equal(job.status, 'canceled');
+    assert.equal(settingsRow.automation_enabled, 0);
+    assert.equal(chRow.agent_enabled, 0);
+    assert.equal(chRow.automation_mode, 'manual');
+
+    const resumed = pauseOrResumeAutomation(db, 'user_a_uid', channelId, {
+      action: 'resume',
+      scope: 'channel',
+    });
+    assert.equal(resumed.automation_enabled, true);
+    assert.equal(resumed.agent_enabled, true);
+
+    // 3. Gemini TTS chain verification
+    const ttsChain = buildGeminiTtsModelChain();
+    assert.equal(ttsChain.includes('gemini-3.8-flash-lite-tts'), true);
+    assert.equal(ttsChain.includes('gemini-3.8-flash-tts'), true);
+  } finally {
+    setSchedulerPaused(false);
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
+
+
 
 

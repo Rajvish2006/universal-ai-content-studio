@@ -3,7 +3,7 @@ import type Database from 'better-sqlite3';
 import { config } from '../config.ts';
 import { addOwnerLog, getOrInitUserSettings, nowIso } from '../db.ts';
 import { isPaidOnlyGeminiModel, ProviderError } from './llm.ts';
-import { discoverNicheTrends } from './research.ts';
+import { discoverNicheTrends, filterAndScoreTrendsForChannel } from './research.ts';
 import { createDeterministicIdempotencyKey } from './publishing.ts';
 
 export interface PlanMonthInput {
@@ -21,6 +21,8 @@ export interface PlanMonthInput {
   tone?: string;
   durationSeconds?: number;
   subtitleStyle?: string;
+  presenterMode?: 'auto' | 'character_only' | 'photo_first';
+  trainingProfileId?: number | null;
   autoResearch: boolean;
   autoRender: boolean;
   includeNarration: boolean;
@@ -233,6 +235,7 @@ export async function planChannelMonth(
         subtitle_style?: string;
         automation_mode?: string;
         agent_auto_approve?: number;
+        training_profile_id?: number | null;
       }
     | undefined;
 
@@ -248,6 +251,13 @@ export async function planChannelMonth(
   const subtitleStyle = (input.subtitleStyle || channel.subtitle_style || 'Bold').trim().slice(0, 40);
   const rollingWindowDays = Math.min(7, Math.max(1, Math.round(input.rollingWindowDays || 3)));
   const waveLeadDays = Math.min(3, Math.max(1, Math.round(input.waveLeadDays || 1)));
+  const presenterMode = (
+    ['auto', 'character_only', 'photo_first'].includes(String(input.presenterMode || ''))
+      ? input.presenterMode
+      : userSettings.presenter_mode || 'auto'
+  ) as 'auto' | 'character_only' | 'photo_first';
+  const effectiveTrainingProfileId =
+    input.trainingProfileId !== undefined ? input.trainingProfileId : channel.training_profile_id ?? null;
 
   db.prepare(
     'UPDATE channels SET content_kind = ?, content_brief = ?, style = ?, subtitle_style = ?, posts_per_day = ?, updated_at = ? WHERE id = ? AND owner_uid = ?',
@@ -277,13 +287,34 @@ export async function planChannelMonth(
     researchErrors = researchResult.errors || [];
   }
 
-  const candidateTrends = db
+  const niche = db.prepare('SELECT name FROM niches WHERE id = ?').get(channel.niche_id) as { name: string } | undefined;
+  const nicheName = niche?.name || 'General';
+
+  const rawTrends = db
     .prepare(
-      `SELECT id, topic, source_title FROM trends
+      `SELECT id, topic, source_title, summary, published_at, fetched_at, verified, review_status
+       FROM trends
        WHERE owner_uid = ? AND niche_id = ? AND review_status != 'rejected'
        ORDER BY verified DESC, fetched_at DESC LIMIT 30`,
     )
-    .all(ownerUid, channel.niche_id) as Array<{ id: number; topic: string; source_title: string }>;
+    .all(ownerUid, channel.niche_id) as Array<{
+      id: number;
+      topic: string;
+      source_title: string;
+      summary: string;
+      published_at: string | null;
+      fetched_at: string;
+      verified: number;
+      review_status: string;
+    }>;
+
+  const filteredTrends = filterAndScoreTrendsForChannel(rawTrends, {
+    nicheName,
+    contentKind,
+    contentBrief,
+    audience: input.audience || channel.audience,
+  });
+  const candidateTrends = filteredTrends.accepted;
 
   const slots = buildRollingWaveSlots({
     days: input.days,
@@ -294,8 +325,6 @@ export async function planChannelMonth(
     publishWindowEnd: channel.publish_window_end,
   });
 
-  const niche = db.prepare('SELECT name FROM niches WHERE id = ?').get(channel.niche_id) as { name: string } | undefined;
-  const nicheName = niche?.name || 'General';
   const batchId = `batch_${crypto.randomBytes(5).toString('hex')}`;
   const now = nowIso();
   const briefJson = JSON.stringify({
@@ -312,8 +341,8 @@ export async function planChannelMonth(
       owner_uid, channel_id, trend_id, title, hook, topic, language, duration_seconds, tone,
       script, description, hashtags_json, provider_name, model_id,
       approval_status, status, batch_id, scheduled_publish_at, auto_render, include_narration, auto_publish,
-      subtitle_style, wave_index, generate_at, production_brief_json, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, '', '', '[]', ?, ?, 'pending_review', 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      subtitle_style, wave_index, generate_at, presenter_mode, training_profile_id, production_brief_json, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, '', '', '[]', ?, ?, 'pending_review', 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   const insertJob = db.prepare(`
@@ -351,6 +380,8 @@ export async function planChannelMonth(
         subtitleStyle,
         slot.waveIndex,
         slot.generateAt,
+        presenterMode,
+        effectiveTrainingProfileId,
         briefJson,
         now,
         now,

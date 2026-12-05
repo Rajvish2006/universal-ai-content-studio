@@ -12,6 +12,7 @@ export interface DraftGenerationInput {
   style: string;
   cta?: string;
   angle?: string;
+  trainedSystemContext?: string;
   sourceMaterial?: {
     title?: string;
     url?: string;
@@ -28,6 +29,10 @@ export interface SuggestedScene {
   narration_line: string;
   image_search_query?: string;
   visual_motif?: string;
+  visual_mode?: 'photo' | 'character';
+  key_term?: string;
+  term_explanation?: string;
+  relevant_example?: string;
 }
 
 export interface SourcedFact {
@@ -58,6 +63,11 @@ export interface AvailableModelInfo {
   supportedActions?: string[];
 }
 
+export const FREE_TIER_GEMINI_FALLBACK_MODELS = [
+  'gemini-4-hydrogen',
+  'gemini-3.1-flash-lite',
+] as const;
+
 export const PAID_ONLY_GEMINI_MODELS = new Set([
   'gemini-4-carbon',
   'gemini-4-neon',
@@ -75,6 +85,31 @@ export function isPaidOnlyGeminiModel(modelId: string): boolean {
   const clean = modelId.trim().replace(/^models\//, '').toLowerCase();
   if (PAID_ONLY_GEMINI_MODELS.has(clean)) return true;
   return /^(gemini-4-(carbon|neon|argon)|veo-|lyria-|genie-|.*-pro-image)/.test(clean);
+}
+
+export function isDeprecatedGeminiModel(modelId: string): boolean {
+  const clean = modelId.trim().replace(/^models\//, '').toLowerCase();
+  return /^(gemini-1\.|gemini-2\.0)/.test(clean);
+}
+
+export function buildGeminiFallbackChain(primaryModel: string, freeTierOnly = true): string[] {
+  const seen = new Set<string>();
+  const rawList = [
+    primaryModel,
+    config.geminiModel,
+    config.geminiAgentModel,
+    ...FREE_TIER_GEMINI_FALLBACK_MODELS,
+  ];
+  const out: string[] = [];
+  for (const candidate of rawList) {
+    const clean = String(candidate || '').trim().replace(/^models\//, '');
+    if (!clean || seen.has(clean)) continue;
+    if (isDeprecatedGeminiModel(clean)) continue;
+    if (freeTierOnly && isPaidOnlyGeminiModel(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
 }
 
 export class ProviderError extends Error {
@@ -109,7 +144,7 @@ function buildDraftPrompt(input: DraftGenerationInput): string {
 
   const sourceBlock = input.sourceMaterial
     ? [
-        'SOURCE MATERIAL (preserve exact source URLs; mark unverified details in claims_to_check):',
+        'SOURCE MATERIAL (stay strictly grounded in these verified facts & preserve exact source URL; list unverified claims in claims_to_check):',
         `- Title: ${input.sourceMaterial.title || 'N/A'}`,
         `- URL: ${input.sourceMaterial.url || 'N/A'}`,
         `- Publisher: ${input.sourceMaterial.publisher || 'Unknown'}`,
@@ -117,12 +152,12 @@ function buildDraftPrompt(input: DraftGenerationInput): string {
         `- Verified Source Status: ${input.sourceMaterial.verified ? 'Verified RSS/publisher entry' : 'Unverified or partial metadata'}`,
         `- Summary: ${input.sourceMaterial.summary || 'None provided'}`,
       ].join('\n')
-    : 'SOURCE MATERIAL: None provided. Treat factual assertions carefully and list any factual statements in claims_to_check.';
+    : 'SOURCE MATERIAL: None provided. Stick strictly to accurate real-world concepts about the topic and list factual statements in claims_to_check.';
 
   return [
-    `Create a rich, deeply engaging, ready-to-produce short-form video production package for ${input.platform === 'youtube' ? 'YouTube Shorts' : 'Instagram Reels'}.`,
+    `Create a sharply focused, accurate, ready-to-produce short-form video production package for ${input.platform === 'youtube' ? 'YouTube Shorts' : 'Instagram Reels'}.`,
     `Niche: ${input.niche}`,
-    `Topic: ${input.topic}`,
+    `EXACT TOPIC TO COVER: ${input.topic}`,
     `Language: ${input.language}`,
     `Target audience: ${input.audience || 'General viewers interested in ' + input.niche}`,
     `Target duration: ${durationSec} seconds (aim for ${minWords}-${maxWords} spoken words total)`,
@@ -130,22 +165,28 @@ function buildDraftPrompt(input: DraftGenerationInput): string {
     `Style: ${input.style || 'Educational'}`,
     input.angle ? `Key angle / viewer question to answer: ${input.angle}` : '',
     input.cta ? `Requested Call-To-Action (CTA): ${input.cta}` : '',
+    input.trainedSystemContext ? `\n${input.trainedSystemContext}\n` : '',
     sourceBlock,
     '',
-    'Strict quality & output rules:',
+    'Strict topic-relevance & quality rules:',
     '- Return valid JSON matching the requested schema.',
-    '- "hook": 1-2 curiosity-driven spoken sentences (12-25 words) engineered to stop scrolling in the first 3 seconds.',
-    `- "script": Write a complete, detailed spoken voiceover (${minWords}-${maxWords} words) formatted as natural spoken sentences (NO stage directions, NO brackets, NO timestamps). Cover 4 clear narrative beats: (1) Attention-grabbing hook, (2) Why it matters right now with concrete stakes, (3) 3 specific insights, numbers, steps, or real-world examples (never vague filler or single-sentence summaries), and (4) Punchy takeaway + clear CTA.`,
-    '- "description": Write a helpful 3-4 sentence social caption (at least 160 characters) summarizing the concrete takeaways, asking a viewer engagement question, and reinforcing the CTA.',
+    `- EVERY sentence in title, hook, script, description, and suggested_scenes MUST directly explain "${input.topic}" (do NOT drift into unrelated clichés, generic self-help filler, or vague buzzwords).`,
+    '- "hook": 1-2 curiosity-driven spoken sentences (12-25 words) naming the core subject immediately. Plain spoken text only (no markdown **bold**, no hashtags, no brackets).',
+    `- "script": Write a complete, detailed spoken voiceover (${minWords}-${maxWords} words) formatted as natural plain spoken sentences (NO markdown **bold** or *italics*, NO stage directions, NO brackets, NO timestamps, NO bullet points). Cover 4 clear narrative beats: (1) Attention-grabbing hook about "${input.topic}", (2) Why it matters right now with concrete stakes, (3) 3 specific facts, terms, mechanisms, or real-world examples about "${input.topic}", and (4) Punchy takeaway + clear CTA.`,
+    '- "description": Write a helpful 3-4 sentence social caption (>= 160 characters) summarizing takeaways from the video and asking a viewer question.',
     '- "hashtags": Provide 5 to 8 relevant topic + niche hashtags.',
     `- "suggested_scenes": Provide ${sceneCount} sequential scenes spanning 0-${durationSec}s cleanly (e.g. "0-7s", "7-14s", ... — NEVER repeat "0-5s" on every scene). Each scene MUST have:`,
     `    * "timestamp_range": sequential non-overlapping time slice covering 0-${durationSec}s`,
-    '    * "narration_line": the ACTUAL full spoken sentence(s) from the script for that scene (14-28 words — NEVER a 2-word heading or title!)',
-    '    * "visual_cue": concrete visual action or graphic to show on screen',
-    '    * "image_search_query": 2-5 specific English search words for sourcing a matching real scene photo',
-    '    * "visual_motif": concise 1-3 word motif label',
+    '    * "narration_line": the ACTUAL full plain-spoken sentence(s) from the script for that scene (14-28 words — NO markdown, NO brackets, NEVER a 2-word heading)',
+    '    * "visual_cue": concrete physical scene, real object, person, tool, location, or UI directly illustrating that narration line',
+    '    * "visual_mode": choose "photo" ONLY when a specific real-world photograph matches the exact scene subject (hardware, tool, landmark, real object). Choose "character" whenever explaining a term, rule, definition, mistake, percentage, step, comparison, or real-world example so our animated character teaches it cleanly instead of showing a weak or unrelated image.',
+    '    * "image_search_query": 2-4 concrete photographable English nouns describing a REAL stock photo for that exact scene (e.g. "solar panel technician roof", "tokyo train station night", "espresso machine barista"). NEVER use abstract/generic words like "concept", "future", "innovation", "success", "modern", "abstract", "wallpaper", "background", or "blue".',
+    '    * "visual_motif": concise 1-3 word motif label matching the concrete subject',
+    '    * "key_term": crisp 2-5 word term, rule, or concept highlighted in this scene (e.g. "Compound Interest", "30-Day Rule", "Edge Caching")',
+    '    * "term_explanation": plain-English 1-sentence explanation (8-18 words, no markdown) of what that term means or why it matters',
+    '    * "relevant_example": concrete relatable real-world example with specific numbers, everyday scenario, or before/after contrast (8-20 words, no markdown)',
     '- "sourced_facts": ONLY facts directly grounded in the provided source material with its exact source_url (empty array if no source material).',
-    '- "creative_suggestions": Provide 3 to 5 specific visual, pacing, caption emphasis, or retention suggestions (never leave this empty).',
+    '- "creative_suggestions": Provide 3 to 5 specific visual, pacing, caption emphasis, or retention suggestions tailored to this exact topic.',
     '- "claims_to_check": List concrete stats, dates, figures, or factual claims the creator should verify before uploading.',
     '- "cited_source_urls": ONLY URLs actually present in the source material (empty array if none were provided). Never invent URLs.',
     '- Do not include internal reasoning or chain-of-thought.',
@@ -185,20 +226,71 @@ function splitScriptIntoSceneLines(scriptText: string, sceneCount: number): stri
   return out;
 }
 
+const ABSTRACT_QUERY_WORDS = new Set([
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'your', 'about', 'what', 'when',
+  'how', 'why', 'who', 'where', 'will', 'have', 'just', 'more', 'most', 'very', 'here', 'there',
+  'concept', 'concepts', 'abstract', 'background', 'backgrounds', 'wallpaper', 'modern',
+  'future', 'futuristic', 'innovation', 'innovative', 'success', 'successful', 'growth',
+  'solution', 'solutions', 'scene', 'visual', 'show', 'card', 'clip', 'video', 'short',
+  'shorts', 'reel', 'reels', 'blue', 'dark', 'gradient', 'photo', 'image', 'picture',
+]);
+
+function sanitizeSceneSearchQuery(
+  rawQuery: string | undefined,
+  visualCue: string,
+  narrationLine: string,
+  fallbackTopic: string,
+): string {
+  const tokenize = (txt: string) =>
+    String(txt || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9\s-]/g, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length >= 3 && !ABSTRACT_QUERY_WORDS.has(w));
+
+  const primary = Array.from(new Set(tokenize(rawQuery || ''))).slice(0, 4);
+  if (primary.length >= 2) return primary.join(' ');
+
+  const topicWords = tokenize(fallbackTopic).slice(0, 2);
+  const merged = Array.from(new Set([...topicWords, ...primary, ...tokenize(visualCue), ...tokenize(narrationLine)])).slice(0, 4);
+  return merged.join(' ') || 'documentary closeup photo';
+}
+
+function stripMarkdownAndStageFormatting(text: string): string {
+  return String(text || '')
+    .replace(/\[[^\]]{1,80}\]/g, ' ')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/(^|\s)[*_]([^*_]+)[*_](?=\s|[.,!?;:]|$)/g, '$1$2')
+    .replace(/^\s*(?:[-*•]+|\d+[.)])\s+/gm, '')
+    .replace(/^\s*#{1,6}\s+/gm, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isExplanatoryConceptScene(narrationLine: string, visualCue: string): boolean {
+  const combined = `${narrationLine} ${visualCue}`.toLowerCase();
+  return /\b(example|for instance|rule|formula|percent|step \d|first|second|third|mistake|avoid|means|definition|difference between|instead of|vs\.?|versus|compare|subscribe|follow|comment)\b|%|\$\d+/.test(
+    combined,
+  );
+}
+
 export function validateStructuredDraftPayload(
   raw: unknown,
   provider: 'gemini' | 'ollama',
   model: string,
   allowedSourceUrl?: string,
   targetDurationSeconds = 35,
+  topicContext = '',
 ): StructuredDraftOutput {
   if (!raw || typeof raw !== 'object') {
     throw new ProviderError('Model returned malformed non-object JSON output.', 502, 'MALFORMED_OUTPUT', true);
   }
   const obj = raw as Record<string, unknown>;
-  const title = typeof obj.title === 'string' ? obj.title.trim() : '';
-  const hook = typeof obj.hook === 'string' ? obj.hook.trim() : '';
-  const script = typeof obj.script === 'string' ? obj.script.trim() : '';
+  const title = typeof obj.title === 'string' ? stripMarkdownAndStageFormatting(obj.title) : '';
+  const hook = typeof obj.hook === 'string' ? stripMarkdownAndStageFormatting(obj.hook) : '';
+  const script = typeof obj.script === 'string' ? stripMarkdownAndStageFormatting(obj.script) : '';
   let description = typeof obj.description === 'string' ? obj.description.trim() : '';
 
   if (!title || !script) {
@@ -211,6 +303,7 @@ export function validateStructuredDraftPayload(
   }
 
   const durationSec = Math.min(180, Math.max(10, Number(targetDurationSeconds) || 35));
+  const anchorTopic = (topicContext || title).trim();
 
   const hashtags = Array.isArray(obj.hashtags)
     ? obj.hashtags
@@ -223,13 +316,43 @@ export function validateStructuredDraftPayload(
     ? obj.suggested_scenes
         .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
         .slice(0, 12)
-        .map((s) => ({
-          timestamp_range: String(s.timestamp_range || '').slice(0, 40),
-          visual_cue: String(s.visual_cue || '').slice(0, 300),
-          narration_line: String(s.narration_line || '').slice(0, 500),
-          image_search_query: typeof s.image_search_query === 'string' ? s.image_search_query.trim().slice(0, 120) : undefined,
-          visual_motif: typeof s.visual_motif === 'string' ? s.visual_motif.trim().slice(0, 60) : undefined,
-        }))
+        .map((s) => {
+          const visual_cue = stripMarkdownAndStageFormatting(String(s.visual_cue || '')).slice(0, 300);
+          const narration_line = stripMarkdownAndStageFormatting(String(s.narration_line || '')).slice(0, 500);
+          const rawQuery = typeof s.image_search_query === 'string' ? s.image_search_query.trim().slice(0, 120) : undefined;
+          const rawMode = String(s.visual_mode || '').trim().toLowerCase();
+          const key_term =
+            typeof s.key_term === 'string' && s.key_term.trim()
+              ? stripMarkdownAndStageFormatting(s.key_term).slice(0, 60)
+              : undefined;
+          const term_explanation =
+            typeof s.term_explanation === 'string' && s.term_explanation.trim()
+              ? stripMarkdownAndStageFormatting(s.term_explanation).slice(0, 180)
+              : undefined;
+          const relevant_example =
+            typeof s.relevant_example === 'string' && s.relevant_example.trim()
+              ? stripMarkdownAndStageFormatting(s.relevant_example).slice(0, 200)
+              : undefined;
+          const visual_mode: 'photo' | 'character' | undefined =
+            rawMode === 'character'
+              ? 'character'
+              : rawMode === 'photo'
+                ? 'photo'
+                : key_term || relevant_example || isExplanatoryConceptScene(narration_line, visual_cue)
+                  ? 'character'
+                  : undefined;
+          return {
+            timestamp_range: String(s.timestamp_range || '').slice(0, 40),
+            visual_cue,
+            narration_line,
+            image_search_query: sanitizeSceneSearchQuery(rawQuery, visual_cue, narration_line, anchorTopic),
+            visual_motif: typeof s.visual_motif === 'string' ? s.visual_motif.trim().slice(0, 60) : undefined,
+            visual_mode,
+            key_term,
+            term_explanation,
+            relevant_example,
+          };
+        })
     : [];
 
   // Synthesize sequential scenes if model omitted suggested_scenes completely
@@ -239,11 +362,19 @@ export function validateStructuredDraftPayload(
     suggested_scenes = lines.map((line, idx) => {
       const startSec = Math.round((idx * durationSec) / lines.length);
       const endSec = Math.max(startSec + 1, Math.round(((idx + 1) * durationSec) / lines.length));
+      const cue =
+        idx === 0
+          ? `Close-up photo introducing ${anchorTopic.slice(0, 60)}`
+          : `Character breaking down ${anchorTopic.slice(0, 45)} with a practical example`;
+      const isConcept = idx === lines.length - 1 || isExplanatoryConceptScene(line, cue);
       return {
         timestamp_range: `${startSec}-${endSec}s`,
-        visual_cue: idx === 0 ? `Bold hook visual for "${title.slice(0, 60)}"` : `Visual illustration supporting scene ${idx + 1}: ${line.slice(0, 80)}`,
+        visual_cue: cue,
         narration_line: line.slice(0, 500),
-        image_search_query: title.replace(/[^a-zA-Z0-9\s]/g, ' ').trim().split(/\s+/).slice(0, 4).join(' ') || 'creator studio technology',
+        image_search_query: sanitizeSceneSearchQuery(undefined, cue, line, anchorTopic),
+        visual_mode: isConcept ? 'character' : 'photo',
+        key_term: anchorTopic.slice(0, 48),
+        term_explanation: line.slice(0, 150),
       };
     });
   }
@@ -350,21 +481,29 @@ async function withTimeout<T>(promise: Promise<T>, ms: number, timeoutMessage: s
 
 export class GeminiProvider implements LLMProvider {
   readonly name = 'gemini' as const;
-  private client: GoogleGenAI | null;
+  private client: Pick<GoogleGenAI, 'models'> | null;
   private defaultModel: string;
 
-  constructor(apiKey: string = config.geminiApiKey, defaultModel: string = config.geminiModel) {
+  constructor(
+    apiKey: string = config.geminiApiKey,
+    defaultModel: string = config.geminiModel,
+    clientOverride?: Pick<GoogleGenAI, 'models'>,
+  ) {
     this.defaultModel = defaultModel.trim();
-    this.client = apiKey
-      ? new GoogleGenAI({
-          apiKey,
-          httpOptions: {
-            headers: {
-              'User-Agent': 'aistudio-build',
+    if (clientOverride) {
+      this.client = clientOverride;
+    } else {
+      this.client = apiKey
+        ? new GoogleGenAI({
+            apiKey,
+            httpOptions: {
+              headers: {
+                'User-Agent': 'aistudio-build',
+              },
             },
-          },
-        })
-      : null;
+          })
+        : null;
+    }
   }
 
   async listModels(options?: { freeTierOnly?: boolean }): Promise<AvailableModelInfo[]> {
@@ -384,6 +523,7 @@ export class GeminiProvider implements LLMProvider {
         if (actions.length === 0 || actions.includes('generateContent')) {
           const cleanId = String(m.name || '').replace(/^models\//, '');
           if (cleanId) {
+            if (isDeprecatedGeminiModel(cleanId)) continue;
             const tier: 'free' | 'paid' = isPaidOnlyGeminiModel(cleanId) ? 'paid' : 'free';
             if (options?.freeTierOnly && tier === 'paid') continue;
             models.push({
@@ -402,6 +542,113 @@ export class GeminiProvider implements LLMProvider {
     }
   }
 
+  private async requestStructuredJsonOnModel(
+    targetModel: string,
+    promptText: string,
+    input: DraftGenerationInput,
+  ): Promise<StructuredDraftOutput> {
+    const maxAttempts = 2;
+    let lastError: ProviderError | null = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const response = await withTimeout(
+          this.client!.models.generateContent({
+            model: targetModel,
+            contents: promptText,
+            config: {
+              systemInstruction:
+                'You are an expert short-form video writer, researcher, and visual director. Stay strictly faithful to the requested topic, write clean plain-spoken scripts without markdown symbols or stage brackets, include concrete real-world examples and clear term explanations, and only mark visual_mode="photo" when a real photograph fits naturally (use visual_mode="character" with key_term, term_explanation, and relevant_example for concept/rule/example explanations). Output strict JSON only.',
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  title: { type: Type.STRING },
+                  hook: { type: Type.STRING },
+                  script: { type: Type.STRING },
+                  description: { type: Type.STRING },
+                  hashtags: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  suggested_scenes: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        timestamp_range: { type: Type.STRING },
+                        visual_cue: { type: Type.STRING },
+                        narration_line: { type: Type.STRING },
+                        image_search_query: { type: Type.STRING },
+                        visual_motif: { type: Type.STRING },
+                        visual_mode: { type: Type.STRING },
+                        key_term: { type: Type.STRING },
+                        term_explanation: { type: Type.STRING },
+                        relevant_example: { type: Type.STRING },
+                      },
+                      required: ['timestamp_range', 'visual_cue', 'narration_line', 'image_search_query'],
+                    },
+                  },
+                  sourced_facts: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        fact: { type: Type.STRING },
+                        source_url: { type: Type.STRING },
+                      },
+                      required: ['fact', 'source_url'],
+                    },
+                  },
+                  creative_suggestions: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  claims_to_check: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  cited_source_urls: { type: Type.ARRAY, items: { type: Type.STRING } },
+                },
+                required: [
+                  'title',
+                  'hook',
+                  'script',
+                  'description',
+                  'hashtags',
+                  'suggested_scenes',
+                  'sourced_facts',
+                  'creative_suggestions',
+                  'claims_to_check',
+                  'cited_source_urls',
+                ],
+              },
+            },
+          }),
+          35000,
+          `Gemini request timed out using model "${targetModel}".`,
+        );
+
+        const text = (response.text ?? '').trim();
+        if (!text) {
+          throw new ProviderError('Gemini returned an empty response body.', 502, 'EMPTY_OUTPUT', true);
+        }
+        let parsed: unknown;
+        try {
+          parsed = extractJsonFromModelText(text);
+        } catch {
+          throw new ProviderError('Gemini returned malformed JSON output.', 502, 'MALFORMED_OUTPUT', true);
+        }
+        return validateStructuredDraftPayload(
+          parsed,
+          'gemini',
+          targetModel,
+          input.sourceMaterial?.url,
+          input.durationSeconds,
+          input.topic,
+        );
+      } catch (err) {
+        const classified = err instanceof ProviderError ? err : this.classifyGeminiError(err, targetModel);
+        lastError = classified;
+        if (!classified.retryable || attempt === maxAttempts) {
+          throw classified;
+        }
+        await new Promise((r) => setTimeout(r, 600 * attempt));
+      }
+    }
+    throw lastError || new ProviderError('Gemini draft generation failed.', 502, 'PROVIDER_ERROR', false);
+  }
+
   async generateDraft(
     input: DraftGenerationInput,
     modelOverride?: string,
@@ -415,8 +662,8 @@ export class GeminiProvider implements LLMProvider {
         false,
       );
     }
-    const modelId = (modelOverride || this.defaultModel || '').trim().replace(/^models\//, '');
-    if (!modelId) {
+    const primaryModelId = (modelOverride || this.defaultModel || '').trim().replace(/^models\//, '');
+    if (!primaryModelId) {
       throw new ProviderError(
         'GEMINI_MODEL is not configured. Set GEMINI_MODEL in environment variables or choose a free-tier model from /api/ai/models.',
         422,
@@ -424,108 +671,47 @@ export class GeminiProvider implements LLMProvider {
         false,
       );
     }
-    if (options?.freeTierOnly && isPaidOnlyGeminiModel(modelId)) {
+    const freeTierOnly = options?.freeTierOnly ?? true;
+    if (freeTierOnly && isPaidOnlyGeminiModel(primaryModelId)) {
       throw new ProviderError(
-        `Model "${modelId}" requires a paid Gemini API billing tier and is blocked while All-Free Mode is active. Choose a free-tier model or disable All-Free Mode in Settings.`,
+        `Model "${primaryModelId}" requires a paid Gemini API billing tier and is blocked while All-Free Mode is active. Choose a free-tier model or disable All-Free Mode in Settings.`,
         403,
         'PAID_MODEL_BLOCKED',
         false,
       );
     }
 
-    const requestStructuredJson = async (promptText: string): Promise<StructuredDraftOutput> => {
-      const maxAttempts = 2;
-      let lastError: ProviderError | null = null;
-      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        try {
-          const response = await withTimeout(
-            this.client!.models.generateContent({
-              model: modelId,
-              contents: promptText,
-              config: {
-                systemInstruction:
-                  'You are an expert short-form video writer, storyteller, and creative director. Write rich, detailed spoken scripts with concrete facts/examples, comprehensive multi-sentence descriptions, full spoken scene narration lines, and practical creative notes. Output strict JSON only. Do not invent facts or URLs. Never output reasoning steps.',
-                responseMimeType: 'application/json',
-                responseSchema: {
-                  type: Type.OBJECT,
-                  properties: {
-                    title: { type: Type.STRING },
-                    hook: { type: Type.STRING },
-                    script: { type: Type.STRING },
-                    description: { type: Type.STRING },
-                    hashtags: { type: Type.ARRAY, items: { type: Type.STRING } },
-                    suggested_scenes: {
-                      type: Type.ARRAY,
-                      items: {
-                        type: Type.OBJECT,
-                        properties: {
-                          timestamp_range: { type: Type.STRING },
-                          visual_cue: { type: Type.STRING },
-                          narration_line: { type: Type.STRING },
-                          image_search_query: { type: Type.STRING },
-                          visual_motif: { type: Type.STRING },
-                        },
-                        required: ['timestamp_range', 'visual_cue', 'narration_line', 'image_search_query'],
-                      },
-                    },
-                    sourced_facts: {
-                      type: Type.ARRAY,
-                      items: {
-                        type: Type.OBJECT,
-                        properties: {
-                          fact: { type: Type.STRING },
-                          source_url: { type: Type.STRING },
-                        },
-                        required: ['fact', 'source_url'],
-                      },
-                    },
-                    creative_suggestions: { type: Type.ARRAY, items: { type: Type.STRING } },
-                    claims_to_check: { type: Type.ARRAY, items: { type: Type.STRING } },
-                    cited_source_urls: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  },
-                  required: [
-                    'title',
-                    'hook',
-                    'script',
-                    'description',
-                    'hashtags',
-                    'suggested_scenes',
-                    'sourced_facts',
-                    'creative_suggestions',
-                    'claims_to_check',
-                    'cited_source_urls',
-                  ],
-                },
-              },
-            }),
-            35000,
-            `Gemini request timed out using model "${modelId}".`,
-          );
+    // Build ordered free-tier fallback chain starting with requested primary model
+    const fallbackChain = buildGeminiFallbackChain(primaryModelId, freeTierOnly);
+    const candidateModels = fallbackChain.includes(primaryModelId)
+      ? fallbackChain
+      : [primaryModelId, ...fallbackChain];
 
-          const text = (response.text ?? '').trim();
-          if (!text) {
-            throw new ProviderError('Gemini returned an empty response body.', 502, 'EMPTY_OUTPUT', true);
-          }
-          let parsed: unknown;
-          try {
-            parsed = JSON.parse(text);
-          } catch {
-            throw new ProviderError('Gemini returned malformed JSON output.', 502, 'MALFORMED_OUTPUT', true);
-          }
-          return validateStructuredDraftPayload(parsed, 'gemini', modelId, input.sourceMaterial?.url, input.durationSeconds);
-        } catch (err) {
-          const classified = err instanceof ProviderError ? err : this.classifyGeminiError(err, modelId);
-          lastError = classified;
-          if (!classified.retryable || attempt === maxAttempts) {
-            throw classified;
-          }
-          await new Promise((r) => setTimeout(r, 800 * attempt));
+    const initialPrompt = buildDraftPrompt(input);
+    let baseDraft: StructuredDraftOutput | null = null;
+    let activeModelId = candidateModels[0];
+    let lastError: ProviderError | null = null;
+
+    for (const candidateModel of candidateModels) {
+      if (freeTierOnly && isPaidOnlyGeminiModel(candidateModel)) continue;
+      try {
+        baseDraft = await this.requestStructuredJsonOnModel(candidateModel, initialPrompt, input);
+        activeModelId = candidateModel;
+        break;
+      } catch (err) {
+        const classified = err instanceof ProviderError ? err : this.classifyGeminiError(err, candidateModel);
+        lastError = classified;
+        if (classified.code === 'INVALID_API_KEY' || classified.code === 'MISSING_GEMINI_KEY' || classified.code === 'PAID_MODEL_BLOCKED') {
+          throw classified;
         }
+        // Automatic fallback to next valid free-tier model on 404/429/5xx/timeout/malformed/schema errors
       }
-      throw lastError || new ProviderError('Gemini draft generation failed.', 502, 'PROVIDER_ERROR', false);
-    };
+    }
 
-    const baseDraft = await requestStructuredJson(buildDraftPrompt(input));
+    if (!baseDraft) {
+      throw lastError || new ProviderError('Gemini draft generation failed across available models.', 502, 'PROVIDER_ERROR', false);
+    }
+
     const durationSec = Math.min(180, Math.max(10, Number(input.durationSeconds) || 35));
     const targetWords = Math.max(70, Math.round(durationSec * 2.6));
     const currentWords = countWords(baseDraft.script);
@@ -538,17 +724,17 @@ export class GeminiProvider implements LLMProvider {
     if (needsExpansion) {
       try {
         const expandPrompt = [
-          `Expand and enrich this short-form video JSON draft so it is deep, concrete, and full-length for a ${durationSec}-second video (~${targetWords} spoken words).`,
+          `Expand and enrich this short-form video JSON draft so it stays strictly on topic ("${input.topic}") and is full-length for a ${durationSec}-second video (~${targetWords} spoken words).`,
           'Rules:',
-          `- Expand "script" to ${Math.round(targetWords * 0.85)}-${Math.round(targetWords * 1.25)} natural spoken words covering: strong hook, why it matters, 3 specific concrete insights/steps/examples, and clear CTA.`,
-          `- Provide ${Math.min(7, Math.max(4, Math.round(durationSec / 7)))} sequential "suggested_scenes" spanning 0-${durationSec}s (e.g. 0-7s, 7-14s, ...), with full spoken sentences in "narration_line" (14-28 words each, NOT short headings), specific "visual_cue", and 2-5 word English "image_search_query" phrases.`,
+          `- Expand "script" to ${Math.round(targetWords * 0.85)}-${Math.round(targetWords * 1.25)} natural spoken words covering: strong hook, why it matters, 3 specific concrete facts/examples/steps about "${input.topic}", and clear CTA.`,
+          `- Provide ${Math.min(7, Math.max(4, Math.round(durationSec / 7)))} sequential "suggested_scenes" spanning 0-${durationSec}s (e.g. 0-7s, 7-14s, ...), with full spoken sentences in "narration_line" (14-28 words each), specific real-world "visual_cue", and concrete 2-4 word English "image_search_query" photo terms.`,
           '- Write a detailed 3-4 sentence "description" (>= 160 characters), 5-8 relevant "hashtags", 3-5 practical "creative_suggestions", and concrete "claims_to_check".',
           `Preserve exact source URLs only: ${JSON.stringify(baseDraft.cited_source_urls)}`,
           '',
           `Current thin draft JSON:\n${JSON.stringify(baseDraft)}`,
         ].join('\n');
 
-        const enriched = await requestStructuredJson(expandPrompt);
+        const enriched = await this.requestStructuredJsonOnModel(activeModelId, expandPrompt, input);
         return {
           ...enriched,
           hook: enriched.hook.length >= baseDraft.hook.length ? enriched.hook : baseDraft.hook,
@@ -571,7 +757,7 @@ export class GeminiProvider implements LLMProvider {
           cited_source_urls: Array.from(new Set([...baseDraft.cited_source_urls, ...enriched.cited_source_urls])),
         };
       } catch {
-        // Preserve valid baseDraft if enrichment fails (e.g. transient rate limit)
+        // Preserve valid baseDraft if enrichment fails
       }
     }
 
@@ -583,7 +769,7 @@ export class GeminiProvider implements LLMProvider {
     const msg = redactSecrets(raw);
     if (/404|NOT_FOUND|not found|is not supported/i.test(msg)) {
       return new ProviderError(
-        `Configured Gemini model "${modelId}" is unsupported or unavailable for this API key. Check available models in Settings and update GEMINI_MODEL. No silent fallback was used.`,
+        `Gemini model "${modelId}" is unavailable for this API key.`,
         400,
         'UNSUPPORTED_MODEL',
         false,
@@ -591,7 +777,7 @@ export class GeminiProvider implements LLMProvider {
     }
     if (/429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(msg)) {
       return new ProviderError(
-        'Gemini API rate limit or quota exceeded (429). Retry shortly or check your API billing tier.',
+        'Gemini API rate limit or quota exceeded (429).',
         429,
         'RATE_LIMITED',
         true,
@@ -608,7 +794,7 @@ export class GeminiProvider implements LLMProvider {
     if (/timeout|ETIMEDOUT|ECONNRESET|ENOTFOUND|fetch failed/i.test(msg)) {
       return new ProviderError(`Gemini network/provider outage: ${msg.slice(0, 240)}`, 503, 'PROVIDER_OUTAGE', true);
     }
-    return new ProviderError(`Gemini error: ${msg.slice(0, 300)}`, 502, 'PROVIDER_ERROR', false);
+    return new ProviderError(`Gemini error: ${msg.slice(0, 300)}`, 502, 'PROVIDER_ERROR', true);
   }
 }
 
@@ -1063,6 +1249,7 @@ export class OllamaProvider implements LLMProvider {
         modelId,
         input.sourceMaterial?.url,
         input.durationSeconds,
+        input.topic,
       );
 
       // If a local model returned a thin script or too few scenes/details, run one quick enrichment pass
@@ -1078,10 +1265,10 @@ export class OllamaProvider implements LLMProvider {
       if (needsExpansion) {
         try {
           const expandPrompt = [
-            `Expand and enrich this short-form video JSON draft so it is deep, concrete, and full-length for a ${durationSec}-second video (~${targetWords} spoken words).`,
+            `Expand and enrich this short-form video JSON draft so it stays strictly on topic ("${input.topic}") and is full-length for a ${durationSec}-second video (~${targetWords} spoken words).`,
             'Rules:',
-            `- Expand "script" to ${Math.round(targetWords * 0.85)}-${Math.round(targetWords * 1.25)} natural spoken words covering: strong hook, context, 3 concrete facts/examples/steps, and clear CTA.`,
-            `- Provide ${Math.min(7, Math.max(4, Math.round(durationSec / 7)))} sequential "suggested_scenes" spanning 0-${durationSec}s (e.g. 0-7s, 7-14s, ...), with full spoken sentences in "narration_line" (14-28 words each, NOT short headings) and concrete 2-5 word English "image_search_query" phrases.`,
+            `- Expand "script" to ${Math.round(targetWords * 0.85)}-${Math.round(targetWords * 1.25)} natural spoken words covering: strong hook, context, 3 concrete facts/examples/steps about "${input.topic}", and clear CTA.`,
+            `- Provide ${Math.min(7, Math.max(4, Math.round(durationSec / 7)))} sequential "suggested_scenes" spanning 0-${durationSec}s (e.g. 0-7s, 7-14s, ...), with full spoken sentences in "narration_line" (14-28 words each, NOT short headings) and concrete 2-4 word English "image_search_query" photo terms.`,
             '- Write a detailed 3-4 sentence "description" (>= 160 characters), 5-8 "hashtags", 3-5 practical "creative_suggestions", and concrete "claims_to_check".',
             `Preserve exact source URLs only: ${JSON.stringify(baseDraft.cited_source_urls)}`,
             '',
@@ -1097,6 +1284,7 @@ export class OllamaProvider implements LLMProvider {
               modelId,
               input.sourceMaterial?.url,
               input.durationSeconds,
+              input.topic,
             );
             return {
               ...enriched,
@@ -1142,3 +1330,244 @@ export function createLlmProvider(
   }
   return new GeminiProvider(config.geminiApiKey, overrides?.geminiModel || config.geminiModel);
 }
+
+/**
+ * Generates a structured draft using the primary provider/model (with Gemini free-tier model fallback built in),
+ * and automatically fails over to the secondary configured provider if the primary is down or unreachable.
+ */
+export async function generateDraftWithProviderFallback(params: {
+  input: DraftGenerationInput;
+  primaryProvider: 'gemini' | 'ollama';
+  geminiModel?: string;
+  ollamaUrl?: string;
+  ollamaModel?: string;
+  modelOverride?: string;
+  freeTierOnly?: boolean;
+}): Promise<StructuredDraftOutput & { fallback_from?: string }> {
+  const freeTierOnly = params.freeTierOnly ?? true;
+  const effectiveGeminiModel = (params.geminiModel || config.geminiModel || config.geminiAgentModel || 'gemini-4-hydrogen').trim();
+  const effectiveOllamaUrl = (params.ollamaUrl || config.ollamaUrl || '').trim();
+  const effectiveOllamaModel = (params.ollamaModel || config.ollamaModel || 'llama3.2').trim();
+
+  const primary = createLlmProvider(params.primaryProvider, {
+    geminiModel: effectiveGeminiModel,
+    ollamaUrl: effectiveOllamaUrl,
+    ollamaModel: effectiveOllamaModel,
+  });
+
+  try {
+    return await primary.generateDraft(params.input, params.modelOverride, { freeTierOnly });
+  } catch (primaryErr) {
+    const classified = primaryErr instanceof ProviderError ? primaryErr : null;
+    if (classified?.code === 'PAID_MODEL_BLOCKED') {
+      throw primaryErr;
+    }
+
+    const alternateProvider: 'gemini' | 'ollama' = params.primaryProvider === 'gemini' ? 'ollama' : 'gemini';
+    const canTryOllama = alternateProvider === 'ollama' && Boolean(effectiveOllamaUrl && effectiveOllamaModel);
+    const canTryGemini = alternateProvider === 'gemini' && Boolean(config.geminiApiKey);
+
+    if (!canTryOllama && !canTryGemini) {
+      throw primaryErr;
+    }
+
+    try {
+      const backup = createLlmProvider(alternateProvider, {
+        geminiModel: effectiveGeminiModel,
+        ollamaUrl: effectiveOllamaUrl,
+        ollamaModel: effectiveOllamaModel,
+      });
+      const result = await backup.generateDraft(params.input, undefined, { freeTierOnly });
+      return {
+        ...result,
+        fallback_from: `${params.primaryProvider}:${params.modelOverride || (params.primaryProvider === 'gemini' ? effectiveGeminiModel : effectiveOllamaModel)}`,
+      };
+    } catch {
+      throw primaryErr;
+    }
+  }
+}
+
+export interface ScriptScoreResult {
+  score: number;
+  breakdown: {
+    planRelevance: number;
+    hookQuality: number;
+    scriptDepth: number;
+    sceneCompleteness: number;
+  };
+  reasons: string[];
+}
+
+export function scoreScriptCandidate(
+  draft: StructuredDraftOutput,
+  context: {
+    topic: string;
+    niche?: string;
+    contentKind?: string;
+    contentBrief?: string;
+    durationSeconds?: number;
+  },
+): ScriptScoreResult {
+  const reasons: string[] = [];
+  const durationSec = Math.min(180, Math.max(10, Number(context.durationSeconds) || 35));
+  const targetWords = Math.max(60, Math.round(durationSec * 2.5));
+  const minWords = Math.max(40, Math.round(targetWords * 0.7));
+  const maxWords = Math.round(targetWords * 1.45);
+
+  const planText = `${context.topic} ${context.niche || ''} ${context.contentKind || ''} ${context.contentBrief || ''}`.toLowerCase();
+  const planKeywords = Array.from(
+    new Set(
+      planText
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .split(/\s+/)
+        .filter((w) => w.length >= 3 && !ABSTRACT_QUERY_WORDS.has(w)),
+    ),
+  );
+  const draftCombined = `${draft.title} ${draft.hook} ${draft.script}`.toLowerCase();
+
+  // 1. Plan & topic relevance (0..30)
+  let planRelevance = 10;
+  const matchedKeywords = planKeywords.filter((k) => draftCombined.includes(k));
+  const matchRatio = planKeywords.length > 0 ? matchedKeywords.length / Math.min(planKeywords.length, 6) : 1;
+  planRelevance = Math.min(30, Math.round(8 + matchRatio * 22));
+  if (matchedKeywords.length >= 2) {
+    reasons.push('Strong topic & plan alignment');
+  } else {
+    reasons.push('Weak keyword match to channel plan');
+  }
+
+  // Penalize generic AI filler phrases
+  const fillerHits = (draftCombined.match(/\b(in today'?s fast[- ]paced world|buckle up|unlock your potential|game changer|let'?s dive in|stay tuned for more)\b/gi) || []).length;
+  if (fillerHits > 0) {
+    planRelevance = Math.max(0, planRelevance - fillerHits * 5);
+    reasons.push('Penalized generic filler clichés');
+  }
+
+  // 2. Hook punchiness (0..20)
+  const hookWords = countWords(draft.hook);
+  let hookQuality = 0;
+  if (hookWords >= 8 && hookWords <= 28) {
+    hookQuality = 18;
+    if (/\d|\?|mistake|rule|why|how|secret|stop|avoid/i.test(draft.hook)) {
+      hookQuality = 20;
+    }
+    reasons.push('Sharp spoken hook');
+  } else if (hookWords >= 4) {
+    hookQuality = 10;
+  } else {
+    reasons.push('Missing or weak hook');
+  }
+
+  // 3. Spoken script depth & pacing (0..25)
+  const scriptWords = countWords(draft.script);
+  const sentences = draft.script.split(/[.!?।]+/).map((s) => s.trim()).filter((s) => countWords(s) >= 4);
+  let scriptDepth = 0;
+  if (scriptWords >= minWords && scriptWords <= maxWords) {
+    scriptDepth += 15;
+    reasons.push(`Ideal length (${scriptWords} words)`);
+  } else if (scriptWords >= Math.round(minWords * 0.6)) {
+    scriptDepth += 8;
+  } else {
+    reasons.push(`Script too brief (${scriptWords} words)`);
+  }
+  if (sentences.length >= 4) scriptDepth += 5;
+  if (/\d+|example|for instance|percent|step|instead|rule/i.test(draft.script)) {
+    scriptDepth += 5;
+    reasons.push('Includes concrete numbers/examples');
+  }
+  scriptDepth = Math.min(25, scriptDepth);
+
+  // 4. Scene & teaching richness (0..25)
+  const scenes = Array.isArray(draft.suggested_scenes) ? draft.suggested_scenes : [];
+  let sceneCompleteness = 0;
+  if (scenes.length >= 4) sceneCompleteness += 8;
+  else if (scenes.length >= 2) sceneCompleteness += 4;
+
+  const avgSceneWords =
+    scenes.length > 0 ? scenes.reduce((acc, s) => acc + countWords(s.narration_line), 0) / scenes.length : 0;
+  if (avgSceneWords >= 10) sceneCompleteness += 6;
+  else if (avgSceneWords >= 5) sceneCompleteness += 3;
+
+  const hasTeachingDetails = scenes.some((s) => Boolean(s.key_term && (s.term_explanation || s.relevant_example)));
+  if (hasTeachingDetails) {
+    sceneCompleteness += 6;
+    reasons.push('Clear key terms & examples for explainer scenes');
+  }
+
+  const concreteQueries = scenes.filter((s) => {
+    const q = String(s.image_search_query || '').trim();
+    return countWords(q) >= 2 && !/\b(concept|abstract|wallpaper|background)\b/i.test(q);
+  }).length;
+  if (scenes.length > 0 && concreteQueries >= Math.ceil(scenes.length * 0.5)) {
+    sceneCompleteness += 5;
+  }
+  sceneCompleteness = Math.min(25, sceneCompleteness);
+
+  const score = Math.min(100, Math.max(0, planRelevance + hookQuality + scriptDepth + sceneCompleteness));
+  return {
+    score,
+    breakdown: {
+      planRelevance,
+      hookQuality,
+      scriptDepth,
+      sceneCompleteness,
+    },
+    reasons: reasons.slice(0, 5),
+  };
+}
+
+export function selectBestScriptCandidate<
+  T extends {
+    draft: StructuredDraftOutput;
+    topic: string;
+    trendScore?: number;
+  },
+>(
+  candidates: T[],
+  context: {
+    niche?: string;
+    contentKind?: string;
+    contentBrief?: string;
+    durationSeconds?: number;
+  },
+): {
+  winner: T;
+  winnerScore: ScriptScoreResult;
+  rejected: Array<{ topic: string; title: string; score: number; reasons: string[] }>;
+} {
+  if (candidates.length === 0) {
+    throw new Error('Cannot select best script from zero candidates.');
+  }
+  const scored = candidates.map((item) => {
+    const scriptRes = scoreScriptCandidate(item.draft, {
+      topic: item.topic,
+      niche: context.niche,
+      contentKind: context.contentKind,
+      contentBrief: context.contentBrief,
+      durationSeconds: context.durationSeconds,
+    });
+    const combinedScore = Math.min(
+      100,
+      Math.round(scriptRes.score * 0.85 + Math.min(100, Math.max(0, item.trendScore ?? 70)) * 0.15),
+    );
+    return {
+      item,
+      scriptRes: { ...scriptRes, score: combinedScore },
+    };
+  });
+
+  scored.sort((a, b) => b.scriptRes.score - a.scriptRes.score);
+  const top = scored[0];
+  return {
+    winner: top.item,
+    winnerScore: top.scriptRes,
+    rejected: scored.slice(1).map((r) => ({
+      topic: r.item.topic,
+      title: r.item.draft.title,
+      score: r.scriptRes.score,
+      reasons: r.scriptRes.reasons,
+    })),
+  };
+}
+

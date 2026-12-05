@@ -1,9 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { GoogleGenAI, Type } from '@google/genai';
 import { Resvg } from '@resvg/resvg-js';
-import { config } from '../config.ts';
 import { assertSafeExternalHttpUrl } from '../security.ts';
+import { DEFAULT_CHARACTER_DESIGN, type CharacterDesignConfig } from './training.ts';
 
 export interface SceneTimingSegment {
   index: number;
@@ -13,6 +12,10 @@ export interface SceneTimingSegment {
   cue: string;
   imageSearchQuery?: string;
   visualMotif?: string;
+  visualMode?: 'photo' | 'character';
+  keyTerm?: string;
+  termExplanation?: string;
+  relevantExample?: string;
 }
 
 export interface RenderedSceneVisual {
@@ -20,15 +23,19 @@ export interface RenderedSceneVisual {
   start: number;
   end: number;
   imagePath: string;
-  sourceType: 'openverse_photo' | 'wikimedia_photo' | 'gemini_svg' | 'motif_svg';
+  framePaths?: string[];
+  sourceType: 'openverse_photo' | 'wikimedia_photo' | 'character_explainer';
   query: string;
   label: string;
 }
 
-interface PhotoCandidate {
+export interface PhotoCandidate {
   url: string;
   title: string;
   source: 'openverse_photo' | 'wikimedia_photo';
+  width?: number;
+  height?: number;
+  tags?: string[];
 }
 
 const STOP_WORDS = new Set([
@@ -36,6 +43,8 @@ const STOP_WORDS = new Set([
   'how', 'why', 'who', 'where', 'will', 'have', 'just', 'more', 'most', 'very', 'here', 'there',
   'scene', 'visual', 'show', 'card', 'clip', 'video', 'short', 'shorts', 'reel', 'reels', 'camera',
   'close', 'shot', 'wide', 'angle', 'explains', 'wraps', 'cleanly', 'text', 'overlay',
+  'abstract', 'concept', 'concepts', 'background', 'wallpaper', 'modern', 'future', 'futuristic',
+  'innovation', 'innovative', 'success', 'successful', 'growth', 'solution', 'solutions', 'blue',
 ]);
 
 function escapeXml(str: string): string {
@@ -45,6 +54,35 @@ function escapeXml(str: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&apos;');
+}
+
+function wrapSvgTextLines(text: string, maxCharsPerLine: number, maxLines: number): string[] {
+  const words = String(text || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .split(' ')
+    .filter(Boolean);
+  if (words.length === 0) return [];
+  const lines: string[] = [];
+  let current = '';
+  for (const w of words) {
+    if (!current) {
+      current = w;
+    } else if (current.length + 1 + w.length <= maxCharsPerLine) {
+      current += ` ${w}`;
+    } else {
+      lines.push(current);
+      current = w;
+      if (lines.length >= maxLines) break;
+    }
+  }
+  if (current && lines.length < maxLines) {
+    lines.push(current);
+  }
+  if (lines.length === maxLines && words.join(' ').length > lines.join(' ').length + 3) {
+    lines[maxLines - 1] = `${lines[maxLines - 1].replace(/[.,;:!?-]+$/, '').slice(0, maxCharsPerLine - 3)}...`;
+  }
+  return lines;
 }
 
 export function buildSceneSearchQuery(seg: SceneTimingSegment, topic: string): string {
@@ -65,7 +103,7 @@ export function buildSceneSearchQuery(seg: SceneTimingSegment, topic: string): s
     .split(/\s+/)
     .filter((w) => w.length >= 3 && !STOP_WORDS.has(w));
   const merged = Array.from(new Set([...picked, ...fallbackWords])).slice(0, 4);
-  return merged.join(' ') || 'modern technology studio';
+  return merged.join(' ') || 'documentary closeup photo';
 }
 
 function isValidImageBuffer(buf: Buffer): { valid: boolean; mime: 'image/jpeg' | 'image/png' | null } {
@@ -138,9 +176,17 @@ async function downloadPhotoBuffer(
 }
 
 async function searchOpenversePhotos(query: string, fetchFn: typeof fetch): Promise<PhotoCandidate[]> {
-  const endpoint = `https://api.openverse.org/v1/images/?q=${encodeURIComponent(query)}&page_size=6&mature=false`;
-  const data = (await fetchJsonWithTimeout(endpoint, fetchFn, 3500)) as {
-    results?: Array<{ url?: string; thumbnail?: string; title?: string; width?: number; height?: number; filetype?: string }>;
+  const endpoint = `https://api.openverse.org/v1/images/?q=${encodeURIComponent(query)}&page_size=12&mature=false&category=photograph`;
+  const data = (await fetchJsonWithTimeout(endpoint, fetchFn, 3800)) as {
+    results?: Array<{
+      url?: string;
+      thumbnail?: string;
+      title?: string;
+      width?: number;
+      height?: number;
+      filetype?: string;
+      tags?: Array<{ name?: string } | string>;
+    }>;
   } | null;
   if (!data?.results) return [];
   const candidates: PhotoCandidate[] = [];
@@ -150,23 +196,33 @@ async function searchOpenversePhotos(query: string, fetchFn: typeof fetch): Prom
     const ft = String(r.filetype || '').toLowerCase();
     if (!rawUrl.startsWith('https://')) continue;
     if (ft.includes('svg') || ft.includes('gif') || lowerUrl.endsWith('.svg') || lowerUrl.endsWith('.gif')) continue;
-    if ((r.width && r.width < 320) && !r.thumbnail) continue;
+    if (r.width && r.width < 320 && !r.thumbnail) continue;
+    const tags = Array.isArray(r.tags)
+      ? r.tags
+          .map((t) => (typeof t === 'string' ? t : t?.name || ''))
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .slice(0, 12)
+      : [];
     candidates.push({
       url: rawUrl,
-      title: String(r.title || query).slice(0, 60),
+      title: String(r.title || query).slice(0, 120),
       source: 'openverse_photo',
+      width: r.width,
+      height: r.height,
+      tags,
     });
   }
   return candidates;
 }
 
 async function searchWikimediaPhotos(query: string, fetchFn: typeof fetch): Promise<PhotoCandidate[]> {
-  const endpoint = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(query)}&gsrlimit=6&prop=imageinfo&iiprop=url|mime|size&iiurlwidth=1280&format=json`;
-  const data = (await fetchJsonWithTimeout(endpoint, fetchFn, 3500)) as {
+  const endpoint = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(query)}&gsrlimit=10&prop=imageinfo&iiprop=url|mime|size&iiurlwidth=1280&format=json`;
+  const data = (await fetchJsonWithTimeout(endpoint, fetchFn, 3800)) as {
     query?: {
       pages?: Record<string, {
         title?: string;
-        imageinfo?: Array<{ thumburl?: string; url?: string; mime?: string; width?: number }>;
+        imageinfo?: Array<{ thumburl?: string; url?: string; mime?: string; width?: number; height?: number }>;
       }>;
     };
   } | null;
@@ -181,181 +237,118 @@ async function searchWikimediaPhotos(query: string, fetchFn: typeof fetch): Prom
     if (!chosen.startsWith('https://')) continue;
     candidates.push({
       url: chosen,
-      title: String(p.title || query).replace(/^File:/i, '').slice(0, 60),
+      title: String(p.title || query).replace(/^File:/i, '').slice(0, 120),
       source: 'wikimedia_photo',
+      width: info.width,
+      height: info.height,
     });
   }
   return candidates;
 }
 
-interface MotifTheme {
-  bgTop: string;
-  bgBottom: string;
-  accent: string;
-  accentSoft: string;
-  motif: 'tech' | 'finance' | 'sports' | 'science' | 'media' | 'global';
-}
+const LOW_RELEVANCE_ASSET_RE =
+  /\b(logo|icon|flag|coat of arms|emblem|seal|signature|wordmark|favicon|placeholder|blank|map of|pdf|scan|diagram|chart|graph|screenshot|infographic|poster|flyer|banner|brochure|book cover|album cover|statue|gravestone|memorial|stamp|coin|receipt|clipart|vector|template|mockup|meme|wallpaper|abstract)\b/i;
 
-const SCENE_PALETTES: MotifTheme[] = [
-  { bgTop: '#090d16', bgBottom: '#1e1b4b', accent: '#38bdf8', accentSoft: '#818cf8', motif: 'tech' },
-  { bgTop: '#0b1320', bgBottom: '#064e3b', accent: '#34d399', accentSoft: '#2dd4bf', motif: 'finance' },
-  { bgTop: '#181024', bgBottom: '#4c1d95', accent: '#f472b6', accentSoft: '#a78bfa', motif: 'media' },
-  { bgTop: '#1c120d', bgBottom: '#7c2d12', accent: '#fb923c', accentSoft: '#fbbf24', motif: 'sports' },
-  { bgTop: '#071422', bgBottom: '#0c4a6e', accent: '#22d3ee', accentSoft: '#38bdf8', motif: 'science' },
-  { bgTop: '#131622', bgBottom: '#312e81', accent: '#60a5fa', accentSoft: '#c084fc', motif: 'global' },
-];
-
-function detectMotifTheme(query: string, index: number): MotifTheme {
-  const q = query.toLowerCase();
-  const base = SCENE_PALETTES[index % SCENE_PALETTES.length];
-  if (/stock|market|money|finance|crypto|bank|profit|chart|economy|invest|business/.test(q)) {
-    return { ...SCENE_PALETTES[1], motif: 'finance' };
-  }
-  if (/ai|code|software|robot|laptop|chip|gpu|tech|cyber|data|phone|app|server/.test(q)) {
-    return { ...SCENE_PALETTES[0], motif: 'tech' };
-  }
-  if (/cricket|football|sport|stadium|match|goal|athlete|fitness|run|race|car/.test(q)) {
-    return { ...SCENE_PALETTES[3], motif: 'sports' };
-  }
-  if (/space|rocket|science|health|medical|dna|solar|climate|energy|physics/.test(q)) {
-    return { ...SCENE_PALETTES[4], motif: 'science' };
-  }
-  if (/movie|music|anime|game|gaming|creator|camera|studio|news/.test(q)) {
-    return { ...SCENE_PALETTES[2], motif: 'media' };
-  }
-  return base;
-}
-
-function buildTopicVectorShapes(motif: MotifTheme['motif'], accent: string, accentSoft: string, seedIdx: number): string {
-  const shift = (seedIdx % 3) * 28;
-  switch (motif) {
-    case 'finance':
-      return `
-        <g opacity="0.24" stroke="${accent}" stroke-width="4" fill="none">
-          <rect x="130" y="640" width="90" height="320" rx="14" fill="${accent}" fill-opacity="0.16"/>
-          <rect x="270" y="540" width="90" height="420" rx="14" fill="${accent}" fill-opacity="0.22"/>
-          <rect x="410" y="450" width="90" height="510" rx="14" fill="${accent}" fill-opacity="0.28"/>
-          <rect x="550" y="340" width="90" height="620" rx="14" fill="${accentSoft}" fill-opacity="0.34"/>
-          <rect x="690" y="250" width="90" height="710" rx="14" fill="${accentSoft}" fill-opacity="0.42"/>
-          <path d="M120 620 L315 510 L455 430 L595 310 L750 200 L890 160" stroke="${accent}" stroke-width="8" stroke-linecap="round"/>
-          <circle cx="890" cy="160" r="18" fill="${accent}"/>
-        </g>`;
-    case 'tech':
-      return `
-        <g opacity="0.28" stroke="${accent}" stroke-width="3" fill="none">
-          <rect x="260" y="310" width="560" height="560" rx="48" fill="${accent}" fill-opacity="0.08"/>
-          <rect x="350" y="400" width="380" height="380" rx="32" stroke="${accentSoft}" stroke-width="4"/>
-          <circle cx="540" cy="590" r="110" stroke="${accent}" stroke-width="6" fill="${accent}" fill-opacity="0.14"/>
-          <path d="M120 460 H260 M120 590 H260 M120 720 H260 M820 460 H960 M820 590 H960 M820 720 H960" stroke-width="5"/>
-          <path d="M400 170 V310 M540 170 V310 M680 170 V310 M400 870 V1010 M540 870 V1010 M680 870 V1010" stroke-width="5"/>
-          <circle cx="540" cy="590" r="28" fill="${accentSoft}"/>
-        </g>`;
-    case 'sports':
-      return `
-        <g opacity="0.28" stroke="${accent}" stroke-width="5" fill="none">
-          <ellipse cx="540" cy="600" rx="420" ry="260" fill="${accent}" fill-opacity="0.08"/>
-          <ellipse cx="540" cy="600" rx="260" ry="150" stroke="${accentSoft}"/>
-          <circle cx="540" cy="600" r="78" fill="${accent}" fill-opacity="0.22"/>
-          <path d="M140 240 L460 510 M940 240 L620 510 M200 190 L480 480 M880 190 L600 480" stroke="${accentSoft}" stroke-width="4" opacity="0.7"/>
-        </g>`;
-    case 'science':
-      return `
-        <g opacity="0.28" stroke="${accent}" stroke-width="4" fill="none">
-          <circle cx="540" cy="560" r="64" fill="${accent}" fill-opacity="0.25"/>
-          <ellipse cx="540" cy="560" rx="370" ry="130" transform="rotate(28 540 560)"/>
-          <ellipse cx="540" cy="560" rx="370" ry="130" transform="rotate(-28 540 560)" stroke="${accentSoft}"/>
-          <ellipse cx="540" cy="560" rx="140" ry="370"/>
-          <circle cx="860" cy="480" r="18" fill="${accentSoft}"/>
-          <circle cx="240" cy="650" r="16" fill="${accent}"/>
-        </g>`;
-    case 'media':
-      return `
-        <g opacity="0.28" stroke="${accent}" stroke-width="5" fill="none">
-          <rect x="170" y="310" width="740" height="500" rx="42" fill="${accent}" fill-opacity="0.09"/>
-          <polygon points="470,460 470,660 660,560" fill="${accent}" fill-opacity="0.32"/>
-          <circle cx="${300 + shift}" cy="240" r="38" stroke="${accentSoft}"/>
-          <circle cx="${780 - shift}" cy="900" r="54" stroke="${accentSoft}"/>
-        </g>`;
-    default:
-      return `
-        <g opacity="0.26" stroke="${accent}" stroke-width="4" fill="none">
-          <circle cx="540" cy="560" r="320" fill="${accent}" fill-opacity="0.08"/>
-          <ellipse cx="540" cy="560" rx="320" ry="120"/>
-          <ellipse cx="540" cy="560" rx="140" ry="320" stroke="${accentSoft}"/>
-          <line x1="220" y1="560" x2="860" y2="560"/>
-        </g>`;
-  }
-}
-
-async function generateFreeGeminiSceneArtElements(
-  segments: SceneTimingSegment[],
-  topic: string,
-): Promise<Map<number, { svgSnippet: string; palette?: string }>> {
-  const out = new Map<number, { svgSnippet: string; palette?: string }>();
-  if (!config.geminiApiKey || segments.length === 0) return out;
+function extractCandidateSearchText(candidate: PhotoCandidate): string {
+  let pathPart = '';
   try {
-    const ai = new GoogleGenAI({
-      apiKey: config.geminiApiKey,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-    });
-    const sceneList = segments
-      .map((s) => `Scene ${s.index + 1}: query="${s.imageSearchQuery || s.cue || s.main}"`)
-      .join('\n');
-    const prompt = [
-      `Design minimal abstract SVG graphic elements (placed inside a 1080x1920 viewBox center zone y=280..1120) for a short-form video about "${topic}".`,
-      sceneList,
-      'Return JSON array "scenes" with index (0-based), hex_accent (e.g. "#38bdf8"), and clean_svg_elements (valid raw SVG child elements like <rect>, <circle>, <path>, <polygon> ONLY, no <svg> wrapper, no <script>, no text).',
-    ].join('\n');
-
-    const res = await Promise.race([
-      ai.models.generateContent({
-        model: config.geminiModel || config.geminiAgentModel || 'gemini-2.5-flash',
-        contents: prompt,
-        config: {
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              scenes: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    index: { type: Type.INTEGER },
-                    hex_accent: { type: Type.STRING },
-                    clean_svg_elements: { type: Type.STRING },
-                  },
-                  required: ['index', 'hex_accent', 'clean_svg_elements'],
-                },
-              },
-            },
-            required: ['scenes'],
-          },
-        },
-      }),
-      new Promise<never>((_, rej) => setTimeout(() => rej(new Error('Gemini SVG scene timeout')), 6500)),
-    ]);
-    const parsed = JSON.parse((res.text || '{}').trim()) as {
-      scenes?: Array<{ index?: number; hex_accent?: string; clean_svg_elements?: string }>;
-    };
-    for (const sc of parsed.scenes || []) {
-      if (typeof sc.index === 'number' && typeof sc.clean_svg_elements === 'string') {
-        const sanitized = sc.clean_svg_elements
-          .replace(/<script[\s\S]*?<\/script>/gi, '')
-          .replace(/on\w+\s*=/gi, '')
-          .slice(0, 4000);
-        if (sanitized.trim()) {
-          out.set(sc.index, {
-            svgSnippet: sanitized,
-            palette: /^#[0-9a-f]{6}$/i.test(String(sc.hex_accent || '')) ? sc.hex_accent : undefined,
-          });
-        }
-      }
-    }
+    pathPart = decodeURIComponent(new URL(candidate.url).pathname);
   } catch {
-    // Non-fatal; fallback vector art is always ready
+    pathPart = candidate.url;
   }
-  return out;
+  const tagsPart = Array.isArray(candidate.tags) ? candidate.tags.join(' ') : '';
+  return `${candidate.title} ${tagsPart} ${pathPart}`.toLowerCase();
+}
+
+function tokenizeRelevanceTerms(s: string): string[] {
+  return Array.from(
+    new Set(
+      String(s || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .split(/\s+/)
+        .filter((w) => w.length >= 3 && !STOP_WORDS.has(w)),
+    ),
+  );
+}
+
+function tokenAppearsInText(textLower: string, token: string): boolean {
+  if (!token) return false;
+  if (textLower.includes(token)) return true;
+  if (token.length >= 5) {
+    const stem = token.slice(0, token.length - 1);
+    return textLower.includes(stem);
+  }
+  return false;
+}
+
+export function scorePhotoCandidate(candidate: PhotoCandidate, query: string, topic: string): number {
+  const titleLower = extractCandidateSearchText(candidate);
+  if (LOW_RELEVANCE_ASSET_RE.test(titleLower)) {
+    return -50;
+  }
+  const queryTokens = tokenizeRelevanceTerms(query);
+  const topicTokens = tokenizeRelevanceTerms(topic);
+
+  let score = candidate.source === 'openverse_photo' ? 3 : 2;
+  let queryMatchCount = 0;
+  for (const qt of queryTokens) {
+    if (tokenAppearsInText(titleLower, qt)) {
+      score += 12;
+      queryMatchCount++;
+    }
+  }
+  if (queryMatchCount >= 2) score += 12;
+  for (const tt of topicTokens) {
+    if (tokenAppearsInText(titleLower, tt)) score += 6;
+  }
+  if (candidate.width && candidate.width >= 800) score += 2;
+  if (candidate.height && candidate.width && candidate.height >= candidate.width) score += 2;
+  return score;
+}
+
+export function isPhotoCandidateRelevant(candidate: PhotoCandidate, query: string, topic: string): boolean {
+  const searchText = extractCandidateSearchText(candidate);
+  if (LOW_RELEVANCE_ASSET_RE.test(searchText)) return false;
+  if ((candidate.width && candidate.width < 400) || (candidate.height && candidate.height < 300)) {
+    return false;
+  }
+  const queryTokens = tokenizeRelevanceTerms(query);
+  const topicTokens = tokenizeRelevanceTerms(topic);
+  const queryMatches = queryTokens.filter((qt) => tokenAppearsInText(searchText, qt)).length;
+  const topicMatches = topicTokens.filter((tt) => tokenAppearsInText(searchText, tt)).length;
+
+  if (queryTokens.length >= 2) {
+    return queryMatches >= 2 || (queryMatches >= 1 && topicMatches >= 1);
+  }
+  if (queryTokens.length === 1) {
+    return queryMatches >= 1;
+  }
+  return topicMatches >= 1;
+}
+
+export function isConceptualExplanatoryScene(seg: SceneTimingSegment, query: string): boolean {
+  if (seg.visualMode === 'character') return true;
+  if (seg.visualMode === 'photo') return false;
+  const queryTokens = tokenizeRelevanceTerms(query);
+  if (queryTokens.length === 0) return true;
+  const combined = `${seg.main} ${seg.cue}`.toLowerCase();
+  if (
+    /\b(example|for instance|rule|formula|percent|step \d|first|second|third|mistake|avoid|means|definition|difference between|instead of|vs\.?|versus|compare|subscribe|follow|comment)\b|%|\$\d+/.test(
+      combined,
+    )
+  ) {
+    return true;
+  }
+  return Boolean(seg.keyTerm || seg.relevantExample);
+}
+
+export function rankPhotoCandidates(candidates: PhotoCandidate[], query: string, topic: string): PhotoCandidate[] {
+  return candidates
+    .map((cand) => ({ cand, score: scorePhotoCandidate(cand, query, topic) }))
+    .filter((entry) => entry.score > -20)
+    .sort((a, b) => b.score - a.score)
+    .map((entry) => entry.cand);
 }
 
 interface CampaignVisualPreset {
@@ -386,63 +379,29 @@ export function detectCampaignVisualPreset(campaignStyle?: string, sceneIndex = 
   if (/product|tool|review|spotlight/.test(s)) {
     return { bgTop: '#070b18', bgBottom: '#1e1b4b', accent: '#60a5fa', accentSoft: '#a78bfa', vignetteStrength: 0.72 };
   }
-  const rotating = SCENE_PALETTES[sceneIndex % SCENE_PALETTES.length];
-  return {
-    bgTop: rotating.bgTop,
-    bgBottom: rotating.bgBottom,
-    accent: rotating.accent,
-    accentSoft: rotating.accentSoft,
-    vignetteStrength: 0.75,
-  };
+  const rotating: CampaignVisualPreset[] = [
+    { bgTop: '#0b1020', bgBottom: '#1e293b', accent: '#38bdf8', accentSoft: '#818cf8', vignetteStrength: 0.75 },
+    { bgTop: '#0b1320', bgBottom: '#064e3b', accent: '#34d399', accentSoft: '#2dd4bf', vignetteStrength: 0.74 },
+    { bgTop: '#181024', bgBottom: '#4c1d95', accent: '#f472b6', accentSoft: '#a78bfa', vignetteStrength: 0.76 },
+    { bgTop: '#131622', bgBottom: '#312e81', accent: '#60a5fa', accentSoft: '#c084fc', vignetteStrength: 0.75 },
+  ];
+  return rotating[sceneIndex % rotating.length];
 }
 
-function buildSceneSvgFrame(params: {
-  segment: SceneTimingSegment;
-  totalSegments: number;
-  query: string;
+function buildPhotoSceneSvgFrame(params: {
+  segmentIndex: number;
   campaignStyle?: string;
-  photoDataUri?: string;
-  customSvgElements?: string;
-  customAccent?: string;
+  photoDataUri: string;
 }): string {
-  const topicTheme = detectMotifTheme(params.query, params.segment.index);
-  const campaignPreset = detectCampaignVisualPreset(params.campaignStyle, params.segment.index);
-  const bgTop = params.campaignStyle ? campaignPreset.bgTop : topicTheme.bgTop;
-  const bgBottom = params.campaignStyle ? campaignPreset.bgBottom : topicTheme.bgBottom;
-  const accent = params.customAccent || (params.campaignStyle ? campaignPreset.accent : topicTheme.accent);
-  const accentSoft = params.campaignStyle ? campaignPreset.accentSoft : topicTheme.accentSoft;
-  const gradId = `g_${params.segment.index}`;
-  const scrimId = `s_${params.segment.index}`;
-  const glowId = `glow_${params.segment.index}`;
-
-  // Pure edge-to-edge full-bleed artwork (no static bordered picture frames or frozen scene text)
-  // so FFmpeg zoompan + xfade creates genuine smooth motion video choreography.
-  const backgroundLayer = params.photoDataUri
-    ? `
-      <rect width="1080" height="1920" fill="${bgTop}" />
-      <image href="${params.photoDataUri}" x="0" y="0" width="1080" height="1920" preserveAspectRatio="xMidYMid slice" />
-      <rect width="1080" height="1920" fill="url(#${glowId})" opacity="0.34" />
-      <rect width="1080" height="1920" fill="url(#${scrimId})" />
-    `
-    : `
-      <rect width="1080" height="1920" fill="url(#${gradId})" />
-      <circle cx="860" cy="340" r="420" fill="${accent}" fill-opacity="0.16" />
-      <circle cx="200" cy="1480" r="440" fill="${accentSoft}" fill-opacity="0.14" />
-      <circle cx="540" cy="860" r="340" fill="${accent}" fill-opacity="0.09" />
-      ${params.customSvgElements || buildTopicVectorShapes(topicTheme.motif, accent, accentSoft, params.segment.index)}
-      <rect width="1080" height="1920" fill="url(#${scrimId})" />
-    `;
+  const campaignPreset = detectCampaignVisualPreset(params.campaignStyle, params.segmentIndex);
+  const scrimId = `s_${params.segmentIndex}`;
+  const glowId = `glow_${params.segmentIndex}`;
 
   return `<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1920" viewBox="0 0 1080 1920">
     <defs>
-      <linearGradient id="${gradId}" x1="0" y1="0" x2="1" y2="1">
-        <stop offset="0%" stop-color="${bgTop}" />
-        <stop offset="55%" stop-color="${bgBottom}" />
-        <stop offset="100%" stop-color="#04060d" />
-      </linearGradient>
       <radialGradient id="${glowId}" cx="50%" cy="42%" r="70%">
-        <stop offset="0%" stop-color="${accent}" stop-opacity="0.10" />
-        <stop offset="100%" stop-color="${bgTop}" stop-opacity="0.85" />
+        <stop offset="0%" stop-color="${campaignPreset.accent}" stop-opacity="0.10" />
+        <stop offset="100%" stop-color="${campaignPreset.bgTop}" stop-opacity="0.85" />
       </radialGradient>
       <linearGradient id="${scrimId}" x1="0" y1="0" x2="0" y2="1">
         <stop offset="0%" stop-color="#04060d" stop-opacity="${campaignPreset.vignetteStrength}" />
@@ -451,7 +410,336 @@ function buildSceneSvgFrame(params: {
         <stop offset="100%" stop-color="#04060d" stop-opacity="0.90" />
       </linearGradient>
     </defs>
-    ${backgroundLayer}
+    <rect width="1080" height="1920" fill="${campaignPreset.bgTop}" />
+    <image href="${params.photoDataUri}" x="0" y="0" width="1080" height="1920" preserveAspectRatio="xMidYMid slice" />
+    <rect width="1080" height="1920" fill="url(#${glowId})" opacity="0.34" />
+    <rect width="1080" height="1920" fill="url(#${scrimId})" />
+  </svg>`;
+}
+
+export function buildCharacterIllustrationGroup(design: CharacterDesignConfig, poseIndex: 0 | 1 | 2 | 3): string {
+  const skin = escapeXml(design.skinTone || DEFAULT_CHARACTER_DESIGN.skinTone);
+  const hair = escapeXml(design.hairColor || DEFAULT_CHARACTER_DESIGN.hairColor);
+  const outfit = escapeXml(design.outfitColor || DEFAULT_CHARACTER_DESIGN.outfitColor);
+  const accent = escapeXml(design.accentColor || DEFAULT_CHARACTER_DESIGN.accentColor);
+
+  const bobY = poseIndex === 1 ? -8 : poseIndex === 2 ? -4 : poseIndex === 3 ? -2 : 0;
+  const headTilt = poseIndex === 1 ? -1.8 : poseIndex === 2 ? 1.5 : 0;
+  const isBlinking = poseIndex === 3;
+
+  // Dynamic speaking mouth across poses
+  const mouthMarkup =
+    poseIndex === 0
+      ? `<path d="M -24 28 Q 0 42 24 28" fill="none" stroke="#1e293b" stroke-width="5.5" stroke-linecap="round"/>`
+      : poseIndex === 1
+        ? `<ellipse cx="0" cy="32" rx="16" ry="12" fill="#7f1d1d" stroke="#1e293b" stroke-width="4"/><path d="M -10 27 Q 0 24 10 27" stroke="#f8fafc" stroke-width="3.5" stroke-linecap="round"/>`
+        : poseIndex === 2
+          ? `<ellipse cx="0" cy="33" rx="20" ry="15" fill="#7f1d1d" stroke="#1e293b" stroke-width="4"/><path d="M -13 27 Q 0 24 13 27" stroke="#f8fafc" stroke-width="3.5" stroke-linecap="round"/><ellipse cx="0" cy="40" rx="10" ry="5" fill="#f87171"/>`
+          : `<ellipse cx="0" cy="31" rx="13" ry="7" fill="#7f1d1d" stroke="#1e293b" stroke-width="4"/>`;
+
+  const eyeMarkup = isBlinking
+    ? `
+      <path d="M -42 -12 Q -28 -4 -14 -12" fill="none" stroke="#0f172a" stroke-width="5.5" stroke-linecap="round"/>
+      <path d="M 14 -12 Q 28 -4 42 -12" fill="none" stroke="#0f172a" stroke-width="5.5" stroke-linecap="round"/>
+    `
+    : `
+      <ellipse cx="-28" cy="-12" rx="12" ry="14" fill="#ffffff"/>
+      <ellipse cx="28" cy="-12" rx="12" ry="14" fill="#ffffff"/>
+      <circle cx="${poseIndex === 1 ? -26 : -28}" cy="-13" r="7.5" fill="#0f172a"/>
+      <circle cx="${poseIndex === 1 ? 30 : 28}" cy="-13" r="7.5" fill="#0f172a"/>
+      <circle cx="-31" cy="-17" r="2.8" fill="#ffffff"/>
+      <circle cx="25" cy="-17" r="2.8" fill="#ffffff"/>
+    `;
+
+  const eyebrowY = poseIndex === 1 || poseIndex === 2 ? -35 : -31;
+
+  let hairBack = '';
+  let hairFront = '';
+  switch (design.hairStyle) {
+    case 'wavy':
+      hairBack = `<path d="M -98 -28 Q -114 45 -86 105 L 86 105 Q 114 45 98 -28 Q 92 -118 0 -122 Q -92 -118 -98 -28 Z" fill="${hair}"/>`;
+      hairFront = `<path d="M -88 -36 Q -42 -106 8 -96 Q 68 -102 88 -34 Q 54 -62 0 -54 Q -52 -64 -88 -36 Z" fill="${hair}"/>`;
+      break;
+    case 'bun':
+      hairBack = `<circle cx="0" cy="-126" r="42" fill="${hair}"/><ellipse cx="0" cy="-35" rx="92" ry="86" fill="${hair}"/>`;
+      hairFront = `<path d="M -84 -32 Q -38 -96 0 -86 Q 42 -96 84 -32 Q 44 -58 0 -54 Q -46 -58 -84 -32 Z" fill="${hair}"/>`;
+      break;
+    case 'spiky':
+      hairBack = `<ellipse cx="0" cy="-36" rx="90" ry="82" fill="${hair}"/>`;
+      hairFront = `<path d="M -88 -26 L -74 -92 L -36 -74 L -8 -124 L 24 -76 L 68 -108 L 88 -26 Q 44 -58 0 -54 Q -46 -58 -88 -26 Z" fill="${hair}"/>`;
+      break;
+    case 'hijab':
+      hairBack = `<path d="M -102 -20 Q -112 78 -78 135 L 78 135 Q 112 78 102 -20 Q 94 -120 0 -122 Q -94 -120 -102 -20 Z" fill="${accent}"/>`;
+      hairFront = `<path d="M -86 -20 Q -74 -100 0 -104 Q 74 -100 86 -20 Q 52 -58 0 -58 Q -52 -58 -86 -20 Z" fill="${accent}"/>`;
+      break;
+    case 'short':
+    default:
+      hairBack = `<ellipse cx="0" cy="-42" rx="90" ry="76" fill="${hair}"/>`;
+      hairFront = `<path d="M -84 -30 Q -52 -96 4 -94 Q 62 -92 84 -30 Q 44 -56 0 -52 Q -46 -56 -84 -30 Z" fill="${hair}"/>`;
+      break;
+  }
+
+  let accessoryMarkup = '';
+  if (design.accessories === 'glasses') {
+    accessoryMarkup = `
+      <g fill="none" stroke="#e2e8f0" stroke-width="5">
+        <rect x="-56" y="-29" width="48" height="34" rx="10" fill="#38bdf8" fill-opacity="0.10"/>
+        <rect x="8" y="-29" width="48" height="34" rx="10" fill="#38bdf8" fill-opacity="0.10"/>
+        <line x1="-8" y1="-14" x2="8" y2="-14"/>
+      </g>`;
+  } else if (design.accessories === 'headset') {
+    accessoryMarkup = `
+      <g>
+        <path d="M -88 -16 A 90 96 0 0 1 88 -16" fill="none" stroke="${accent}" stroke-width="11" stroke-linecap="round"/>
+        <rect x="-98" y="-28" width="22" height="48" rx="10" fill="#1e293b" stroke="${accent}" stroke-width="4"/>
+        <rect x="76" y="-28" width="22" height="48" rx="10" fill="#1e293b" stroke="${accent}" stroke-width="4"/>
+        <path d="M 86 14 Q 62 46 22 42" fill="none" stroke="#cbd5e1" stroke-width="5" stroke-linecap="round"/>
+        <circle cx="18" cy="42" r="7" fill="${accent}"/>
+      </g>`;
+  }
+
+  const collarMicMarkup =
+    design.accessories === 'collar_mic'
+      ? `<g transform="translate(46, 178)">
+           <rect x="-10" y="-16" width="20" height="32" rx="6" fill="#0f172a" stroke="${accent}" stroke-width="3"/>
+           <circle cx="0" cy="-4" r="3.5" fill="#22c55e"/>
+         </g>`
+      : '';
+
+  // Expressive pointing / explaining arm
+  const rightArmMarkup =
+    poseIndex === 1
+      ? `<path d="M 118 145 Q 198 115 215 10" fill="none" stroke="${outfit}" stroke-width="48" stroke-linecap="round"/>
+         <circle cx="218" cy="-4" r="26" fill="${skin}"/>
+         <path d="M 218 -14 L 222 -52" stroke="${skin}" stroke-width="15" stroke-linecap="round"/>`
+      : poseIndex === 2
+        ? `<path d="M 118 145 Q 204 128 228 36" fill="none" stroke="${outfit}" stroke-width="48" stroke-linecap="round"/>
+           <circle cx="230" cy="22" r="27" fill="${skin}"/>
+           <path d="M 225 6 L 246 -28" stroke="${skin}" stroke-width="14" stroke-linecap="round"/>`
+        : `<path d="M 118 145 Q 186 175 182 260" fill="none" stroke="${outfit}" stroke-width="48" stroke-linecap="round"/>
+           <circle cx="180" cy="264" r="25" fill="${skin}"/>`;
+
+  const leftArmMarkup =
+    poseIndex === 2
+      ? `<path d="M -118 145 Q -198 125 -208 42" fill="none" stroke="${outfit}" stroke-width="48" stroke-linecap="round"/>
+         <circle cx="-210" cy="28" r="26" fill="${skin}"/>`
+      : `<path d="M -118 145 Q -184 180 -178 260" fill="none" stroke="${outfit}" stroke-width="48" stroke-linecap="round"/>
+         <circle cx="-176" cy="264" r="25" fill="${skin}"/>`;
+
+  return `
+    <g transform="translate(540, ${1180 + bobY})">
+      <!-- Soft studio floor shadow -->
+      <ellipse cx="0" cy="315" rx="220" ry="30" fill="#020617" opacity="0.55"/>
+
+      <!-- Left & Right Arms -->
+      ${leftArmMarkup}
+      ${rightArmMarkup}
+
+      <!-- Torso / Studio Jacket -->
+      <path d="M -154 310 L -132 142 Q -122 104 -60 96 L 60 96 Q 122 104 132 142 L 154 310 Z" fill="${outfit}"/>
+      <!-- Inner shirt + collar -->
+      <path d="M -46 96 L 0 198 L 46 96 Z" fill="#f8fafc" opacity="0.92"/>
+      <path d="M -78 100 L -24 205 L -62 214 Z" fill="${accent}" opacity="0.90"/>
+      <path d="M 78 100 L 24 205 L 62 214 Z" fill="${accent}" opacity="0.90"/>
+      ${collarMicMarkup}
+
+      <!-- Neck -->
+      <rect x="-28" y="42" width="56" height="72" rx="24" fill="${skin}"/>
+      <path d="M -28 62 Q 0 78 28 62 L 28 48 L -28 48 Z" fill="#0f172a" opacity="0.14"/>
+
+      <!-- Head & Facial Expressions -->
+      <g transform="rotate(${headTilt} 0 -10)">
+        ${hairBack}
+        <circle cx="-82" cy="-4" r="18" fill="${skin}"/>
+        <circle cx="82" cy="-4" r="18" fill="${skin}"/>
+        <rect x="-78" y="-92" width="156" height="170" rx="74" fill="${skin}"/>
+        <!-- Friendly cheek warmth -->
+        <ellipse cx="-48" cy="14" rx="15" ry="8" fill="#fb7185" opacity="0.22"/>
+        <ellipse cx="48" cy="14" rx="15" ry="8" fill="#fb7185" opacity="0.22"/>
+        <!-- Eyebrows -->
+        <path d="M -46 ${eyebrowY} Q -28 ${eyebrowY - 8} -12 ${eyebrowY}" fill="none" stroke="#0f172a" stroke-width="6" stroke-linecap="round"/>
+        <path d="M 12 ${eyebrowY} Q 28 ${eyebrowY - 8} 46 ${eyebrowY}" fill="none" stroke="#0f172a" stroke-width="6" stroke-linecap="round"/>
+        <!-- Eyes -->
+        ${eyeMarkup}
+        <!-- Nose -->
+        <path d="M -2 2 Q 8 12 -2 18" fill="none" stroke="#0f172a" stroke-opacity="0.28" stroke-width="4.5" stroke-linecap="round"/>
+        <!-- Talking Mouth -->
+        ${mouthMarkup}
+        ${hairFront}
+        ${accessoryMarkup}
+      </g>
+    </g>
+  `;
+}
+
+function stripStageDirectionPrefix(raw: string): string {
+  return String(raw || '')
+    .replace(/\[[^\]]{1,80}\]/g, ' ')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/^(?:scene\s*\d+|card\s*\d+|visual\s*:)\s*/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isRoboticStageCue(text: string): boolean {
+  const lower = text.trim().toLowerCase();
+  return !lower || /^(card\s*\d+|scene\s*\d+|short-form draft|presenter|character\s+(explains|introduces|breaks down|wraps|shows))/.test(lower);
+}
+
+export function deriveSceneTeachingContent(
+  segment: SceneTimingSegment,
+  topic: string,
+): {
+  headerBadge: string;
+  keyTerm: string;
+  termExplanation: string;
+  relevantExample: string;
+} {
+  const cleanMain = stripStageDirectionPrefix(segment.main || '');
+  const cleanCue = stripStageDirectionPrefix(segment.cue || '');
+  const cleanTopic = stripStageDirectionPrefix(topic || 'Key Insight');
+
+  const keyTermRaw =
+    (segment.keyTerm || '').trim() ||
+    (segment.visualMotif && !/^(tech|science|media|general|summary|intro)$/i.test(segment.visualMotif.trim())
+      ? segment.visualMotif.trim()
+      : '') ||
+    cleanTopic.slice(0, 44);
+  const keyTerm = keyTermRaw.slice(0, 46);
+
+  let termExplanation = (segment.termExplanation || '').trim();
+  if (!termExplanation) {
+    const firstSentence = cleanMain.split(/(?<=[.!?])\s+/)[0] || cleanMain || cleanTopic;
+    termExplanation = firstSentence.slice(0, 155);
+  }
+
+  let relevantExample = (segment.relevantExample || '').trim();
+  if (!relevantExample) {
+    const sentences = cleanMain.split(/(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
+    const exampleSentence = sentences.find((s) =>
+      /\b(example|for instance|such as|like|e\.g\.|suppose|imagine|means|compare|instead)\b|\d+%|\$\d+/i.test(s),
+    );
+    if (exampleSentence && exampleSentence !== termExplanation) {
+      relevantExample = exampleSentence;
+    } else if (sentences.length > 1) {
+      relevantExample = sentences.slice(1).join(' ');
+    } else if (cleanCue && !isRoboticStageCue(cleanCue) && cleanCue.toLowerCase() !== termExplanation.toLowerCase()) {
+      relevantExample = cleanCue;
+    } else {
+      relevantExample = `In practice: apply "${keyTerm}" step-by-step directly to ${cleanTopic.slice(0, 55)}.`;
+    }
+  }
+
+  const headerBadge = segment.relevantExample
+    ? 'KEY TERM & EXAMPLE'
+    : /\b(example|for instance|suppose|imagine|\d+%|\$\d+)\b/i.test(relevantExample)
+      ? 'TERM & EXAMPLE'
+      : 'CONCEPT BREAKDOWN';
+
+  return {
+    headerBadge,
+    keyTerm,
+    termExplanation: termExplanation.slice(0, 165),
+    relevantExample: relevantExample.slice(0, 180),
+  };
+}
+
+export function buildCharacterExplainerFrameSvg(params: {
+  segment: SceneTimingSegment;
+  totalSegments: number;
+  topic: string;
+  campaignStyle?: string;
+  design?: CharacterDesignConfig;
+  poseIndex: 0 | 1 | 2 | 3;
+}): string {
+  const design = params.design || DEFAULT_CHARACTER_DESIGN;
+  const campaignPreset = detectCampaignVisualPreset(params.campaignStyle, params.segment.index);
+  const bgTop = design.bgColor || campaignPreset.bgTop;
+  const accent = design.accentColor || campaignPreset.accent;
+  const bgBottom = campaignPreset.bgBottom;
+
+  const teaching = deriveSceneTeachingContent(params.segment, params.topic);
+  const termLines = wrapSvgTextLines(teaching.keyTerm, 24, 2);
+  const explanationLines = wrapSvgTextLines(teaching.termExplanation, 38, 3);
+  const exampleLines = wrapSvgTextLines(teaching.relevantExample, 38, 3);
+
+  const characterBadge = `${escapeXml(design.characterName || 'Alex')}${design.roleTitle ? ` · ${escapeXml(design.roleTitle)}` : ''}`;
+
+  const termStartY = 278;
+  const termTextElements = termLines
+    .map(
+      (line, idx) =>
+        `<text x="116" y="${termStartY + idx * 54}" fill="#ffffff" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="44" font-weight="800">${escapeXml(line)}</text>`,
+    )
+    .join('\n');
+
+  const explainStartY = termStartY + Math.max(1, termLines.length) * 54 + 14;
+  const explainTextElements = explanationLines
+    .map(
+      (line, idx) =>
+        `<text x="116" y="${explainStartY + idx * 44}" fill="#cbd5e1" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="33" font-weight="500">${escapeXml(line)}</text>`,
+    )
+    .join('\n');
+
+  const exampleCardY = 588;
+  const exampleTextElements = exampleLines
+    .map(
+      (line, idx) =>
+        `<text x="142" y="${exampleCardY + 86 + idx * 40}" fill="#f8fafc" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="30" font-weight="600">${escapeXml(line)}</text>`,
+    )
+    .join('\n');
+
+  const pulseWidth = 96 + params.poseIndex * 24;
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1920" viewBox="0 0 1080 1920">
+    <defs>
+      <linearGradient id="studioBg" x1="0" y1="0" x2="0.8" y2="1">
+        <stop offset="0%" stop-color="${escapeXml(bgTop)}" />
+        <stop offset="65%" stop-color="${escapeXml(bgBottom)}" />
+        <stop offset="100%" stop-color="#04060d" />
+      </linearGradient>
+      <radialGradient id="stageGlow" cx="50%" cy="62%" r="54%">
+        <stop offset="0%" stop-color="${escapeXml(accent)}" stop-opacity="0.22" />
+        <stop offset="100%" stop-color="${escapeXml(bgTop)}" stop-opacity="0" />
+      </radialGradient>
+    </defs>
+
+    <!-- Studio Backdrop -->
+    <rect width="1080" height="1920" fill="url(#studioBg)" />
+    <rect width="1080" height="1920" fill="url(#stageGlow)" />
+    <g stroke="#ffffff" stroke-opacity="0.045" stroke-width="1">
+      <line x1="180" y1="0" x2="180" y2="1920" />
+      <line x1="540" y1="0" x2="540" y2="1920" />
+      <line x1="900" y1="0" x2="900" y2="1920" />
+      <line x1="0" y1="480" x2="1080" y2="480" />
+      <line x1="0" y1="960" x2="1080" y2="960" />
+      <line x1="0" y1="1440" x2="1080" y2="1440" />
+    </g>
+
+    <!-- Upper-Stage Term & Relevant Example Board -->
+    <rect x="72" y="148" width="936" height="692" rx="28" fill="#090d16" fill-opacity="0.90" stroke="${escapeXml(accent)}" stroke-opacity="0.52" stroke-width="2.5" />
+    <rect x="72" y="148" width="936" height="72" rx="28" fill="${escapeXml(accent)}" fill-opacity="0.14" />
+    <line x1="72" y1="220" x2="1008" y2="220" stroke="${escapeXml(accent)}" stroke-opacity="0.30" stroke-width="1.5" />
+    <circle cx="114" cy="184" r="7" fill="${escapeXml(accent)}" />
+    <text x="134" y="193" fill="${escapeXml(accent)}" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="24" font-weight="700" letter-spacing="1.6">${escapeXml(teaching.headerBadge)}</text>
+    <rect x="816" y="179" width="${pulseWidth}" height="10" rx="5" fill="${escapeXml(accent)}" fill-opacity="0.72" />
+
+    ${termTextElements}
+    ${explainTextElements}
+
+    <!-- Highlighted Relevant Example Card -->
+    <rect x="108" y="${exampleCardY}" width="864" height="218" rx="18" fill="${escapeXml(accent)}" fill-opacity="0.10" stroke="${escapeXml(accent)}" stroke-opacity="0.32" stroke-width="1.5" />
+    <rect x="108" y="${exampleCardY}" width="10" height="218" rx="5" fill="${escapeXml(accent)}" />
+    <text x="142" y="${exampleCardY + 42}" fill="${escapeXml(accent)}" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="22" font-weight="700" letter-spacing="1.5">RELEVANT EXAMPLE</text>
+    ${exampleTextElements}
+
+    <!-- Subtle Presenter Stage & Animated Explainer Character -->
+    ${buildCharacterIllustrationGroup(design, params.poseIndex)}
+
+    <!-- Clean Presenter Identification Bar -->
+    <rect x="290" y="1456" width="500" height="52" rx="12" fill="#090d16" fill-opacity="0.86" stroke="${escapeXml(accent)}" stroke-opacity="0.45" stroke-width="1.5" />
+    <circle cx="326" cy="1482" r="7" fill="${escapeXml(accent)}" />
+    <text x="348" y="1491" fill="#e2e8f0" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="24" font-weight="600">${characterBadge.slice(0, 38)}</text>
   </svg>`;
 }
 
@@ -460,6 +748,8 @@ export async function generateSynchronizedSceneVisuals(params: {
   topic: string;
   title?: string;
   campaignStyle?: string;
+  presenterMode?: 'auto' | 'character_only' | 'photo_first';
+  characterDesign?: CharacterDesignConfig;
   segments: SceneTimingSegment[];
   fetchFn?: typeof fetch;
   enableExternalPhotoSearch?: boolean;
@@ -468,6 +758,8 @@ export async function generateSynchronizedSceneVisuals(params: {
   fs.mkdirSync(params.workDir, { recursive: true });
   const fetchFn = params.fetchFn || fetch;
   const allowExternal = params.enableExternalPhotoSearch !== false;
+  const presenterMode = params.presenterMode || 'auto';
+  const characterDesign = params.characterDesign || DEFAULT_CHARACTER_DESIGN;
   const segments = params.segments.length > 0
     ? params.segments
     : [{ index: 0, start: 0, end: 10, main: params.title || params.topic, cue: params.topic }];
@@ -475,18 +767,27 @@ export async function generateSynchronizedSceneVisuals(params: {
   const usedUrls = new Set<string>();
   const photoMap = new Map<number, { dataUri: string; source: 'openverse_photo' | 'wikimedia_photo'; query: string; label: string }>();
 
-  // Fetch distinct synchronous photos in parallel (fast 5-6s cap)
-  if (allowExternal) {
+  // Only search external photos when the scene genuinely wants a concrete real-world photo;
+  // explanatory/term/example scenes or ungrounded queries cleanly route to the animated character explainer.
+  if (allowExternal && presenterMode !== 'character_only') {
+    const photoEligibleSegments = segments.filter((seg) => {
+      if (presenterMode === 'photo_first') return true;
+      const q = buildSceneSearchQuery(seg, params.topic);
+      return !isConceptualExplanatoryScene(seg, q);
+    });
+
     await Promise.all(
-      segments.map(async (seg) => {
+      photoEligibleSegments.map(async (seg) => {
         const q = buildSceneSearchQuery(seg, params.topic);
         const label = (seg.visualMotif || q).slice(0, 34);
         const [openverseCands, wikiCands] = await Promise.all([
           searchOpenversePhotos(q, fetchFn),
           searchWikimediaPhotos(q, fetchFn),
         ]);
-        const candidates = [...openverseCands, ...wikiCands];
-        for (const cand of candidates) {
+        const rankedCandidates = rankPhotoCandidates([...openverseCands, ...wikiCands], q, params.topic).filter((cand) =>
+          isPhotoCandidateRelevant(cand, q, params.topic),
+        );
+        for (const cand of rankedCandidates) {
           if (usedUrls.has(cand.url)) continue;
           usedUrls.add(cand.url);
           const downloaded = await downloadPhotoBuffer(cand.url, fetchFn, 4500);
@@ -504,49 +805,63 @@ export async function generateSynchronizedSceneVisuals(params: {
     );
   }
 
-  // Any scene without a fetched stock photo can use free-tier Gemini SVG art + topic vector motif
-  const missingSegments = segments.filter((s) => !photoMap.has(s.index));
-  const aiSvgMap = missingSegments.length > 0 && allowExternal
-    ? await generateFreeGeminiSceneArtElements(missingSegments, params.topic)
-    : new Map();
-
   const visuals: RenderedSceneVisual[] = [];
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i];
     const q = buildSceneSearchQuery(seg, params.topic);
     const label = (seg.visualMotif || q).slice(0, 34);
     const photo = photoMap.get(seg.index);
-    const aiArt = aiSvgMap.get(seg.index);
-    const sourceType: RenderedSceneVisual['sourceType'] = photo
-      ? photo.source
-      : aiArt
-        ? 'gemini_svg'
-        : 'motif_svg';
 
-    const svg = buildSceneSvgFrame({
-      segment: seg,
-      totalSegments: segments.length,
-      query: q,
-      campaignStyle: params.campaignStyle,
-      photoDataUri: photo?.dataUri,
-      customSvgElements: aiArt?.svgSnippet,
-      customAccent: aiArt?.palette,
-    });
+    if (photo) {
+      const svg = buildPhotoSceneSvgFrame({
+        segmentIndex: seg.index,
+        campaignStyle: params.campaignStyle,
+        photoDataUri: photo.dataUri,
+      });
+      const pngBuf = new Resvg(svg, { fitTo: { mode: 'width', value: 1080 } }).render().asPng();
+      const outPath = path.join(params.workDir, `scene-${String(i).padStart(2, '0')}.png`);
+      fs.writeFileSync(outPath, pngBuf);
 
-    const pngBuf = new Resvg(svg, { fitTo: { mode: 'width', value: 1080 } }).render().asPng();
-    const outPath = path.join(params.workDir, `scene-${String(i).padStart(2, '0')}.png`);
-    fs.writeFileSync(outPath, pngBuf);
+      visuals.push({
+        index: i,
+        start: seg.start,
+        end: seg.end,
+        imagePath: outPath,
+        sourceType: photo.source,
+        query: q,
+        label,
+      });
+      params.onSceneProgress?.(i + 1, segments.length, photo.source);
+    } else {
+      // No stock photo needed or matched -> animated 4-frame explainer character explains details clearly
+      const framePaths: string[] = [];
+      for (const pose of [0, 1, 2, 3] as const) {
+        const frameSvg = buildCharacterExplainerFrameSvg({
+          segment: seg,
+          totalSegments: segments.length,
+          topic: params.topic,
+          campaignStyle: params.campaignStyle,
+          design: characterDesign,
+          poseIndex: pose,
+        });
+        const frameBuf = new Resvg(frameSvg, { fitTo: { mode: 'width', value: 1080 } }).render().asPng();
+        const frameOut = path.join(params.workDir, `scene-${String(i).padStart(2, '0')}-f${pose}.png`);
+        fs.writeFileSync(frameOut, frameBuf);
+        framePaths.push(frameOut);
+      }
 
-    visuals.push({
-      index: i,
-      start: seg.start,
-      end: seg.end,
-      imagePath: outPath,
-      sourceType,
-      query: q,
-      label,
-    });
-    params.onSceneProgress?.(i + 1, segments.length, sourceType);
+      visuals.push({
+        index: i,
+        start: seg.start,
+        end: seg.end,
+        imagePath: framePaths[0],
+        framePaths,
+        sourceType: 'character_explainer',
+        query: q,
+        label: characterDesign.characterName || 'Character Explainer',
+      });
+      params.onSceneProgress?.(i + 1, segments.length, 'character_explainer');
+    }
   }
 
   return visuals;

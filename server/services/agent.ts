@@ -2,11 +2,21 @@ import { GoogleGenAI, ThinkingLevel, Type, type Content, type FunctionDeclaratio
 import type Database from 'better-sqlite3';
 import { config, redactSecrets, validateOllamaUrl } from '../config.ts';
 import { addOwnerLog, getOrInitUserSettings, nowIso } from '../db.ts';
-import { createLlmProvider, isPaidOnlyGeminiModel, OllamaProvider, ProviderError } from './llm.ts';
-import { discoverNicheTrends } from './research.ts';
+import {
+  buildGeminiFallbackChain,
+  createLlmProvider,
+  generateDraftWithProviderFallback,
+  isPaidOnlyGeminiModel,
+  OllamaProvider,
+  ProviderError,
+  selectBestScriptCandidate,
+  type StructuredDraftOutput,
+} from './llm.ts';
+import { discoverNicheTrends, filterAndScoreTrendsForChannel } from './research.ts';
 import { createDeterministicIdempotencyKey, publishToInstagramReel, publishToYouTube } from './publishing.ts';
 import { fetchChannelAnalytics } from './analytics.ts';
-import { synthesizeShortVoiceReply } from './media.ts';
+import { cancelRenderJobProcess, synthesizeShortVoiceReply } from './media.ts';
+import { buildTrainedPromptBlock, resolveEffectiveTrainingProfile } from './training.ts';
 
 export interface AgentStepRecord {
   step: number;
@@ -182,7 +192,165 @@ const CHANNEL_AGENT_DECLARATIONS: FunctionDeclaration[] = [
       },
     },
   },
+  {
+    name: 'pause_or_resume_automation',
+    description:
+      'Pause or resume future channel Auto-Pilot and optionally cancel ongoing queued/rendering video creation jobs without affecting already finished or published videos.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          description: 'pause or resume',
+        },
+        scope: {
+          type: Type.STRING,
+          description: 'channel (current channel only) or all_channels (all channels + global automation setting)',
+        },
+        cancel_active_jobs: {
+          type: Type.BOOLEAN,
+          description: 'When pausing, cancel ongoing pending/running/scheduled generation and render jobs (default true)',
+        },
+      },
+      required: ['action'],
+    },
+  },
 ];
+
+const MUTATING_AGENT_TOOLS = new Set([
+  'optimize_channel_strategy',
+  'create_viral_video_drafts',
+  'queue_voice_and_visual_renders',
+  'approve_verified_drafts',
+  'schedule_ready_uploads',
+  'publish_or_schedule_by_analytics',
+  'pause_or_resume_automation',
+]);
+
+export function pauseOrResumeAutomation(
+  db: Database.Database,
+  ownerUid: string,
+  channelId: number,
+  params: {
+    action: 'pause' | 'resume';
+    scope?: 'channel' | 'all_channels';
+    cancelActiveJobs?: boolean;
+  },
+) {
+  const action: 'pause' | 'resume' = params.action === 'resume' ? 'resume' : 'pause';
+  const scope: 'channel' | 'all_channels' = params.scope === 'all_channels' ? 'all_channels' : 'channel';
+  const cancelActiveJobs = params.cancelActiveJobs !== false;
+  const ts = nowIso();
+
+  if (action === 'pause') {
+    const targetChannelRows =
+      scope === 'all_channels'
+        ? (db.prepare('SELECT id FROM channels WHERE owner_uid = ?').all(ownerUid) as Array<{ id: number }>)
+        : [{ id: channelId }];
+    const targetIds = targetChannelRows.map((c) => c.id);
+
+    let canceledJobs = 0;
+    let canceledProjects = 0;
+
+    if (cancelActiveJobs && targetIds.length > 0) {
+      const placeholders = targetIds.map(() => '?').join(',');
+      const activeJobs = db
+        .prepare(
+          `SELECT id FROM publishing_jobs
+           WHERE owner_uid = ? AND channel_id IN (${placeholders})
+             AND status IN ('pending', 'running', 'scheduled')`,
+        )
+        .all(ownerUid, ...targetIds) as Array<{ id: number }>;
+
+      for (const job of activeJobs) {
+        cancelRenderJobProcess(job.id);
+      }
+
+      const tx = db.transaction(() => {
+        const jobRes = db
+          .prepare(
+            `UPDATE publishing_jobs
+             SET status = 'canceled', stage = 'paused_by_agent', updated_at = ?
+             WHERE owner_uid = ? AND channel_id IN (${placeholders})
+               AND status IN ('pending', 'running', 'scheduled')`,
+          )
+          .run(ts, ownerUid, ...targetIds);
+        canceledJobs = jobRes.changes;
+
+        const projRes = db
+          .prepare(
+            `UPDATE content_projects
+             SET status = 'canceled', auto_publish = 0, updated_at = ?
+             WHERE owner_uid = ? AND channel_id IN (${placeholders})
+               AND status IN ('queued', 'rendering')`,
+          )
+          .run(ts, ownerUid, ...targetIds);
+        canceledProjects = projRes.changes;
+      });
+      tx();
+    }
+
+    if (scope === 'all_channels') {
+      db.prepare("UPDATE channels SET agent_enabled = 0, automation_mode = 'manual', updated_at = ? WHERE owner_uid = ?").run(
+        ts,
+        ownerUid,
+      );
+      db.prepare('UPDATE user_settings SET automation_enabled = 0, updated_at = ? WHERE owner_uid = ?').run(ts, ownerUid);
+    } else {
+      db.prepare(
+        "UPDATE channels SET agent_enabled = 0, automation_mode = 'manual', updated_at = ? WHERE id = ? AND owner_uid = ?",
+      ).run(ts, channelId, ownerUid);
+    }
+
+    addOwnerLog(
+      db,
+      ownerUid,
+      'ai-agent',
+      `Paused ${scope === 'all_channels' ? 'all channels + global automation' : `channel #${channelId}`}; canceled ${canceledJobs} job(s) and ${canceledProjects} ongoing creation(s).`,
+      channelId,
+    );
+
+    return {
+      action: 'pause',
+      scope,
+      automation_enabled: scope === 'all_channels' ? false : undefined,
+      agent_enabled: false,
+      automation_mode: 'manual',
+      canceled_jobs: canceledJobs,
+      canceled_projects: canceledProjects,
+    };
+  }
+
+  if (scope === 'all_channels') {
+    db.prepare("UPDATE channels SET agent_enabled = 1, automation_mode = 'auto', updated_at = ? WHERE owner_uid = ? AND active = 1").run(
+      ts,
+      ownerUid,
+    );
+  } else {
+    db.prepare(
+      "UPDATE channels SET agent_enabled = 1, automation_mode = 'auto', updated_at = ? WHERE id = ? AND owner_uid = ?",
+    ).run(ts, channelId, ownerUid);
+  }
+  db.prepare('UPDATE user_settings SET automation_enabled = 1, updated_at = ? WHERE owner_uid = ?').run(ts, ownerUid);
+
+  addOwnerLog(
+    db,
+    ownerUid,
+    'ai-agent',
+    `Resumed automation for ${scope === 'all_channels' ? 'all active channels' : `channel #${channelId}`}.`,
+    channelId,
+  );
+
+  return {
+    action: 'resume',
+    scope,
+    automation_enabled: true,
+    agent_enabled: true,
+    automation_mode: 'auto',
+    canceled_jobs: 0,
+    canceled_projects: 0,
+  };
+}
 
 interface ChannelRow {
   id: number;
@@ -207,6 +375,7 @@ interface ChannelRow {
   agent_enabled?: number;
   agent_goal?: string;
   agent_auto_approve?: number;
+  training_profile_id?: number | null;
   active: number;
 }
 
@@ -235,6 +404,110 @@ function buildAnalyticsGuidance(
   return `Channel metrics show ${views.toLocaleString()} views/reach, ${subsGained} followers/subs, ${publishedCount} studio post(s). Optimal publish window: ${channel.publish_window_start}–${channel.publish_window_end}.`;
 }
 
+function getChannelTodayStartIso(timezone: string): string {
+  try {
+    const now = new Date();
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: timezone || 'UTC',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(now);
+    const y = Number(parts.find((p) => p.type === 'year')?.value || now.getUTCFullYear());
+    const m = Number(parts.find((p) => p.type === 'month')?.value || now.getUTCMonth() + 1);
+    const d = Number(parts.find((p) => p.type === 'day')?.value || now.getUTCDate());
+    const utcMidnightGuess = Date.UTC(y, m - 1, d, 0, 0, 0);
+    // Estimate offset cleanly for common timezones using local representation diff
+    const tzDate = new Date(now.toLocaleString('en-US', { timeZone: timezone || 'UTC' }));
+    const offsetMs = tzDate.getTime() - now.getTime();
+    return new Date(utcMidnightGuess - offsetMs).toISOString();
+  } catch {
+    const d = new Date();
+    d.setUTCHours(0, 0, 0, 0);
+    return d.toISOString();
+  }
+}
+
+export interface ChannelPlanQuotaStatus {
+  dailyLimit: number;
+  activeInPipeline: number;
+  queuedDueToday: number;
+  createdToday: number;
+  publishedToday: number;
+  openSlots: number;
+  todayStartIso: string;
+}
+
+export function getChannelPlanQuota(
+  db: Database.Database,
+  ownerUid: string,
+  channel: { id: number; posts_per_day?: number; timezone?: string },
+): ChannelPlanQuotaStatus {
+  const dailyLimit = Math.min(3, Math.max(1, Math.round(Number(channel.posts_per_day) || 1)));
+  const todayStartIso = getChannelTodayStartIso(channel.timezone || 'UTC');
+  const next24hIso = new Date(Date.now() + 24 * 3_600_000).toISOString();
+
+  const activeInPipeline = (
+    db
+      .prepare(
+        `SELECT COUNT(*) as c FROM content_projects cp
+         WHERE cp.channel_id = ? AND cp.owner_uid = ?
+           AND cp.status IN ('draft', 'rendering', 'ready')
+           AND cp.approval_status != 'rejected'
+           AND NOT EXISTS (
+             SELECT 1 FROM published_posts pp
+             WHERE pp.content_id = cp.id AND pp.owner_uid = ? AND pp.channel_id = ?
+           )`,
+      )
+      .get(channel.id, ownerUid, ownerUid, channel.id) as { c: number }
+  ).c;
+
+  const queuedDueToday = (
+    db
+      .prepare(
+        `SELECT COUNT(*) as c FROM content_projects
+         WHERE channel_id = ? AND owner_uid = ?
+           AND status = 'queued' AND approval_status != 'rejected'
+           AND (generate_at IS NULL OR generate_at <= ?)`,
+      )
+      .get(channel.id, ownerUid, next24hIso) as { c: number }
+  ).c;
+
+  const createdToday = (
+    db
+      .prepare(
+        `SELECT COUNT(*) as c FROM content_projects
+         WHERE channel_id = ? AND owner_uid = ?
+           AND status NOT IN ('canceled', 'failed')
+           AND approval_status != 'rejected'
+           AND created_at >= ?`,
+      )
+      .get(channel.id, ownerUid, todayStartIso) as { c: number }
+  ).c;
+
+  const publishedToday = (
+    db
+      .prepare(
+        `SELECT COUNT(*) as c FROM published_posts
+         WHERE owner_uid = ? AND channel_id = ? AND published_at >= ?`,
+      )
+      .get(ownerUid, channel.id, todayStartIso) as { c: number }
+  ).c;
+
+  const occupied = Math.max(activeInPipeline + queuedDueToday, createdToday);
+  const openSlots = Math.max(0, dailyLimit - occupied);
+
+  return {
+    dailyLimit,
+    activeInPipeline,
+    queuedDueToday,
+    createdToday,
+    publishedToday,
+    openSlots,
+    todayStartIso,
+  };
+}
+
 function createAgentToolset(
   db: Database.Database,
   ownerUid: string,
@@ -243,6 +516,8 @@ function createAgentToolset(
   options?: {
     allowAutoApproveOverride?: boolean;
     allowLivePublish?: boolean;
+    allowPlanOverride?: boolean;
+    triggerType?: 'manual' | 'autonomous';
     fetchFn?: typeof fetch;
   },
 ) {
@@ -292,7 +567,9 @@ function createAgentToolset(
           latestAnalyticsSnapshot = parsedLatest;
         }
 
-        actions.push('Audited channel state, connected account, and queue');
+        const planStatus = getChannelPlanQuota(db, ownerUid, channel);
+
+        actions.push('Audited channel state, plan quota, connected account, and queue');
         return {
           channel: {
             id: channel.id,
@@ -310,6 +587,15 @@ function createAgentToolset(
             publish_window: `${channel.publish_window_start}-${channel.publish_window_end}`,
             automation_mode: channel.automation_mode || 'manual',
             agent_auto_approve: Boolean(channel.agent_auto_approve || channel.automation_mode === 'auto' || options?.allowAutoApproveOverride),
+          },
+          plan_quota: {
+            daily_limit: planStatus.dailyLimit,
+            active_in_pipeline: planStatus.activeInPipeline,
+            queued_due_today: planStatus.queuedDueToday,
+            created_today: planStatus.createdToday,
+            published_today: planStatus.publishedToday,
+            open_slots: planStatus.openSlots,
+            strict_plan_mode: true,
           },
           oauth_connected: Boolean(account?.connected),
           account_label: account?.account_label || '',
@@ -474,18 +760,47 @@ function createAgentToolset(
       }
 
       case 'create_viral_video_drafts': {
-        const count = Math.min(3, Math.max(1, Math.round(Number(args.count) || 1)));
+        const planStatus = getChannelPlanQuota(db, ownerUid, channel);
+        const requestedCount = Math.min(3, Math.max(1, Math.round(Number(args.count) || 1)));
+        const allowCount = options?.allowPlanOverride
+          ? requestedCount
+          : Math.min(requestedCount, planStatus.openSlots);
+
+        if (allowCount <= 0) {
+          actions.push(
+            `Skipped creating extra videos — channel plan already stocked (${planStatus.activeInPipeline}/${planStatus.dailyLimit} active, ${planStatus.createdToday} created today)`,
+          );
+          return {
+            created_drafts: [],
+            skipped_by_plan: true,
+            plan_quota: planStatus,
+            reason: `Channel plan quota (${planStatus.dailyLimit}/day) is already full. No unnecessary video created.`,
+          };
+        }
+
         const angle = typeof args.angle === 'string' ? args.angle.trim().slice(0, 300) : '';
         const cta = typeof args.cta === 'string' ? args.cta.trim().slice(0, 200) : 'Follow for daily updates!';
         const niche = db.prepare('SELECT name FROM niches WHERE id = ?').get(channel.niche_id) as { name: string } | undefined;
         const nicheName = niche?.name || 'General';
 
-        const trends = db
+        // Gather already-used trends and topics on this channel to strictly prevent duplicates
+        const priorRows = db
+          .prepare(
+            `SELECT trend_id, title, topic FROM content_projects
+             WHERE owner_uid = ? AND channel_id = ? AND status != 'canceled'
+             ORDER BY created_at DESC LIMIT 80`,
+          )
+          .all(ownerUid, channel.id) as Array<{ trend_id: number | null; title: string; topic: string }>;
+
+        const usedTrendIds = priorRows.map((r) => r.trend_id).filter((id): id is number => typeof id === 'number');
+        const usedTopics = priorRows.flatMap((r) => [r.topic, r.title]).filter(Boolean);
+
+        const rawTrends = db
           .prepare(
             `SELECT * FROM trends
              WHERE owner_uid = ? AND niche_id = ? AND review_status != 'rejected'
              ORDER BY review_status = 'approved' DESC, verified DESC, fetched_at DESC
-             LIMIT 6`,
+             LIMIT 30`,
           )
           .all(ownerUid, channel.niche_id) as Array<{
             id: number;
@@ -494,77 +809,217 @@ function createAgentToolset(
             source_url: string;
             publisher: string;
             published_at: string | null;
+            fetched_at: string;
             summary: string;
             verified: number;
+            review_status: string;
           }>;
 
-        const { providerName: llmProviderName, modelId: effectiveModel } = resolveAgentProviderAndModel(userSettings);
-
-        const provider = createLlmProvider(llmProviderName, {
-          geminiModel: effectiveModel,
-          ollamaUrl: userSettings.ollama_url || config.ollamaUrl,
-          ollamaModel: effectiveModel,
+        const filteredTrends = filterAndScoreTrendsForChannel(rawTrends, {
+          nicheName,
+          contentKind: channel.content_kind || channel.style,
+          contentBrief: channel.content_brief || '',
+          audience: channel.audience || '',
+          agentGoal: channel.agent_goal || '',
+          usedTopics,
+          usedTrendIds,
         });
 
-        const created: Array<{ id: number; title: string; claims_count: number }> = [];
-        for (let i = 0; i < count; i++) {
-          const trend = trends.length > 0 ? trends[i % trends.length] : null;
-          const baseTopic = trend
-            ? trend.source_title || trend.topic
-            : `${channel.content_brief || nicheName} insight #${i + 1}`;
+        const trainingProfile = resolveEffectiveTrainingProfile(db, ownerUid, {
+          channelId: channel.id,
+          explicitProfileId: channel.training_profile_id,
+        });
+        const trainedContext = buildTrainedPromptBlock(trainingProfile);
+        const { providerName: llmProviderName, modelId: effectiveModel } = resolveAgentProviderAndModel(userSettings);
+        const effectiveOllamaModel =
+          llmProviderName === 'ollama' && trainingProfile?.ollama_custom_model
+            ? trainingProfile.ollama_custom_model
+            : llmProviderName === 'ollama'
+              ? effectiveModel
+              : userSettings.ollama_model || config.ollamaModel;
+        const effectiveModelOverride =
+          llmProviderName === 'ollama' && trainingProfile?.ollama_custom_model
+            ? trainingProfile.ollama_custom_model
+            : effectiveModel;
 
-          const generated = await provider.generateDraft(
-            {
-              platform: channel.platform,
-              niche: nicheName,
-              topic: baseTopic.slice(0, 280),
-              language: channel.language,
-              audience: channel.audience || `Viewers interested in ${nicheName}`,
-              durationSeconds: channel.duration_seconds || 35,
-              tone: channel.tone || 'Clear and engaging',
-              style: channel.content_kind || channel.style || 'Educational Explainer',
-              cta,
-              angle: angle || channel.content_brief || undefined,
-              sourceMaterial: trend
-                ? {
-                    title: trend.source_title,
-                    url: trend.source_url,
-                    publisher: trend.publisher,
-                    publishedAt: trend.published_at,
-                    summary: trend.summary,
-                    verified: Boolean(trend.verified),
-                  }
-                : null,
-            },
-            effectiveModel,
-            { freeTierOnly: Boolean(userSettings.free_tier_only) },
-          );
+        const created: Array<{
+          id: number;
+          title: string;
+          claims_count: number;
+          selection_score: number;
+          candidates_evaluated: number;
+          selection_reasons: string[];
+        }> = [];
+        const selectionReports: Array<{
+          chosen_title: string;
+          chosen_topic: string;
+          score: number;
+          candidates_evaluated: number;
+          reasons: string[];
+          rejected_candidates: Array<{ topic: string; title: string; score: number }>;
+        }> = [];
+
+        const usedInThisRun = new Set<string>(usedTopics.map((t) => t.toLowerCase()));
+        let trendCursor = 0;
+
+        for (let slotIdx = 0; slotIdx < allowCount; slotIdx++) {
+          type TrendItem = (typeof filteredTrends.accepted)[number];
+          const primaryTrend: TrendItem | null = filteredTrends.accepted[trendCursor] || null;
+          if (primaryTrend) trendCursor++;
+          const secondaryTrend: TrendItem | null = filteredTrends.accepted[trendCursor] || null;
+          if (secondaryTrend) trendCursor++;
+
+          const fallbackTopic = `${channel.content_kind || channel.style}: ${channel.content_brief || nicheName}`.slice(0, 280);
+          const candidateSpecs: Array<{
+            topic: string;
+            angle: string;
+            trend: TrendItem | null;
+            trendScore: number;
+          }> = [];
+
+          if (primaryTrend) {
+            const t1 = (primaryTrend.source_title || primaryTrend.topic).slice(0, 280);
+            usedInThisRun.add(t1.toLowerCase());
+            candidateSpecs.push({
+              topic: t1,
+              angle: angle || channel.content_brief || 'Clear practical breakdown with key term and real example',
+              trend: primaryTrend,
+              trendScore: primaryTrend.plan_score,
+            });
+            if (secondaryTrend) {
+              const t2 = (secondaryTrend.source_title || secondaryTrend.topic).slice(0, 280);
+              usedInThisRun.add(t2.toLowerCase());
+              candidateSpecs.push({
+                topic: t2,
+                angle: angle || channel.content_brief || 'Actionable walkthrough & real-world impact',
+                trend: secondaryTrend,
+                trendScore: secondaryTrend.plan_score,
+              });
+            } else {
+              // Same filtered verified trend evaluated under a second distinct framing angle to choose the sharpest script
+              candidateSpecs.push({
+                topic: t1,
+                angle: 'Common mistake vs smart workflow comparison with concrete real-world numbers',
+                trend: primaryTrend,
+                trendScore: primaryTrend.plan_score,
+              });
+            }
+          } else {
+            const topicA = usedInThisRun.has(fallbackTopic.toLowerCase())
+              ? `${channel.content_brief || nicheName} — practical workflow tip #${slotIdx + 1}`.slice(0, 280)
+              : fallbackTopic;
+            candidateSpecs.push({
+              topic: topicA,
+              angle: angle || channel.content_brief || 'Practical real-world breakdown with concrete example',
+              trend: null,
+              trendScore: 60,
+            });
+            candidateSpecs.push({
+              topic: `${channel.content_brief || nicheName} — essential tool breakdown`.slice(0, 280),
+              angle: 'Key term explained simply plus step-by-step example',
+              trend: null,
+              trendScore: 58,
+            });
+          }
+
+          const generatedCandidates: Array<{
+            draft: StructuredDraftOutput & { fallback_from?: string };
+            topic: string;
+            trend: TrendItem | null;
+            trendScore: number;
+            angle: string;
+          }> = [];
+
+          let firstErr: unknown = null;
+          for (const spec of candidateSpecs) {
+            try {
+              const draft = await generateDraftWithProviderFallback({
+                input: {
+                  platform: channel.platform,
+                  niche: nicheName,
+                  topic: spec.topic,
+                  language: channel.language,
+                  audience: channel.audience || `Viewers interested in ${nicheName}`,
+                  durationSeconds: channel.duration_seconds || 35,
+                  tone: channel.tone || 'Clear and engaging',
+                  style: channel.content_kind || channel.style || 'Educational Explainer',
+                  cta,
+                  angle: spec.angle,
+                  trainedSystemContext: trainedContext || undefined,
+                  sourceMaterial: spec.trend
+                    ? {
+                        title: spec.trend.source_title,
+                        url: spec.trend.source_url,
+                        publisher: spec.trend.publisher,
+                        publishedAt: spec.trend.published_at,
+                        summary: spec.trend.summary,
+                        verified: Boolean(spec.trend.verified),
+                      }
+                    : null,
+                },
+                primaryProvider: llmProviderName,
+                geminiModel: llmProviderName === 'gemini' ? effectiveModel : userSettings.gemini_model || config.geminiModel,
+                ollamaUrl: userSettings.ollama_url || config.ollamaUrl,
+                ollamaModel: effectiveOllamaModel,
+                modelOverride: effectiveModelOverride,
+                freeTierOnly: Boolean(userSettings.free_tier_only),
+              });
+              generatedCandidates.push({
+                draft,
+                topic: spec.topic,
+                trend: spec.trend,
+                trendScore: spec.trendScore,
+                angle: spec.angle,
+              });
+            } catch (candErr) {
+              if (!firstErr) firstErr = candErr;
+            }
+          }
+
+          if (generatedCandidates.length === 0) {
+            throw firstErr || new Error('Failed to generate candidate scripts for channel plan.');
+          }
+
+          const selection = selectBestScriptCandidate(generatedCandidates, {
+            niche: nicheName,
+            contentKind: channel.content_kind || channel.style,
+            contentBrief: channel.content_brief || '',
+            durationSeconds: channel.duration_seconds || 35,
+          });
+          const best = selection.winner;
+          const generated = best.draft;
 
           const ts = nowIso();
           const briefJson = JSON.stringify({
             content_kind: channel.content_kind || channel.style,
             audience: channel.audience,
             cta,
-            angle,
+            angle: best.angle,
             created_by_agent: true,
+            selection_score: selection.winnerScore.score,
+            selection_reasons: selection.winnerScore.reasons,
+            candidates_evaluated: generatedCandidates.length,
+            filtered_out_count: filteredTrends.rejected.length,
           });
           const autoPublishFlag = channel.automation_mode === 'auto' || Boolean(channel.agent_auto_approve) ? 1 : 0;
+          const presenterMode = (userSettings.presenter_mode || 'auto').slice(0, 30);
           const ins = db
             .prepare(
               `INSERT INTO content_projects (
                  owner_uid, channel_id, trend_id, title, hook, topic, language, duration_seconds, tone,
                  script, description, hashtags_json, scenes_json, claims_to_check_json, source_urls_json,
                  sourced_facts_json, creative_suggestions_json, provider_name, model_id,
-                 subtitle_style, include_narration, auto_render, auto_publish, production_brief_json, approval_status, status, created_at, updated_at
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, 'pending_review', 'draft', ?, ?)`,
+                 subtitle_style, include_narration, auto_render, auto_publish, training_profile_id, presenter_mode,
+                 production_brief_json, approval_status, status, created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?, ?, 'pending_review', 'draft', ?, ?)`,
             )
             .run(
               ownerUid,
               channel.id,
-              trend ? trend.id : null,
+              best.trend ? best.trend.id : null,
               generated.title,
               generated.hook,
-              baseTopic.slice(0, 280),
+              best.topic.slice(0, 280),
               channel.language,
               channel.duration_seconds || 35,
               channel.tone || 'Clear and engaging',
@@ -580,35 +1035,63 @@ function createAgentToolset(
               generated.model,
               channel.subtitle_style || 'Bold',
               autoPublishFlag,
+              trainingProfile?.id ?? null,
+              presenterMode,
               briefJson,
               ts,
               ts,
             );
           const id = Number(ins.lastInsertRowid);
           createdDraftIds.push(id);
-          created.push({ id, title: generated.title, claims_count: generated.claims_to_check.length });
+          created.push({
+            id,
+            title: generated.title,
+            claims_count: generated.claims_to_check.length,
+            selection_score: selection.winnerScore.score,
+            candidates_evaluated: generatedCandidates.length,
+            selection_reasons: selection.winnerScore.reasons,
+          });
+          selectionReports.push({
+            chosen_title: generated.title,
+            chosen_topic: best.topic,
+            score: selection.winnerScore.score,
+            candidates_evaluated: generatedCandidates.length,
+            reasons: selection.winnerScore.reasons,
+            rejected_candidates: selection.rejected.map((r) => ({ topic: r.topic, title: r.title, score: r.score })),
+          });
         }
 
-        actions.push(`Created ${created.length} video script(s) with synced voiceover & visuals`);
-        return { created_drafts: created };
+        actions.push(
+          `Filtered ${rawTrends.length} topic(s) (${filteredTrends.rejected.length} off-plan/used skipped) and selected ${created.length} best script(s)`,
+        );
+        return {
+          created_drafts: created,
+          skipped_by_plan: false,
+          plan_quota: getChannelPlanQuota(db, ownerUid, channel),
+          filtered_out_topics: filteredTrends.rejected.slice(0, 6),
+          best_script_selection: selectionReports,
+        };
       }
 
       case 'queue_voice_and_visual_renders': {
         const includeNarration = args.include_narration !== false;
+        const planQuota = getChannelPlanQuota(db, ownerUid, channel);
         const requestedIds = Array.isArray(args.content_ids)
           ? args.content_ids.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0)
           : [];
 
         const targetIds = requestedIds.length > 0
-          ? requestedIds
+          ? requestedIds.slice(0, planQuota.dailyLimit)
           : createdDraftIds.length > 0
-            ? createdDraftIds
+            ? createdDraftIds.slice(0, planQuota.dailyLimit)
             : (
                 db
                   .prepare(
-                    "SELECT id FROM content_projects WHERE channel_id = ? AND owner_uid = ? AND status = 'draft' AND rendered_path IS NULL ORDER BY created_at DESC LIMIT 3",
+                    `SELECT id FROM content_projects
+                     WHERE channel_id = ? AND owner_uid = ? AND status = 'draft' AND rendered_path IS NULL AND approval_status != 'rejected'
+                     ORDER BY created_at DESC LIMIT ?`,
                   )
-                  .all(channel.id, ownerUid) as Array<{ id: number }>
+                  .all(channel.id, ownerUid, planQuota.dailyLimit) as Array<{ id: number }>
               ).map((r) => r.id);
 
         const queuedIds: number[] = [];
@@ -618,6 +1101,11 @@ function createAgentToolset(
             .prepare("SELECT id, status FROM content_projects WHERE id = ? AND channel_id = ? AND owner_uid = ? AND status IN ('draft', 'failed')")
             .get(cid, channel.id, ownerUid) as { id: number; status: string } | undefined;
           if (!exists) continue;
+          const hasPendingRender = db
+            .prepare("SELECT id FROM publishing_jobs WHERE content_id = ? AND job_type = 'render' AND status IN ('pending', 'running') LIMIT 1")
+            .get(cid);
+          if (hasPendingRender) continue;
+
           const shouldAutoPub = channel.automation_mode === 'auto' || Boolean(channel.agent_auto_approve) ? 1 : 0;
           db.prepare(
             "UPDATE content_projects SET include_narration = ?, auto_render = 1, auto_publish = CASE WHEN ? = 1 THEN 1 ELSE auto_publish END, subtitle_style = ?, status = 'rendering', updated_at = ? WHERE id = ? AND owner_uid = ?",
@@ -890,6 +1378,37 @@ function createAgentToolset(
         };
       }
 
+      case 'pause_or_resume_automation': {
+        const action = args.action === 'resume' ? 'resume' : 'pause';
+        const scope = args.scope === 'all_channels' ? 'all_channels' : 'channel';
+        const cancelActiveJobs = args.cancel_active_jobs !== false;
+        const result = pauseOrResumeAutomation(db, ownerUid, channel.id, {
+          action,
+          scope,
+          cancelActiveJobs,
+        });
+
+        if (action === 'pause') {
+          channel.agent_enabled = 0;
+          channel.automation_mode = 'manual';
+          if (scope === 'all_channels') {
+            userSettings.automation_enabled = 0;
+          }
+          actions.push(
+            `Paused ${scope === 'all_channels' ? 'all channel automation' : `"${channel.name}" automation`} and canceled ${result.canceled_jobs} queued/active job(s)`,
+          );
+        } else {
+          channel.agent_enabled = 1;
+          channel.automation_mode = 'auto';
+          userSettings.automation_enabled = 1;
+          actions.push(
+            `Resumed Auto-Pilot for ${scope === 'all_channels' ? 'all active channels' : `"${channel.name}"`}`,
+          );
+        }
+
+        return result;
+      }
+
       default:
         return { error: `Unknown tool "${name}"` };
     }
@@ -968,118 +1487,159 @@ export async function runChannelAutomationAgent(
   const steps: AgentStepRecord[] = [];
   const { executeTool, actions } = createAgentToolset(db, ownerUid, channel, userSettings, {
     allowAutoApproveOverride: params.allowAutoApprove,
+    triggerType,
   });
 
+  const activeTraining = resolveEffectiveTrainingProfile(db, ownerUid, {
+    channelId: channel.id,
+    explicitProfileId: channel.training_profile_id,
+  });
+  const trainedBlock = buildTrainedPromptBlock(activeTraining);
+  const initialPlanStatus = getChannelPlanQuota(db, ownerUid, channel);
+
   const systemInstruction = [
-    'You are an autonomous AI Channel Growth & Production Manager running on Free Tier.',
+    'You are an autonomous AI Channel Growth & Production Manager running strictly by the channel plan on Free Tier.',
+    `STRICT PLAN QUOTA: Channel allows ${initialPlanStatus.dailyLimit} video(s)/day. Current active pipeline: ${initialPlanStatus.activeInPipeline}, created today: ${initialPlanStatus.createdToday}, open slots right now: ${initialPlanStatus.openSlots}.`,
     'Follow user goals carefully using the available channel tools:',
-    '1. First call audit_channel_state and fetch_live_analytics if relevant to inspect the channel setup, OAuth state, queue, and performance.',
-    '2. If fresh ideas are needed, call research_niche_trends.',
-    '3. Only if beneficial for the goal, refine channel defaults via optimize_channel_strategy.',
-    '4. Call create_viral_video_drafts (1-2 drafts) and then ALWAYS call queue_voice_and_visual_renders with include_narration=true so voiceover + relatable scene images are rendered automatically.',
-    '5. Call approve_verified_drafts / schedule_ready_uploads / publish_or_schedule_by_analytics when requested or permitted by channel policy.',
+    '1. First call audit_channel_state (and fetch_live_analytics if OAuth is connected) to inspect plan_quota, OAuth state, queue, and performance.',
+    '2. CRITICAL PLAN RULE: NEVER create unnecessary or duplicate videos. If plan_quota.open_slots == 0, DO NOT call create_viral_video_drafts — only process any unrendered drafts, approvals, or eligible scheduled uploads.',
+    '3. When plan_quota.open_slots > 0: call research_niche_trends if fresh on-plan ideas are needed, then call create_viral_video_drafts with count <= plan_quota.open_slots (which automatically filters off-plan/duplicate topics, compares candidate scripts, and saves ONLY the #1 best script), then call queue_voice_and_visual_renders with include_narration=true.',
+    '4. Call approve_verified_drafts / schedule_ready_uploads when requested or permitted by channel policy (skip live upload scheduling if OAuth is disconnected or Simulation Mode is ON).',
+    '5. Call pause_or_resume_automation if asked to pause/stop/resume ongoing or future video automation.',
     'Never fabricate stats or claim uploads ran if Simulation Mode is active. Finish with a crisp 2-4 sentence summary of real actions taken.',
-  ].join('\n');
+    trainedBlock ? `\n${trainedBlock}` : '',
+  ].filter(Boolean).join('\n');
 
   try {
     let finalSummary = '';
+    let finalProvider: 'gemini' | 'ollama' = providerName;
+    let finalModel = modelId;
 
-    if (providerName === 'gemini') {
+    const runGeminiAutomationWithFallback = async (preferredModel: string): Promise<{ text: string; model: string }> => {
       const ai = new GoogleGenAI({
         apiKey: config.geminiApiKey,
         httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
       });
+      const candidateModels = buildGeminiFallbackChain(preferredModel, Boolean(userSettings.free_tier_only));
+      if (!candidateModels.includes(preferredModel) && (!userSettings.free_tier_only || !isPaidOnlyGeminiModel(preferredModel))) {
+        candidateModels.unshift(preferredModel);
+      }
 
-      const isHydrogen = modelId.toLowerCase().includes('gemini-4-hydrogen');
-      const contents: Content[] = [
-        {
-          role: 'user',
-          parts: [
-            {
-              text: `Channel ID: ${channel.id} ("${channel.name}", ${channel.platform}).\nCreator Goal: ${goal}\nExecute the required tool calls step-by-step and summarize the completed actions.`,
-            },
-          ],
-        },
-      ];
-
-      let useMixedTools = isHydrogen;
-      for (let turn = 0; turn < 6; turn++) {
-        let response;
-        try {
-          response = await ai.models.generateContent({
-            model: modelId,
-            contents,
-            config: {
-              systemInstruction,
-              tools: useMixedTools
-                ? [{ googleSearch: {} }, { functionDeclarations: CHANNEL_AGENT_DECLARATIONS }]
-                : [{ functionDeclarations: CHANNEL_AGENT_DECLARATIONS }],
-              ...(isHydrogen
-                ? {
-                    thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
-                    ...(useMixedTools ? { toolConfig: { includeServerSideToolInvocations: true } } : {}),
-                  }
-                : {}),
-            },
-          });
-        } catch (firstErr) {
-          if (useMixedTools) {
-            useMixedTools = false;
-            response = await ai.models.generateContent({
-              model: modelId,
-              contents,
-              config: {
-                systemInstruction,
-                tools: [{ functionDeclarations: CHANNEL_AGENT_DECLARATIONS }],
-                ...(isHydrogen ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } } : {}),
+      let lastErr: unknown = null;
+      let hasMutatedInGemini = false;
+      for (const candidateModel of candidateModels) {
+        const isHydrogen = candidateModel.toLowerCase().includes('gemini-4-hydrogen');
+        const contents: Content[] = [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: `Channel ID: ${channel.id} ("${channel.name}", ${channel.platform}).\nCreator Goal: ${goal}\nExecute the required tool calls step-by-step and summarize the completed actions.`,
               },
-            });
-          } else {
-            throw firstErr;
+            ],
+          },
+        ];
+
+        let useMixedTools = isHydrogen && triggerType !== 'autonomous';
+        let mutatedInAttempt = false;
+        try {
+          for (let turn = 0; turn < 6; turn++) {
+            let response;
+            try {
+              response = await ai.models.generateContent({
+                model: candidateModel,
+                contents,
+                config: {
+                  systemInstruction,
+                  tools: useMixedTools
+                    ? [{ googleSearch: {} }, { functionDeclarations: CHANNEL_AGENT_DECLARATIONS }]
+                    : [{ functionDeclarations: CHANNEL_AGENT_DECLARATIONS }],
+                  ...(isHydrogen
+                    ? {
+                        thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
+                        ...(useMixedTools ? { toolConfig: { includeServerSideToolInvocations: true } } : {}),
+                      }
+                    : {}),
+                },
+              });
+            } catch (firstErr) {
+              if (useMixedTools) {
+                useMixedTools = false;
+                response = await ai.models.generateContent({
+                  model: candidateModel,
+                  contents,
+                  config: {
+                    systemInstruction,
+                    tools: [{ functionDeclarations: CHANNEL_AGENT_DECLARATIONS }],
+                    ...(isHydrogen ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } } : {}),
+                  },
+                });
+              } else {
+                throw firstErr;
+              }
+            }
+
+            const candidateContent = response.candidates?.[0]?.content;
+            if (candidateContent) {
+              contents.push(candidateContent);
+            }
+
+            const fnCalls = response.functionCalls;
+            if (!fnCalls || fnCalls.length === 0) {
+              return {
+                text: (response.text || '').trim() || `Completed channel automation run (${actions.length} action(s)).`,
+                model: candidateModel,
+              };
+            }
+
+            const functionResponseParts = [];
+            for (const call of fnCalls) {
+              const toolName = String(call.name || '');
+              const toolArgs = (call.args || {}) as Record<string, unknown>;
+              const toolResult = await executeTool(toolName, toolArgs);
+              if (MUTATING_AGENT_TOOLS.has(toolName)) {
+                mutatedInAttempt = true;
+                hasMutatedInGemini = true;
+              }
+              steps.push({
+                step: steps.length + 1,
+                tool: toolName,
+                args: toolArgs,
+                resultSummary: JSON.stringify(toolResult).slice(0, 320),
+                at: nowIso(),
+              });
+              functionResponseParts.push({
+                functionResponse: {
+                  ...(call.id ? { id: call.id } : {}),
+                  name: toolName,
+                  response: { output: toolResult },
+                },
+              });
+            }
+            contents.push({ role: 'user', parts: functionResponseParts });
+          }
+          return {
+            text: `AI Agent finished ${steps.length} step(s): ${actions.join('; ') || 'audited channel'}.`,
+            model: candidateModel,
+          };
+        } catch (err) {
+          lastErr = err;
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/401|403|API_KEY_INVALID|invalid api key/i.test(msg)) {
+            throw err;
+          }
+          if (mutatedInAttempt || hasMutatedInGemini) {
+            throw Object.assign(err instanceof Error ? err : new Error(msg), { mutatedBeforeFailure: true });
           }
         }
-
-        const candidateContent = response.candidates?.[0]?.content;
-        if (candidateContent) {
-          contents.push(candidateContent);
-        }
-
-        const fnCalls = response.functionCalls;
-        if (!fnCalls || fnCalls.length === 0) {
-          finalSummary = (response.text || '').trim() || `Completed channel automation run (${actions.length} action(s)).`;
-          break;
-        }
-
-        const functionResponseParts = [];
-        for (const call of fnCalls) {
-          const toolName = String(call.name || '');
-          const toolArgs = (call.args || {}) as Record<string, unknown>;
-          const toolResult = await executeTool(toolName, toolArgs);
-          steps.push({
-            step: steps.length + 1,
-            tool: toolName,
-            args: toolArgs,
-            resultSummary: JSON.stringify(toolResult).slice(0, 320),
-            at: nowIso(),
-          });
-          functionResponseParts.push({
-            functionResponse: {
-              ...(call.id ? { id: call.id } : {}),
-              name: toolName,
-              response: { output: toolResult },
-            },
-          });
-        }
-        contents.push({ role: 'user', parts: functionResponseParts });
       }
-      if (!finalSummary) {
-        finalSummary = `AI Agent finished ${steps.length} step(s): ${actions.join('; ') || 'audited channel'}.`;
-      }
-    } else {
-      const ollamaUrl = validateOllamaUrl(userSettings.ollama_url || config.ollamaUrl);
+      throw lastErr || new Error('Gemini channel agent models failed.');
+    };
+
+    const runOllamaAutomation = async (ollamaBaseUrl: string, ollamaModelId: string): Promise<{ text: string; model: string }> => {
       const auditResult = await executeTool('audit_channel_state', {});
       steps.push({
-        step: 1,
+        step: steps.length + 1,
         tool: 'audit_channel_state',
         args: {},
         resultSummary: JSON.stringify(auditResult).slice(0, 320),
@@ -1090,14 +1650,14 @@ export async function runChannelAutomationAgent(
         systemInstruction,
         `Channel Snapshot: ${JSON.stringify(auditResult)}`,
         `Creator Goal: ${goal}`,
-        'Respond ONLY with JSON object: { "summary": string, "actions": Array<{ "tool": "fetch_live_analytics"|"research_niche_trends"|"optimize_channel_strategy"|"create_viral_video_drafts"|"queue_voice_and_visual_renders"|"approve_verified_drafts"|"schedule_ready_uploads"|"publish_or_schedule_by_analytics", "args": object }> }',
+        'Respond ONLY with JSON object: { "summary": string, "actions": Array<{ "tool": "fetch_live_analytics"|"research_niche_trends"|"optimize_channel_strategy"|"create_viral_video_drafts"|"queue_voice_and_visual_renders"|"approve_verified_drafts"|"schedule_ready_uploads"|"publish_or_schedule_by_analytics"|"pause_or_resume_automation", "args": object }> }',
       ].join('\n\n');
 
-      const ollama = new OllamaProvider(ollamaUrl, modelId);
+      const ollama = new OllamaProvider(ollamaBaseUrl, ollamaModelId);
       const { data: plan, model: usedModel } = await ollama.generateJson(
         'Respond only with a valid JSON action plan.',
         plannerPrompt,
-        modelId,
+        ollamaModelId,
       );
 
       const plannedActions = Array.isArray(plan.actions)
@@ -1114,19 +1674,67 @@ export async function runChannelAutomationAgent(
           at: nowIso(),
         });
       }
-      finalSummary = String(plan.summary || `Completed ${steps.length} channel automation steps via ${usedModel}.`).slice(0, 1200);
+      return {
+        text: String(plan.summary || `Completed ${steps.length} channel automation steps via ${usedModel}.`).slice(0, 1200),
+        model: usedModel,
+      };
+    };
+
+    const hasStepsMutated = () => steps.some((s) => MUTATING_AGENT_TOOLS.has(s.tool));
+
+    if (providerName === 'gemini') {
+      try {
+        const res = await runGeminiAutomationWithFallback(modelId);
+        finalSummary = res.text;
+        finalProvider = 'gemini';
+        finalModel = res.model;
+      } catch (gemErr) {
+        if (hasStepsMutated() || (gemErr as { mutatedBeforeFailure?: boolean })?.mutatedBeforeFailure) {
+          throw gemErr;
+        }
+        const fallbackOllamaUrl = (userSettings.ollama_url || config.ollamaUrl || '').trim();
+        const fallbackOllamaModel = (userSettings.ollama_model || config.ollamaModel || 'llama3.2').trim();
+        if (!fallbackOllamaUrl || !fallbackOllamaModel) throw gemErr;
+        const res = await runOllamaAutomation(validateOllamaUrl(fallbackOllamaUrl), fallbackOllamaModel);
+        finalSummary = res.text;
+        finalProvider = 'ollama';
+        finalModel = res.model;
+      }
+    } else {
+      const ollamaUrl = validateOllamaUrl(userSettings.ollama_url || config.ollamaUrl);
+      try {
+        const res = await runOllamaAutomation(ollamaUrl, modelId);
+        finalSummary = res.text;
+        finalProvider = 'ollama';
+        finalModel = res.model;
+      } catch (ollamaErr) {
+        if (hasStepsMutated()) {
+          throw ollamaErr;
+        }
+        if (!config.geminiApiKey) throw ollamaErr;
+        const fallbackGeminiModel = (userSettings.gemini_model || config.geminiAgentModel || 'gemini-4-hydrogen').trim();
+        const res = await runGeminiAutomationWithFallback(fallbackGeminiModel);
+        finalSummary = res.text;
+        finalProvider = 'gemini';
+        finalModel = res.model;
+      }
     }
 
     // Deterministic independent follow-through:
-    // Ensures created or leftover drafts actually render, auto-approve (when permitted), and schedule without getting stuck.
+    // Strictly obeys channel plan quota (never creates extra videos past openSlots) while rendering/approving/scheduling existing work.
+    const followPlanQuota = getChannelPlanQuota(db, ownerUid, channel);
     const unrenderedIds = (
       db
         .prepare(
-          `SELECT id FROM content_projects
-           WHERE owner_uid = ? AND channel_id = ? AND status = 'draft' AND rendered_path IS NULL AND approval_status != 'rejected'
-           ORDER BY created_at DESC LIMIT 3`,
+          `SELECT cp.id FROM content_projects cp
+           WHERE cp.owner_uid = ? AND cp.channel_id = ? AND cp.status = 'draft' AND cp.rendered_path IS NULL AND cp.approval_status != 'rejected'
+             AND NOT EXISTS (
+               SELECT 1 FROM publishing_jobs pj
+               WHERE pj.content_id = cp.id AND pj.job_type = 'render' AND pj.status IN ('pending', 'running')
+             )
+           ORDER BY cp.created_at DESC LIMIT ?`,
         )
-        .all(ownerUid, channel.id) as Array<{ id: number }>
+        .all(ownerUid, channel.id, followPlanQuota.dailyLimit) as Array<{ id: number }>
     ).map((r) => r.id);
 
     if (unrenderedIds.length > 0) {
@@ -1144,33 +1752,20 @@ export async function runChannelAutomationAgent(
     }
 
     if (triggerType === 'autonomous') {
-      const pipelineActive = (
-        db
-          .prepare(
-            "SELECT COUNT(*) as c FROM content_projects WHERE channel_id = ? AND owner_uid = ? AND status IN ('draft', 'rendering', 'ready') AND approval_status != 'rejected'",
-          )
-          .get(channel.id, ownerUid) as { c: number }
-      ).c;
+      const postQuota = getChannelPlanQuota(db, ownerUid, channel);
 
-      if (pipelineActive < 3 && !steps.some((s) => s.tool === 'create_viral_video_drafts')) {
-        const trendCount = (
-          db
-            .prepare("SELECT COUNT(*) as c FROM trends WHERE owner_uid = ? AND niche_id = ? AND review_status != 'rejected'")
-            .get(ownerUid, channel.niche_id) as { c: number }
-        ).c;
-        if (trendCount < 2) {
-          try {
-            const trRes = await executeTool('research_niche_trends', { auto_approve_verified: true });
-            steps.push({
-              step: steps.length + 1,
-              tool: 'research_niche_trends',
-              args: { auto_approve_verified: true },
-              resultSummary: JSON.stringify(trRes).slice(0, 320),
-              at: nowIso(),
-            });
-          } catch {
-            // proceed with topic prompt if external RSS is temporarily unreachable
-          }
+      if (postQuota.openSlots > 0 && !steps.some((s) => s.tool === 'create_viral_video_drafts')) {
+        try {
+          const trRes = await executeTool('research_niche_trends', { auto_approve_verified: true });
+          steps.push({
+            step: steps.length + 1,
+            tool: 'research_niche_trends',
+            args: { auto_approve_verified: true },
+            resultSummary: JSON.stringify(trRes).slice(0, 320),
+            at: nowIso(),
+          });
+        } catch {
+          // proceed with filtered brief topics if external RSS is temporarily unreachable
         }
         const draftRes = await executeTool('create_viral_video_drafts', { count: 1 });
         steps.push({
@@ -1180,14 +1775,22 @@ export async function runChannelAutomationAgent(
           resultSummary: JSON.stringify(draftRes).slice(0, 320),
           at: nowIso(),
         });
-        const queueRes = await executeTool('queue_voice_and_visual_renders', { include_narration: true });
-        steps.push({
-          step: steps.length + 1,
-          tool: 'queue_voice_and_visual_renders',
-          args: { include_narration: true },
-          resultSummary: JSON.stringify(queueRes).slice(0, 320),
-          at: nowIso(),
-        });
+        const createdIds = Array.isArray(draftRes.created_drafts)
+          ? (draftRes.created_drafts as Array<{ id: number }>).map((d) => d.id)
+          : [];
+        if (createdIds.length > 0) {
+          const queueRes = await executeTool('queue_voice_and_visual_renders', {
+            content_ids: createdIds,
+            include_narration: true,
+          });
+          steps.push({
+            step: steps.length + 1,
+            tool: 'queue_voice_and_visual_renders',
+            args: { content_ids: createdIds, include_narration: true },
+            resultSummary: JSON.stringify(queueRes).slice(0, 320),
+            at: nowIso(),
+          });
+        }
       }
 
       const allowAutoApprove = Boolean(channel.agent_auto_approve || params.allowAutoApprove || channel.automation_mode === 'auto');
@@ -1211,7 +1814,11 @@ export async function runChannelAutomationAgent(
         }
       }
 
+      const oauthRow = db
+        .prepare('SELECT connected FROM platform_accounts WHERE channel_id = ? AND owner_uid = ?')
+        .get(channel.id, ownerUid) as { connected: number } | undefined;
       if (
+        Boolean(oauthRow?.connected) &&
         Boolean(userSettings.automation_enabled) &&
         !Boolean(userSettings.simulation_mode) &&
         (channel.automation_mode === 'auto' || Boolean(channel.agent_auto_approve))
@@ -1225,7 +1832,7 @@ export async function runChannelAutomationAgent(
                  AND (? != 'instagram' OR cp.staged_video_url IS NOT NULL OR ? = 's3')
                  AND NOT EXISTS (
                    SELECT 1 FROM publishing_jobs pj
-                   WHERE pj.content_id = cp.id AND pj.job_type LIKE 'publish_%' AND pj.status IN ('pending', 'running', 'scheduled', 'published')
+                   WHERE pj.content_id = cp.id AND pj.job_type LIKE 'publish_%' AND pj.status IN ('pending', 'running', 'scheduled', 'published', 'failed')
                  )`,
             )
             .get(ownerUid, channel.id, channel.platform, config.mediaStorageProvider) as { c: number }
@@ -1254,17 +1861,17 @@ export async function runChannelAutomationAgent(
     );
     db.prepare(
       `UPDATE agent_runs
-       SET status = 'completed', summary = ?, steps_json = ?, actions_json = ?, completed_at = ?
+       SET status = 'completed', provider = ?, model = ?, summary = ?, steps_json = ?, actions_json = ?, completed_at = ?
        WHERE id = ?`,
-    ).run(finalSummary.slice(0, 2000), JSON.stringify(steps), JSON.stringify(actions), doneAt, runId);
+    ).run(finalProvider, finalModel, finalSummary.slice(0, 2000), JSON.stringify(steps), JSON.stringify(actions), doneAt, runId);
 
-    addOwnerLog(db, ownerUid, 'ai-agent', `Agent run #${runId} completed for "${channel.name}": ${finalSummary.slice(0, 220)}`, channel.id);
+    addOwnerLog(db, ownerUid, 'ai-agent', `Agent run #${runId} completed (${finalProvider}:${finalModel}) for "${channel.name}": ${finalSummary.slice(0, 220)}`, channel.id);
 
     return {
       run_id: runId,
       channel_id: channel.id,
-      provider: providerName,
-      model: modelId,
+      provider: finalProvider,
+      model: finalModel,
       status: 'completed',
       summary: finalSummary,
       steps,
@@ -1347,6 +1954,8 @@ export async function converseWithChannelAgent(
   const { executeTool, actions, getLatestAnalyticsSnapshot } = createAgentToolset(db, ownerUid, channel, userSettings, {
     allowAutoApproveOverride: params.allowAutoApprove ?? Boolean(channel.agent_auto_approve),
     allowLivePublish: Boolean(params.allowLivePublish),
+    allowPlanOverride: true,
+    triggerType: 'manual',
     fetchFn: params.fetchFn,
   });
 
@@ -1360,127 +1969,166 @@ export async function converseWithChannelAgent(
     at: nowIso(),
   });
 
+  const activeTraining = resolveEffectiveTrainingProfile(db, ownerUid, {
+    channelId: channel.id,
+    explicitProfileId: channel.training_profile_id,
+  });
+  const trainedBlock = buildTrainedPromptBlock(activeTraining);
+
   const systemInstruction = [
     `You are "${channel.name}"'s live AI Channel Manager. Talk warmly, clearly, and concisely in plain everyday English (like a smart creative partner, never robotic or jargon-heavy).`,
     `Active channel: "${channel.name}" (${channel.platform}), language: ${channel.language}, duration: ${channel.duration_seconds}s, daily limit: ${channel.posts_per_day}/day, publish window: ${channel.publish_window_start}–${channel.publish_window_end}.`,
     `Safety flags: simulation_mode=${Boolean(userSettings.simulation_mode)}, allow_live_publish_now=${Boolean(params.allowLivePublish)}, channel_auto_approve=${Boolean(channel.agent_auto_approve)}.`,
-    'When the creator gives you a command (e.g. "check analytics", "make 2 videos about AI", "publish my ready video based on analytics", "change tone to funny"):',
+    'When the creator gives you a command (e.g. "check analytics", "make 2 videos about AI", "publish my ready video based on analytics", "pause all creation", "change tone to funny"):',
     '- Actually execute the matching tool(s) right away rather than only talking about them.',
+    '- When asked to pause, stop, or resume ongoing/future creation or automation, call pause_or_resume_automation.',
     '- When asked to publish or optimize by analytics, call fetch_live_analytics and publish_or_schedule_by_analytics.',
     '- Never pretend a video was uploaded if Simulation Mode is ON or OAuth is disconnected — explain honestly in 1 clear sentence what happened and what button/setting to toggle next.',
     '- Keep replies natural, 2–4 short sentences, easy to listen to aloud when Voice Reply is enabled.',
-  ].join('\n');
+    trainedBlock ? `\n${trainedBlock}` : '',
+  ].filter(Boolean).join('\n');
 
   let replyText = '';
+  let finalChatProvider: 'gemini' | 'ollama' = providerName;
+  let finalChatModel = modelId;
 
-  if (providerName === 'gemini') {
+  const runGeminiChatWithFallback = async (preferredModel: string): Promise<{ text: string; model: string }> => {
     const ai = new GoogleGenAI({
       apiKey: config.geminiApiKey,
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
     });
-    const isHydrogen = modelId.toLowerCase().includes('gemini-4-hydrogen');
+    const candidateModels = buildGeminiFallbackChain(preferredModel, Boolean(userSettings.free_tier_only));
+    if (!candidateModels.includes(preferredModel) && (!userSettings.free_tier_only || !isPaidOnlyGeminiModel(preferredModel))) {
+      candidateModels.unshift(preferredModel);
+    }
 
-    const contents: Content[] = [];
-    for (const m of priorRows) {
+    let lastErr: unknown = null;
+    let hasMutatedInGemini = false;
+    for (const candidateModel of candidateModels) {
+      const isHydrogen = candidateModel.toLowerCase().includes('gemini-4-hydrogen');
+      const contents: Content[] = [];
+      for (const m of priorRows) {
+        contents.push({
+          role: m.role === 'user' ? 'user' : 'model',
+          parts: [{ text: m.text }],
+        });
+      }
       contents.push({
-        role: m.role === 'user' ? 'user' : 'model',
-        parts: [{ text: m.text }],
+        role: 'user',
+        parts: [
+          {
+            text: `Live channel state: ${JSON.stringify(snapshot)}\n\nCreator message: ${cleanMessage}`,
+          },
+        ],
       });
-    }
-    contents.push({
-      role: 'user',
-      parts: [
-        {
-          text: `Live channel state: ${JSON.stringify(snapshot)}\n\nCreator message: ${cleanMessage}`,
-        },
-      ],
-    });
 
-    let useMixedTools = isHydrogen;
-    for (let turn = 0; turn < 6; turn++) {
-      let response;
+      let useMixedTools = isHydrogen;
+      let mutatedInAttempt = false;
       try {
-        response = await ai.models.generateContent({
-          model: modelId,
-          contents,
-          config: {
-            systemInstruction,
-            tools: useMixedTools
-              ? [{ googleSearch: {} }, { functionDeclarations: CHANNEL_AGENT_DECLARATIONS }]
-              : [{ functionDeclarations: CHANNEL_AGENT_DECLARATIONS }],
-            ...(isHydrogen
-              ? {
-                  thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
-                  ...(useMixedTools ? { toolConfig: { includeServerSideToolInvocations: true } } : {}),
-                }
-              : {}),
-          },
-        });
-      } catch (firstErr) {
-        if (useMixedTools) {
-          useMixedTools = false;
-          response = await ai.models.generateContent({
-            model: modelId,
-            contents,
-            config: {
-              systemInstruction,
-              tools: [{ functionDeclarations: CHANNEL_AGENT_DECLARATIONS }],
-              ...(isHydrogen ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } } : {}),
-            },
-          });
-        } else {
-          throw firstErr;
+        for (let turn = 0; turn < 6; turn++) {
+          let response;
+          try {
+            response = await ai.models.generateContent({
+              model: candidateModel,
+              contents,
+              config: {
+                systemInstruction,
+                tools: useMixedTools
+                  ? [{ googleSearch: {} }, { functionDeclarations: CHANNEL_AGENT_DECLARATIONS }]
+                  : [{ functionDeclarations: CHANNEL_AGENT_DECLARATIONS }],
+                ...(isHydrogen
+                  ? {
+                      thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
+                      ...(useMixedTools ? { toolConfig: { includeServerSideToolInvocations: true } } : {}),
+                    }
+                  : {}),
+              },
+            });
+          } catch (firstErr) {
+            if (useMixedTools) {
+              useMixedTools = false;
+              response = await ai.models.generateContent({
+                model: candidateModel,
+                contents,
+                config: {
+                  systemInstruction,
+                  tools: [{ functionDeclarations: CHANNEL_AGENT_DECLARATIONS }],
+                  ...(isHydrogen ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } } : {}),
+                },
+              });
+            } else {
+              throw firstErr;
+            }
+          }
+
+          const candidateContent = response.candidates?.[0]?.content;
+          if (candidateContent) {
+            contents.push(candidateContent);
+          }
+
+          const fnCalls = response.functionCalls;
+          if (!fnCalls || fnCalls.length === 0) {
+            return {
+              text: (response.text || '').trim() || `Done! ${actions.slice(1).join('. ') || 'I checked your channel and everything is up to date.'}`,
+              model: candidateModel,
+            };
+          }
+
+          const functionResponseParts = [];
+          for (const call of fnCalls) {
+            const toolName = String(call.name || '');
+            if (toolName === 'audit_channel_state') {
+              functionResponseParts.push({
+                functionResponse: {
+                  ...(call.id ? { id: call.id } : {}),
+                  name: toolName,
+                  response: { output: snapshot },
+                },
+              });
+              continue;
+            }
+            const toolArgs = (call.args || {}) as Record<string, unknown>;
+            const toolResult = await executeTool(toolName, toolArgs);
+            if (MUTATING_AGENT_TOOLS.has(toolName)) {
+              mutatedInAttempt = true;
+              hasMutatedInGemini = true;
+            }
+            steps.push({
+              step: steps.length + 1,
+              tool: toolName,
+              args: toolArgs,
+              resultSummary: JSON.stringify(toolResult).slice(0, 320),
+              at: nowIso(),
+            });
+            functionResponseParts.push({
+              functionResponse: {
+                ...(call.id ? { id: call.id } : {}),
+                name: toolName,
+                response: { output: toolResult },
+              },
+            });
+          }
+          contents.push({ role: 'user', parts: functionResponseParts });
+        }
+        return {
+          text: `Done! ${actions.slice(1).join('. ') || 'I checked your channel and everything is up to date.'}`,
+          model: candidateModel,
+        };
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/401|403|API_KEY_INVALID|invalid api key/i.test(msg)) {
+          throw err;
+        }
+        if (mutatedInAttempt || hasMutatedInGemini) {
+          throw Object.assign(err instanceof Error ? err : new Error(msg), { mutatedBeforeFailure: true });
         }
       }
-
-      const candidateContent = response.candidates?.[0]?.content;
-      if (candidateContent) {
-        contents.push(candidateContent);
-      }
-
-      const fnCalls = response.functionCalls;
-      if (!fnCalls || fnCalls.length === 0) {
-        replyText = (response.text || '').trim();
-        break;
-      }
-
-      const functionResponseParts = [];
-      for (const call of fnCalls) {
-        const toolName = String(call.name || '');
-        if (toolName === 'audit_channel_state') {
-          functionResponseParts.push({
-            functionResponse: {
-              ...(call.id ? { id: call.id } : {}),
-              name: toolName,
-              response: { output: snapshot },
-            },
-          });
-          continue;
-        }
-        const toolArgs = (call.args || {}) as Record<string, unknown>;
-        const toolResult = await executeTool(toolName, toolArgs);
-        steps.push({
-          step: steps.length + 1,
-          tool: toolName,
-          args: toolArgs,
-          resultSummary: JSON.stringify(toolResult).slice(0, 320),
-          at: nowIso(),
-        });
-        functionResponseParts.push({
-          functionResponse: {
-            ...(call.id ? { id: call.id } : {}),
-            name: toolName,
-            response: { output: toolResult },
-          },
-        });
-      }
-      contents.push({ role: 'user', parts: functionResponseParts });
     }
-    if (!replyText) {
-      replyText = `Done! ${actions.slice(1).join('. ') || 'I checked your channel and everything is up to date.'}`;
-    }
-  } else {
-    const ollamaUrl = validateOllamaUrl(userSettings.ollama_url || config.ollamaUrl);
+    throw lastErr || new Error('Gemini live chat failed across available free-tier models.');
+  };
+
+  const runOllamaChat = async (ollamaBaseUrl: string, ollamaModelId: string): Promise<{ text: string; model: string }> => {
     const historyTranscript = priorRows
       .map((m) => `${m.role === 'user' ? 'Creator' : 'Manager'}: ${m.text}`)
       .join('\n');
@@ -1490,16 +2138,16 @@ export async function converseWithChannelAgent(
       historyTranscript ? `Recent conversation:\n${historyTranscript}` : '',
       `Live Channel State:\n${JSON.stringify(snapshot)}`,
       `Creator just said: "${cleanMessage}"`,
-      'Respond ONLY with a JSON object: { "reply": string (clear friendly human reply), "actions": Array<{ "tool": "fetch_live_analytics"|"research_niche_trends"|"optimize_channel_strategy"|"create_viral_video_drafts"|"queue_voice_and_visual_renders"|"approve_verified_drafts"|"schedule_ready_uploads"|"publish_or_schedule_by_analytics", "args": object }> }',
+      'Respond ONLY with a JSON object: { "reply": string (clear friendly human reply), "actions": Array<{ "tool": "fetch_live_analytics"|"research_niche_trends"|"optimize_channel_strategy"|"create_viral_video_drafts"|"queue_voice_and_visual_renders"|"approve_verified_drafts"|"schedule_ready_uploads"|"publish_or_schedule_by_analytics"|"pause_or_resume_automation", "args": object }> }',
     ]
       .filter(Boolean)
       .join('\n\n');
 
-    const ollama = new OllamaProvider(ollamaUrl, modelId);
-    const { data: parsed } = await ollama.generateJson(
+    const ollama = new OllamaProvider(ollamaBaseUrl, ollamaModelId);
+    const { data: parsed, model: usedModel } = await ollama.generateJson(
       'Respond only with a valid JSON object containing reply and actions.',
       plannerPrompt,
-      modelId,
+      ollamaModelId,
     );
 
     const planned = Array.isArray(parsed.actions)
@@ -1516,7 +2164,50 @@ export async function converseWithChannelAgent(
         at: nowIso(),
       });
     }
-    replyText = String(parsed.reply || '').trim() || `Done! ${actions.slice(1).join('. ') || 'Channel checked.'}`;
+    return {
+      text: String(parsed.reply || '').trim() || `Done! ${actions.slice(1).join('. ') || 'Channel checked.'}`,
+      model: usedModel,
+    };
+  };
+
+  const hasChatMutated = () => steps.some((s) => MUTATING_AGENT_TOOLS.has(s.tool));
+
+  if (providerName === 'gemini') {
+    try {
+      const res = await runGeminiChatWithFallback(modelId);
+      replyText = res.text;
+      finalChatProvider = 'gemini';
+      finalChatModel = res.model;
+    } catch (gemErr) {
+      if (hasChatMutated() || (gemErr as { mutatedBeforeFailure?: boolean })?.mutatedBeforeFailure) {
+        throw gemErr;
+      }
+      const fallbackOllamaUrl = (userSettings.ollama_url || config.ollamaUrl || '').trim();
+      const fallbackOllamaModel = (userSettings.ollama_model || config.ollamaModel || 'llama3.2').trim();
+      if (!fallbackOllamaUrl || !fallbackOllamaModel) throw gemErr;
+      const res = await runOllamaChat(validateOllamaUrl(fallbackOllamaUrl), fallbackOllamaModel);
+      replyText = res.text;
+      finalChatProvider = 'ollama';
+      finalChatModel = res.model;
+    }
+  } else {
+    const ollamaUrl = validateOllamaUrl(userSettings.ollama_url || config.ollamaUrl);
+    try {
+      const res = await runOllamaChat(ollamaUrl, modelId);
+      replyText = res.text;
+      finalChatProvider = 'ollama';
+      finalChatModel = res.model;
+    } catch (ollamaErr) {
+      if (hasChatMutated()) {
+        throw ollamaErr;
+      }
+      if (!config.geminiApiKey) throw ollamaErr;
+      const fallbackGeminiModel = (userSettings.gemini_model || config.geminiAgentModel || 'gemini-4-hydrogen').trim();
+      const res = await runGeminiChatWithFallback(fallbackGeminiModel);
+      replyText = res.text;
+      finalChatProvider = 'gemini';
+      finalChatModel = res.model;
+    }
   }
 
   const analyticsObj = getLatestAnalyticsSnapshot() || {};
@@ -1534,8 +2225,8 @@ export async function converseWithChannelAgent(
       JSON.stringify(visibleActions),
       JSON.stringify(steps),
       JSON.stringify(analyticsObj),
-      providerName,
-      modelId,
+      finalChatProvider,
+      finalChatModel,
       agentAt,
     );
 
@@ -1547,17 +2238,21 @@ export async function converseWithChannelAgent(
     actions: visibleActions,
     steps,
     analytics: analyticsObj,
-    provider: providerName,
-    model: modelId,
+    provider: finalChatProvider,
+    model: finalChatModel,
     created_at: agentAt,
   };
 
   let voiceAudio: { base64Audio: string; mimeType: 'audio/wav' } | null = null;
   if (params.speakReply) {
-    voiceAudio = await synthesizeShortVoiceReply(replyText, params.ttsVoice || userSettings.tts_voice);
+    voiceAudio = await synthesizeShortVoiceReply(
+      replyText,
+      params.ttsVoice || userSettings.tts_voice,
+      userSettings.tts_effect,
+    );
   }
 
-  addOwnerLog(db, ownerUid, 'ai-agent', `Live chat (${channel.name}): "${cleanMessage.slice(0, 80)}" -> ${visibleActions.length} action(s)`, channel.id);
+  addOwnerLog(db, ownerUid, 'ai-agent', `Live chat (${channel.name}, ${finalChatProvider}:${finalChatModel}): "${cleanMessage.slice(0, 80)}" -> ${visibleActions.length} action(s)`, channel.id);
 
   return {
     channel_id: channel.id,
@@ -1567,8 +2262,8 @@ export async function converseWithChannelAgent(
     actions: visibleActions,
     steps,
     analytics: Object.keys(analyticsObj).length > 0 ? analyticsObj : null,
-    provider: providerName,
-    model: modelId,
+    provider: finalChatProvider,
+    model: finalChatModel,
     audio_base64: voiceAudio?.base64Audio || null,
     audio_mime: voiceAudio?.mimeType || null,
   };
@@ -1584,11 +2279,18 @@ export async function runDueChannelAgents(db: Database.Database): Promise<number
   if (agentSweepRunning || !db.open) return 0;
   agentSweepRunning = true;
   try {
+    // Clean up stale orphaned 'running' agent runs older than 10 minutes
+    const staleRunCutoff = new Date(Date.now() - 10 * 60_000).toISOString();
+    db.prepare(
+      `UPDATE agent_runs SET status = 'failed', error = 'Interrupted before completion', completed_at = ?
+       WHERE status = 'running' AND created_at < ?`,
+    ).run(nowIso(), staleRunCutoff);
+
     const antiSpinCutoff = new Date(Date.now() - 60_000).toISOString();
     const failureCooldownCutoff = new Date(Date.now() - 15 * 60_000).toISOString();
     const dueChannels = db
       .prepare(
-        `SELECT c.id, c.owner_uid, c.platform, c.agent_goal, c.agent_auto_approve, c.automation_mode, c.agent_last_run_at
+        `SELECT c.id, c.owner_uid, c.platform, c.posts_per_day, c.timezone, c.agent_goal, c.agent_auto_approve, c.automation_mode, c.agent_last_run_at
          FROM channels c
          JOIN user_settings us ON us.owner_uid = c.owner_uid
          WHERE c.active = 1
@@ -1609,6 +2311,8 @@ export async function runDueChannelAgents(db: Database.Database): Promise<number
         id: number;
         owner_uid: string;
         platform: 'youtube' | 'instagram';
+        posts_per_day: number;
+        timezone: string;
         agent_goal: string;
         agent_auto_approve: number;
         automation_mode: string;
@@ -1617,13 +2321,7 @@ export async function runDueChannelAgents(db: Database.Database): Promise<number
 
     let executed = 0;
     for (const ch of dueChannels) {
-      const upcomingReady = (
-        db
-          .prepare(
-            "SELECT COUNT(*) as c FROM content_projects WHERE channel_id = ? AND owner_uid = ? AND status IN ('draft', 'rendering', 'ready') AND approval_status != 'rejected'",
-          )
-          .get(ch.id, ch.owner_uid) as { c: number }
-      ).c;
+      const planQuota = getChannelPlanQuota(db, ch.owner_uid, ch);
 
       const unrenderedDrafts = (
         db
@@ -1650,7 +2348,17 @@ export async function runDueChannelAgents(db: Database.Database): Promise<number
         : 0;
 
       const userSettings = getOrInitUserSettings(db, ch.owner_uid);
-      const canAutoSchedule = Boolean(userSettings.automation_enabled && !userSettings.simulation_mode && (ch.automation_mode === 'auto' || ch.agent_auto_approve));
+      const oauthAccount = db
+        .prepare('SELECT connected FROM platform_accounts WHERE channel_id = ? AND owner_uid = ?')
+        .get(ch.id, ch.owner_uid) as { connected: number } | undefined;
+
+      const canAutoSchedule = Boolean(
+        oauthAccount?.connected &&
+          userSettings.automation_enabled &&
+          !userSettings.simulation_mode &&
+          (ch.automation_mode === 'auto' || ch.agent_auto_approve) &&
+          planQuota.publishedToday < planQuota.dailyLimit,
+      );
       const unscheduledReady = canAutoSchedule
         ? (
             db
@@ -1661,7 +2369,7 @@ export async function runDueChannelAgents(db: Database.Database): Promise<number
                    AND (? != 'instagram' OR cp.staged_video_url IS NOT NULL OR ? = 's3')
                    AND NOT EXISTS (
                      SELECT 1 FROM publishing_jobs pj
-                     WHERE pj.content_id = cp.id AND pj.job_type LIKE 'publish_%' AND pj.status IN ('pending', 'running', 'scheduled', 'published')
+                     WHERE pj.content_id = cp.id AND pj.job_type LIKE 'publish_%' AND pj.status IN ('pending', 'running', 'scheduled', 'published', 'failed')
                    )`,
               )
               .get(ch.id, ch.owner_uid, ch.platform, config.mediaStorageProvider) as { c: number }
@@ -1669,7 +2377,7 @@ export async function runDueChannelAgents(db: Database.Database): Promise<number
         : 0;
 
       const hasActionableWork = unrenderedDrafts > 0 || unapprovedPending > 0 || unscheduledReady > 0;
-      if (upcomingReady >= 3 && !hasActionableWork) {
+      if (planQuota.openSlots <= 0 && !hasActionableWork) {
         continue;
       }
       if (!hasActionableWork && ch.agent_last_run_at) {

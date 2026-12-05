@@ -403,6 +403,36 @@ const MIGRATIONS: Migration[] = [
       ALTER TABLE user_settings ADD COLUMN cloud_purge_pending INTEGER NOT NULL DEFAULT 0;
     `,
   },
+  {
+    version: 12,
+    name: 'ai_training_profiles_character_design_and_voice_effects',
+    sql: `
+      ALTER TABLE user_settings ADD COLUMN tts_effect TEXT NOT NULL DEFAULT 'studio';
+      ALTER TABLE user_settings ADD COLUMN presenter_mode TEXT NOT NULL DEFAULT 'auto';
+      ALTER TABLE user_settings ADD COLUMN active_training_profile_id INTEGER;
+      ALTER TABLE channels ADD COLUMN training_profile_id INTEGER;
+      ALTER TABLE content_projects ADD COLUMN training_profile_id INTEGER;
+      ALTER TABLE content_projects ADD COLUMN presenter_mode TEXT NOT NULL DEFAULT 'auto';
+
+      CREATE TABLE IF NOT EXISTS ai_training_profiles (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        owner_uid TEXT NOT NULL,
+        name TEXT NOT NULL,
+        target_type TEXT NOT NULL DEFAULT 'character_and_script',
+        base_provider TEXT NOT NULL DEFAULT 'gemini',
+        base_model TEXT NOT NULL DEFAULT '',
+        system_instructions TEXT NOT NULL DEFAULT '',
+        style_rules TEXT NOT NULL DEFAULT '',
+        sample_examples_json TEXT NOT NULL DEFAULT '[]',
+        character_design_json TEXT NOT NULL DEFAULT '{}',
+        ollama_custom_model TEXT NOT NULL DEFAULT '',
+        last_trained_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_ai_training_owner ON ai_training_profiles(owner_uid);
+    `,
+  },
 ];
 
 export function createCloudId(prefix: 'ch' | 'tr' | 'dr' | 'pub'): string {
@@ -503,6 +533,9 @@ export function getOrInitUserSettings(db: Database.Database, ownerUid: string) {
         ollama_model: string;
         tts_provider: string;
         tts_voice: string;
+        tts_effect?: string;
+        presenter_mode?: string;
+        active_training_profile_id?: number | null;
         cloud_purge_pending: number;
         updated_at: string;
       }

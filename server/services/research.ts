@@ -245,3 +245,215 @@ export async function discoverNicheTrends(
     errors,
   };
 }
+
+export interface ChannelPlanFilterContext {
+  nicheName: string;
+  contentKind?: string;
+  contentBrief?: string;
+  audience?: string;
+  agentGoal?: string;
+  usedTopics?: string[];
+  usedTrendIds?: number[];
+}
+
+export interface TrendFilterCandidate {
+  id?: number;
+  topic: string;
+  source_title: string;
+  source_url?: string;
+  publisher?: string;
+  published_at?: string | null;
+  fetched_at?: string;
+  summary?: string;
+  verified?: number | boolean;
+  review_status?: string;
+}
+
+const PLAN_STOPWORDS = new Set([
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'your', 'about', 'what', 'when',
+  'how', 'why', 'who', 'where', 'will', 'have', 'just', 'more', 'most', 'very', 'here', 'there',
+  'daily', 'weekly', 'video', 'videos', 'short', 'shorts', 'reel', 'reels', 'content', 'related',
+  'channel', 'post', 'posts', 'spotlight', 'explainer', 'tips', 'guide', 'news', 'latest', 'best',
+  'top', 'new', 'clear', 'practical', 'beginners', 'general', 'viewers', 'update', 'updates',
+]);
+
+const NICHE_SYNONYM_MAP: Record<string, string[]> = {
+  technology: [
+    'ai', 'tech', 'software', 'app', 'apps', 'tool', 'tools', 'product', 'device', 'hardware',
+    'gadget', 'chip', 'gpu', 'cpu', 'cloud', 'api', 'code', 'coding', 'developer', 'robot',
+    'automation', 'model', 'open', 'source', 'browser', 'smartphone', 'laptop', 'release', 'launch',
+    'feature', 'update', 'digital', 'cyber', 'compute', 'platform', 'assistant', 'agent',
+  ],
+  'artificial intelligence': [
+    'ai', 'llm', 'agent', 'agents', 'model', 'models', 'gemini', 'openai', 'claude', 'ollama',
+    'gpu', 'inference', 'prompt', 'automation', 'coding', 'voice', 'image', 'video', 'tool',
+    'workflow', 'benchmark', 'training', 'neural',
+  ],
+  business: ['startup', 'founder', 'revenue', 'saas', 'b2b', 'growth', 'product', 'company', 'margin', 'customer'],
+  finance: ['money', 'tax', 'saving', 'budget', 'invest', 'market', 'credit', 'rate', 'inflation', 'fund'],
+  gaming: ['game', 'gaming', 'pc', 'console', 'steam', 'fps', 'patch', 'esports', 'rpg', 'gpu'],
+  science: ['research', 'study', 'discovery', 'space', 'nasa', 'physics', 'biology', 'energy', 'climate', 'lab'],
+};
+
+function tokenizeMeaningful(text: string): string[] {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 2 && !PLAN_STOPWORDS.has(w));
+}
+
+function jaccardOverlap(aTokens: string[], bTokens: string[]): number {
+  if (aTokens.length === 0 || bTokens.length === 0) return 0;
+  const aSet = new Set(aTokens);
+  const bSet = new Set(bTokens);
+  let shared = 0;
+  for (const t of aSet) {
+    if (bSet.has(t)) shared++;
+  }
+  const union = aSet.size + bSet.size - shared;
+  return union > 0 ? shared / union : 0;
+}
+
+export function evaluateTrendForChannelPlan(
+  item: TrendFilterCandidate,
+  ctx: ChannelPlanFilterContext,
+): { accepted: boolean; score: number; reason: string } {
+  const usedIds = new Set(ctx.usedTrendIds || []);
+  if (typeof item.id === 'number' && usedIds.has(item.id)) {
+    return { accepted: false, score: -1, reason: 'already_used_trend' };
+  }
+  if (item.review_status === 'rejected') {
+    return { accepted: false, score: -1, reason: 'rejected_trend' };
+  }
+
+  const candidateText = `${item.source_title || ''} ${item.topic || ''} ${item.summary || ''}`.trim();
+  const candidateTokens = tokenizeMeaningful(candidateText);
+  if (candidateTokens.length < 2) {
+    return { accepted: false, score: 0, reason: 'too_short' };
+  }
+
+  // Duplicate check against prior video titles/topics on the channel
+  for (const prev of ctx.usedTopics || []) {
+    const prevTokens = tokenizeMeaningful(prev);
+    if (jaccardOverlap(candidateTokens, prevTokens) >= 0.42) {
+      return { accepted: false, score: -1, reason: 'duplicate_topic' };
+    }
+  }
+
+  const planCombined = `${ctx.nicheName} ${ctx.contentKind || ''} ${ctx.contentBrief || ''} ${ctx.audience || ''} ${ctx.agentGoal || ''}`.toLowerCase();
+
+  // Reject noisy trading-tip / stock-ticker spam unless channel is finance/trading
+  const isFinancePlan = /\b(finance|stock|trading|market|invest|crypto|equity|etf)\b/i.test(planCombined);
+  if (
+    !isFinancePlan &&
+    /\b(how should you trade|trade spotlight|stock market|share price|intraday|nse|bse|sensex|nifty|mutual fund|ipo|etp|etfs?|brokerage|target price|buy or sell)\b/i.test(
+      candidateText,
+    )
+  ) {
+    return { accepted: false, score: -10, reason: 'off_plan_stock_tip' };
+  }
+
+  // Reject unrelated press releases / academic / agri noise unless channel explicitly targets those
+  const isAgriPlan = /\b(poultry|farm|agri|agriculture|livestock|food)\b/i.test(planCombined);
+  if (!isAgriPlan && /\b(poultry|livestock|dairy farm|tractor)\b/i.test(candidateText)) {
+    return { accepted: false, score: -10, reason: 'off_plan_unrelated_industry' };
+  }
+
+  const isCampusPlan = /\b(university|college|campus|student|alumni|admission)\b/i.test(planCombined);
+  if (
+    !isCampusPlan &&
+    /\b(student spotlight|campus spotlight|alumni spotlight|obituary|horoscope|dream11|lottery)\b/i.test(candidateText)
+  ) {
+    return { accepted: false, score: -10, reason: 'off_plan_pr_noise' };
+  }
+
+  const isLegalOrPolicyPlan = /\b(law|legal|policy|politic|court|congress|senate|regulation|antitrust|news|current events)\b/i.test(
+    `${ctx.nicheName} ${ctx.contentBrief || ''} ${ctx.audience || ''} ${ctx.agentGoal || ''}`,
+  );
+  const isSpotlightOrTutorialPlan = /\b(product|tool|spotlight|tutorial|how-to|guide|workflow|apps?|software)\b/i.test(
+    `${ctx.contentKind || ''} ${ctx.contentBrief || ''}`,
+  );
+  if (
+    isSpotlightOrTutorialPlan &&
+    !isLegalOrPolicyPlan &&
+    /\b(testimony|testifies|backfires|lawsuit|antitrust|subpoena|indictment|verdict|trial|hearing|senate|congress|capitol|tariff|litigation|settlement|courtroom|scandal|feud|accused|probe)\b/i.test(
+      candidateText,
+    )
+  ) {
+    return { accepted: false, score: -10, reason: 'off_plan_legal_or_corporate_drama' };
+  }
+
+  // Score plan alignment
+  const planTokens = new Set(tokenizeMeaningful(planCombined));
+  const lowerNiche = ctx.nicheName.toLowerCase();
+  for (const [key, syns] of Object.entries(NICHE_SYNONYM_MAP)) {
+    if (lowerNiche.includes(key) || planCombined.includes(key)) {
+      for (const s of syns) planTokens.add(s);
+    }
+  }
+  if (/\b(product|tool|apps?|software|utility)\b/i.test(planCombined)) {
+    for (const s of ['tool', 'app', 'product', 'launch', 'release', 'feature', 'workflow', 'software', 'ai', 'gadget', 'review']) {
+      planTokens.add(s);
+    }
+  }
+
+  const candidateSet = new Set(candidateTokens);
+  let matchedCount = 0;
+  for (const pt of planTokens) {
+    if (candidateSet.has(pt)) matchedCount++;
+  }
+
+  let score = 0;
+  score += Math.min(55, matchedCount * 14);
+  if (item.verified) score += 15;
+  if (/\b(launch|released|update|tool|app|model|agent|how|guide|new|chip|feature|workflow)\b/i.test(candidateText)) {
+    score += 15;
+  }
+
+  const pubTime = item.published_at ? Date.parse(item.published_at) : item.fetched_at ? Date.parse(item.fetched_at) : NaN;
+  if (Number.isFinite(pubTime)) {
+    const ageDays = (Date.now() - pubTime) / 86_400_000;
+    if (ageDays <= 7) score += 15;
+    else if (ageDays <= 30) score += 8;
+  }
+
+  // Enforce minimum plan relevance when a domain brief exists
+  if (planTokens.size > 0 && matchedCount === 0 && score < 40) {
+    return { accepted: false, score, reason: 'low_plan_relevance' };
+  }
+  if (score < 30) {
+    return { accepted: false, score, reason: 'below_quality_threshold' };
+  }
+
+  return { accepted: true, score: Math.min(100, score), reason: 'matches_plan' };
+}
+
+export function filterAndScoreTrendsForChannel<T extends TrendFilterCandidate>(
+  candidates: T[],
+  ctx: ChannelPlanFilterContext,
+): {
+  accepted: Array<T & { plan_score: number; filter_reason: string }>;
+  rejected: Array<{ id?: number; title: string; reason: string; score: number }>;
+} {
+  const accepted: Array<T & { plan_score: number; filter_reason: string }> = [];
+  const rejected: Array<{ id?: number; title: string; reason: string; score: number }> = [];
+
+  for (const c of candidates) {
+    const res = evaluateTrendForChannelPlan(c, ctx);
+    if (res.accepted) {
+      accepted.push({ ...c, plan_score: res.score, filter_reason: res.reason });
+    } else {
+      rejected.push({
+        id: c.id,
+        title: (c.source_title || c.topic || '').slice(0, 140),
+        reason: res.reason,
+        score: res.score,
+      });
+    }
+  }
+
+  accepted.sort((a, b) => b.plan_score - a.plan_score);
+  return { accepted, rejected };
+}
+
