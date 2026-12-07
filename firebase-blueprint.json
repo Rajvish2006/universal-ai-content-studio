@@ -2,63 +2,60 @@
   "entities": {
     "AdminMarker": {
       "title": "AdminMarker",
-      "description": "Marks a verified administrator UID for server-side Firestore RBAC lookups.",
+      "description": "Marks a verified administrator UID for Firestore RBAC lookups.",
       "type": "object",
       "properties": {
-        "uid": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "email": {
-          "type": "string",
-          "format": "email",
-          "maxLength": 254
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "email", "createdAt"]
+    },
+    "Tenant": {
+      "title": "Tenant",
+      "description": "Isolated studio workspace tenant with publishing safety limits and emergency stop control.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "plan": { "type": "string", "enum": ["free_autonomous", "pro", "enterprise"] },
+        "dailyPublishLimit": { "type": "integer" },
+        "emergencyStop": { "type": "boolean" },
+        "reportEmail": { "type": "string", "maxLength": 254 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerId", "name", "plan", "dailyPublishLimit", "emergencyStop", "createdAt", "updatedAt"]
+    },
+    "TenantMember": {
+      "title": "TenantMember",
+      "description": "RBAC membership binding a Firebase Auth UID to a tenant workspace with one of 7 explicit roles.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "role": { "type": "string", "enum": ["Super Admin", "Tenant Admin", "Channel Manager", "Editor", "Creator", "Viewer", "Worker"] },
+        "active": { "type": "boolean" },
+        "invitedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "uid", "email", "role", "active", "invitedBy", "createdAt", "updatedAt"]
     },
     "UserProfile": {
       "title": "UserProfile",
       "description": "Authenticated user profile with isolated PII and non-self-assignable role.",
       "type": "object",
       "properties": {
-        "uid": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "email": {
-          "type": "string",
-          "format": "email",
-          "maxLength": 254
-        },
-        "displayName": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 120
-        },
-        "role": {
-          "type": "string",
-          "enum": ["admin", "user"]
-        },
-        "active": {
-          "type": "boolean"
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["admin", "user"] },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "email", "displayName", "role", "active", "createdAt", "updatedAt"]
     },
@@ -67,516 +64,414 @@
       "description": "Admin-managed studio user directory record.",
       "type": "object",
       "properties": {
-        "name": {
-          "type": "string",
-          "minLength": 2,
-          "maxLength": 120
-        },
-        "email": {
-          "type": "string",
-          "format": "email",
-          "maxLength": 254
-        },
-        "role": {
-          "type": "string",
-          "enum": ["admin", "creator", "viewer"]
-        },
-        "active": {
-          "type": "boolean"
-        },
-        "createdBy": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "role": { "type": "string", "enum": ["admin", "creator", "viewer"] },
+        "active": { "type": "boolean" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["name", "email", "role", "active", "createdBy", "createdAt", "updatedAt"]
     },
     "UserSettings": {
       "title": "UserSettings",
-      "description": "Persistent per-user workspace settings including AI provider, Ollama URL, and safety flags.",
+      "description": "Persistent per-user workspace settings including AI provider, routing, and safety flags.",
       "type": "object",
       "properties": {
-        "ownerId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "simulationMode": {
-          "type": "boolean"
-        },
-        "automationEnabled": {
-          "type": "boolean"
-        },
-        "freeTierOnly": {
-          "type": "boolean"
-        },
-        "llmProvider": {
-          "type": "string",
-          "enum": ["gemini", "ollama"]
-        },
-        "geminiModel": {
-          "type": "string",
-          "maxLength": 120
-        },
-        "ollamaUrl": {
-          "type": "string",
-          "maxLength": 300
-        },
-        "ollamaModel": {
-          "type": "string",
-          "maxLength": 120
-        },
-        "ttsProvider": {
-          "type": "string",
-          "enum": ["none", "gemini", "elevenlabs"]
-        },
-        "ttsVoice": {
-          "type": "string",
-          "enum": ["Kore", "Puck", "Charon", "Fenrir", "Zephyr"],
-          "maxLength": 32
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "simulationMode": { "type": "boolean" },
+        "automationEnabled": { "type": "boolean" },
+        "freeTierOnly": { "type": "boolean" },
+        "llmProvider": { "type": "string", "enum": ["gemini", "ollama"] },
+        "geminiModel": { "type": "string", "maxLength": 120 },
+        "ollamaUrl": { "type": "string", "maxLength": 300 },
+        "ollamaModel": { "type": "string", "maxLength": 120 },
+        "ttsProvider": { "type": "string", "enum": ["none", "gemini", "elevenlabs"] },
+        "ttsVoice": { "type": "string", "enum": ["Kore", "Puck", "Charon", "Fenrir", "Zephyr"], "maxLength": 32 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
-        "ownerId",
-        "simulationMode",
-        "automationEnabled",
-        "freeTierOnly",
-        "llmProvider",
-        "geminiModel",
-        "ollamaUrl",
-        "ollamaModel",
-        "ttsProvider",
-        "createdAt",
-        "updatedAt"
+        "ownerId", "simulationMode", "automationEnabled", "freeTierOnly",
+        "llmProvider", "geminiModel", "ollamaUrl", "ollamaModel", "ttsProvider",
+        "createdAt", "updatedAt"
       ]
     },
     "Channel": {
       "title": "Channel",
-      "description": "Creator channel profile owned by an authenticated user.",
+      "description": "Creator YouTube or Instagram channel profile with publishing and AI manager policies.",
       "type": "object",
       "properties": {
-        "ownerId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "name": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 160
-        },
-        "platform": {
-          "type": "string",
-          "enum": ["youtube", "instagram"]
-        },
-        "nicheName": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 100
-        },
-        "language": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 40
-        },
-        "audience": {
-          "type": "string",
-          "maxLength": 200
-        },
-        "contentKind": {
-          "type": "string",
-          "maxLength": 80
-        },
-        "contentBrief": {
-          "type": "string",
-          "maxLength": 300
-        },
-        "preferredFeedUrl": {
-          "type": "string",
-          "maxLength": 300
-        },
-        "tone": {
-          "type": "string",
-          "maxLength": 80
-        },
-        "durationSeconds": {
-          "type": "integer"
-        },
-        "subtitleStyle": {
-          "type": "string",
-          "enum": ["Bold", "Minimal", "High Contrast", "None"]
-        },
-        "postsPerDay": {
-          "type": "integer"
-        },
-        "publishWindowStart": {
-          "type": "string",
-          "maxLength": 5
-        },
-        "publishWindowEnd": {
-          "type": "string",
-          "maxLength": 5
-        },
-        "timezone": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 80
-        },
-        "agentEnabled": {
-          "type": "boolean"
-        },
-        "agentGoal": {
-          "type": "string",
-          "maxLength": 400
-        },
-        "agentAutoApprove": {
-          "type": "boolean"
-        },
-        "active": {
-          "type": "boolean"
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "tenantId": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "platform": { "type": "string", "enum": ["youtube", "instagram"] },
+        "nicheName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "language": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "audience": { "type": "string", "maxLength": 200 },
+        "contentKind": { "type": "string", "maxLength": 80 },
+        "contentFormat": { "type": "string", "enum": ["short", "long_video", "storyteller"] },
+        "defaultPrivacyStatus": { "type": "string", "enum": ["private", "unlisted", "public"] },
+        "contentBrief": { "type": "string", "maxLength": 300 },
+        "preferredFeedUrl": { "type": "string", "maxLength": 300 },
+        "tone": { "type": "string", "maxLength": 80 },
+        "durationSeconds": { "type": "integer" },
+        "subtitleStyle": { "type": "string", "enum": ["Bold", "Minimal", "High Contrast", "None"] },
+        "postsPerDay": { "type": "integer" },
+        "publishWindowStart": { "type": "string", "maxLength": 5 },
+        "publishWindowEnd": { "type": "string", "maxLength": 5 },
+        "timezone": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "agentEnabled": { "type": "boolean" },
+        "agentGoal": { "type": "string", "maxLength": 400 },
+        "agentAutoApprove": { "type": "boolean" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
-        "ownerId",
-        "name",
-        "platform",
-        "nicheName",
-        "language",
-        "audience",
-        "contentKind",
-        "contentBrief",
-        "preferredFeedUrl",
-        "tone",
-        "durationSeconds",
-        "subtitleStyle",
-        "postsPerDay",
-        "publishWindowStart",
-        "publishWindowEnd",
-        "timezone",
-        "active",
-        "createdAt",
-        "updatedAt"
+        "ownerId", "name", "platform", "nicheName", "language", "audience",
+        "contentKind", "contentBrief", "preferredFeedUrl", "tone",
+        "durationSeconds", "subtitleStyle", "postsPerDay",
+        "publishWindowStart", "publishWindowEnd", "timezone", "active",
+        "createdAt", "updatedAt"
       ]
+    },
+    "ChannelCredential": {
+      "title": "ChannelCredential",
+      "description": "Server-only OAuth credential metadata vault (client read/write strictly denied).",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channelId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "platform": { "type": "string", "enum": ["youtube", "instagram"] },
+        "secretRef": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "channelId", "platform", "secretRef", "updatedAt"]
+    },
+    "WorkerDevice": {
+      "title": "WorkerDevice",
+      "description": "Windows local AI worker registration, GPU/RAM telemetry, and Ollama model status.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "deviceName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "status": { "type": "string", "enum": ["online", "busy", "offline", "revoked"] },
+        "activeOllamaModel": { "type": "string", "maxLength": 120 },
+        "renderProgress": { "type": "integer" },
+        "lastHeartbeatAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerId", "workerUid", "deviceName", "status", "createdAt", "updatedAt"]
     },
     "ResearchTrend": {
       "title": "ResearchTrend",
       "description": "Verified RSS research source discovered and reviewed by a creator.",
       "type": "object",
       "properties": {
-        "ownerId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "channelId": {
-          "type": "string",
-          "maxLength": 128
-        },
-        "nicheName": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 100
-        },
-        "topic": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 300
-        },
-        "sourceTitle": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 300
-        },
-        "sourceUrl": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 500
-        },
-        "publisher": {
-          "type": "string",
-          "maxLength": 160
-        },
-        "publishedAt": {
-          "type": "string",
-          "maxLength": 64
-        },
-        "verified": {
-          "type": "boolean"
-        },
-        "reviewStatus": {
-          "type": "string",
-          "enum": ["pending", "approved", "rejected"]
-        },
-        "summary": {
-          "type": "string",
-          "maxLength": 2000
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channelId": { "type": "string", "maxLength": 128 },
+        "nicheName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "topic": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "sourceTitle": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "sourceUrl": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "publisher": { "type": "string", "maxLength": 160 },
+        "publishedAt": { "type": "string", "maxLength": 64 },
+        "verified": { "type": "boolean" },
+        "reviewStatus": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "summary": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
-        "ownerId",
-        "channelId",
-        "nicheName",
-        "topic",
-        "sourceTitle",
-        "sourceUrl",
-        "publisher",
-        "publishedAt",
-        "verified",
-        "reviewStatus",
-        "summary",
-        "createdAt",
-        "updatedAt"
+        "ownerId", "channelId", "nicheName", "topic", "sourceTitle", "sourceUrl",
+        "publisher", "publishedAt", "verified", "reviewStatus", "summary",
+        "createdAt", "updatedAt"
       ]
     },
     "ContentDraft": {
       "title": "ContentDraft",
-      "description": "Short-form video script draft, captions, and cloud-staged media metadata.",
+      "description": "Video script draft, format metadata, captions, and cloud-staged media links.",
       "type": "object",
       "properties": {
-        "ownerId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "channelId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "title": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 300
-        },
-        "hook": {
-          "type": "string",
-          "maxLength": 500
-        },
-        "topic": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 300
-        },
-        "language": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 40
-        },
-        "durationSeconds": {
-          "type": "integer"
-        },
-        "tone": {
-          "type": "string",
-          "maxLength": 80
-        },
-        "script": {
-          "type": "string",
-          "maxLength": 8000
-        },
-        "description": {
-          "type": "string",
-          "maxLength": 5000
-        },
-        "hashtags": {
-          "type": "array"
-        },
-        "subtitleStyle": {
-          "type": "string",
-          "enum": ["Bold", "Minimal", "High Contrast", "None"]
-        },
-        "captionText": {
-          "type": "string",
-          "maxLength": 5000
-        },
-        "approvalStatus": {
-          "type": "string",
-          "enum": ["pending_review", "approved", "rejected"]
-        },
-        "status": {
-          "type": "string",
-          "enum": ["queued", "draft", "rendering", "ready", "published", "failed", "canceled"]
-        },
-        "stagedVideoUrl": {
-          "type": "string",
-          "maxLength": 1500
-        },
-        "stagedStoragePath": {
-          "type": "string",
-          "maxLength": 500
-        },
-        "batchId": {
-          "type": "string",
-          "maxLength": 128
-        },
-        "waveIndex": {
-          "type": "integer"
-        },
-        "autoRender": {
-          "type": "boolean"
-        },
-        "includeNarration": {
-          "type": "boolean"
-        },
-        "autoPublish": {
-          "type": "boolean"
-        },
-        "scheduledPublishAt": {
-          "type": "string",
-          "maxLength": 64
-        },
-        "providerName": {
-          "type": "string",
-          "maxLength": 40
-        },
-        "modelId": {
-          "type": "string",
-          "maxLength": 120
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "tenantId": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channelId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "hook": { "type": "string", "maxLength": 500 },
+        "topic": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "language": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "contentFormat": { "type": "string", "enum": ["short", "long_video", "storyteller"] },
+        "aspectRatio": { "type": "string", "enum": ["9:16", "16:9", "1:1"] },
+        "durationSeconds": { "type": "integer" },
+        "tone": { "type": "string", "maxLength": 80 },
+        "script": { "type": "string", "maxLength": 8000 },
+        "description": { "type": "string", "maxLength": 5000 },
+        "hashtags": { "type": "array" },
+        "subtitleStyle": { "type": "string", "enum": ["Bold", "Minimal", "High Contrast", "None"] },
+        "captionText": { "type": "string", "maxLength": 5000 },
+        "approvalStatus": { "type": "string", "enum": ["pending_review", "approved", "rejected"] },
+        "status": { "type": "string", "enum": ["queued", "draft", "rendering", "ready", "published", "failed", "canceled"] },
+        "stagedVideoUrl": { "type": "string", "maxLength": 1500 },
+        "stagedStoragePath": { "type": "string", "maxLength": 500 },
+        "batchId": { "type": "string", "maxLength": 128 },
+        "waveIndex": { "type": "integer" },
+        "autoRender": { "type": "boolean" },
+        "includeNarration": { "type": "boolean" },
+        "autoPublish": { "type": "boolean" },
+        "scheduledPublishAt": { "type": "string", "maxLength": 64 },
+        "providerName": { "type": "string", "maxLength": 40 },
+        "modelId": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
-        "ownerId",
-        "channelId",
-        "title",
-        "hook",
-        "topic",
-        "language",
-        "durationSeconds",
-        "tone",
-        "script",
-        "description",
-        "hashtags",
-        "subtitleStyle",
-        "captionText",
-        "approvalStatus",
-        "status",
-        "stagedVideoUrl",
-        "stagedStoragePath",
-        "batchId",
-        "waveIndex",
-        "autoRender",
-        "includeNarration",
-        "autoPublish",
-        "scheduledPublishAt",
-        "providerName",
-        "modelId",
-        "createdAt",
-        "updatedAt"
+        "ownerId", "channelId", "title", "hook", "topic", "language",
+        "durationSeconds", "tone", "script", "description", "hashtags",
+        "subtitleStyle", "captionText", "approvalStatus", "status",
+        "stagedVideoUrl", "stagedStoragePath", "batchId", "waveIndex",
+        "autoRender", "includeNarration", "autoPublish", "scheduledPublishAt",
+        "providerName", "modelId", "createdAt", "updatedAt"
       ]
+    },
+    "VideoEpisode": {
+      "title": "VideoEpisode",
+      "description": "Episodic storyteller chapter with continuity notes, recap, and recurring cast.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channelId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "seriesId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "episodeNumber": { "type": "integer" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "recapSummary": { "type": "string", "maxLength": 2000 },
+        "continuityNotes": { "type": "string", "maxLength": 2000 },
+        "status": { "type": "string", "enum": ["planned", "drafted", "rendered", "published"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerId", "channelId", "seriesId", "episodeNumber", "title", "status", "createdAt", "updatedAt"]
+    },
+    "MediaAsset": {
+      "title": "MediaAsset",
+      "description": "Authorized source video, audio, thumbnail, or background music asset.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channelId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "assetType": { "type": "string", "enum": ["video", "audio", "image", "subtitle"] },
+        "rights": { "type": "string", "enum": ["user_owned", "licensed", "original_ai"] },
+        "storagePath": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerId", "channelId", "assetType", "rights", "storagePath", "createdAt"]
+    },
+    "JobRecord": {
+      "title": "JobRecord",
+      "description": "Orchestration job record (cloud or leased by Windows local worker).",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channelId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "jobType": { "type": "string", "maxLength": 64 },
+        "executionTarget": { "type": "string", "enum": ["cloud", "local_worker"] },
+        "status": { "type": "string", "enum": ["pending", "running", "ready", "published", "failed", "canceled"] },
+        "progress": { "type": "integer" },
+        "workerId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerId", "channelId", "jobType", "executionTarget", "status", "progress", "createdAt", "updatedAt"]
     },
     "PublishedPost": {
       "title": "PublishedPost",
       "description": "Immutable record of an API-confirmed YouTube or Instagram publication.",
       "type": "object",
       "properties": {
-        "ownerId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "channelId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "contentId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "platform": {
-          "type": "string",
-          "enum": ["youtube", "instagram"]
-        },
-        "platformPostId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 200
-        },
-        "platformUrl": {
-          "type": "string",
-          "maxLength": 500
-        },
-        "privacyStatus": {
-          "type": "string",
-          "maxLength": 40
-        },
-        "publishedAt": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 64
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "tenantId": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channelId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "contentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "platform": { "type": "string", "enum": ["youtube", "instagram"] },
+        "platformPostId": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "platformUrl": { "type": "string", "maxLength": 500 },
+        "privacyStatus": { "type": "string", "maxLength": 40 },
+        "publishedAt": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": [
-        "ownerId",
-        "channelId",
-        "contentId",
-        "platform",
-        "platformPostId",
-        "platformUrl",
-        "privacyStatus",
-        "publishedAt",
-        "createdAt"
+        "ownerId", "channelId", "contentId", "platform",
+        "platformPostId", "platformUrl", "privacyStatus", "publishedAt", "createdAt"
       ]
+    },
+    "AnalyticsDaily": {
+      "title": "AnalyticsDaily",
+      "description": "Daily aggregated views, likes, comments, and watch time metrics.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channelId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "dateKey": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "views": { "type": "integer" },
+        "likes": { "type": "integer" },
+        "comments": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerId", "channelId", "dateKey", "views", "likes", "comments", "createdAt"]
+    },
+    "TrainingProfile": {
+      "title": "TrainingProfile",
+      "description": "Channel persona, style rules, character design, and fine-tuned model registry entry.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "baseProvider": { "type": "string", "enum": ["gemini", "ollama"] },
+        "baseModel": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerId", "name", "baseProvider", "baseModel", "createdAt", "updatedAt"]
+    },
+    "TrainingExample": {
+      "title": "TrainingExample",
+      "description": "Curated prompt/completion training pair with quality score.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "profileId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "promptText": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "completionText": { "type": "string", "minLength": 1, "maxLength": 8000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerId", "profileId", "promptText", "completionText", "createdAt"]
+    },
+    "KnowledgeChunk": {
+      "title": "KnowledgeChunk",
+      "description": "Tenant & channel-scoped RAG vector chunk extracted from feedback, transcripts, and guidelines.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channelId": { "type": "string", "maxLength": 128 },
+        "sourceType": { "type": "string", "maxLength": 64 },
+        "title": { "type": "string", "maxLength": 200 },
+        "content": { "type": "string", "minLength": 1, "maxLength": 6000 },
+        "embeddingModel": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerId", "sourceType", "content", "createdAt"]
+    },
+    "ModelProvider": {
+      "title": "ModelProvider",
+      "description": "Configured cloud Gemini or local Ollama model provider health and routing state.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "providerType": { "type": "string", "enum": ["gemini", "ollama"] },
+        "defaultModel": { "type": "string", "maxLength": 120 },
+        "enabled": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerId", "providerType", "defaultModel", "enabled", "updatedAt"]
+    },
+    "VoiceProfile": {
+      "title": "VoiceProfile",
+      "description": "Reusable narration and character voice configuration.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "provider": { "type": "string", "enum": ["gemini", "elevenlabs", "local_tts", "piper", "coqui"] },
+        "voiceId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "language": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerId", "name", "provider", "voiceId", "createdAt"]
+    },
+    "UsageLedgerEntry": {
+      "title": "UsageLedgerEntry",
+      "description": "Immutable AI/TTS/render usage and quota accounting entry.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "provider": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "model": { "type": "string", "maxLength": 120 },
+        "operation": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "inputTokens": { "type": "integer" },
+        "outputTokens": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerId", "provider", "operation", "createdAt"]
+    },
+    "DailyReport": {
+      "title": "DailyReport",
+      "description": "Daily 10:00 AM IST operational digest record preventing duplicate email delivery.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reportDate": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "recipientEmail": { "type": "string", "format": "email", "maxLength": 254 },
+        "deliveryStatus": { "type": "string", "enum": ["generated", "sent", "failed", "skipped"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerId", "reportDate", "recipientEmail", "deliveryStatus", "createdAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Append-only security and governance audit trail event.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "action": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "resourceType": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "actorUid", "action", "resourceType", "createdAt"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "Operational alert for quality gate blocks, publish failures, or worker offline events.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "severity": { "type": "string", "enum": ["info", "warning", "error", "critical"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerId", "severity", "title", "message", "read", "createdAt"]
     }
   },
   "firestore": {
     "/admins/{adminId}": {
       "schema": { "$ref": "#/entities/AdminMarker" },
       "description": "Admin role marker documents keyed by Firebase Auth UID."
+    },
+    "/tenants/{tenantId}": {
+      "schema": { "$ref": "#/entities/Tenant" },
+      "description": "Tenant workspaces isolating channels, workers, and publishing state."
+    },
+    "/tenantMembers/{memberId}": {
+      "schema": { "$ref": "#/entities/TenantMember" },
+      "description": "Tenant RBAC role assignments across the 7 supported studio roles."
     },
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
@@ -594,17 +489,97 @@
       "schema": { "$ref": "#/entities/Channel" },
       "description": "User-owned YouTube and Instagram channel profiles."
     },
+    "/channelCredentials/{credentialId}": {
+      "schema": { "$ref": "#/entities/ChannelCredential" },
+      "description": "Encrypted OAuth refresh-token metadata; strictly blocked from client reads/writes."
+    },
+    "/workerDevices/{deviceId}": {
+      "schema": { "$ref": "#/entities/WorkerDevice" },
+      "description": "Registered local Windows AI worker telemetry and lease states."
+    },
     "/trends/{trendId}": {
       "schema": { "$ref": "#/entities/ResearchTrend" },
       "description": "User-owned RSS research sources and approval statuses."
     },
     "/contentDrafts/{draftId}": {
       "schema": { "$ref": "#/entities/ContentDraft" },
-      "description": "AI-generated short-form video script drafts, captions, and staged storage links."
+      "description": "AI-generated video script drafts, captions, and staged storage links."
+    },
+    "/videoProjects/{projectId}": {
+      "schema": { "$ref": "#/entities/ContentDraft" },
+      "description": "Video project documents spanning Shorts, Long-form, and Storyteller formats."
+    },
+    "/videoEpisodes/{episodeId}": {
+      "schema": { "$ref": "#/entities/VideoEpisode" },
+      "description": "Storyteller episodic series continuity and recap memory."
+    },
+    "/assets/{assetId}": {
+      "schema": { "$ref": "#/entities/MediaAsset" },
+      "description": "Authorized media assets owned or licensed by the tenant."
+    },
+    "/jobs/{jobId}": {
+      "schema": { "$ref": "#/entities/JobRecord" },
+      "description": "Cloud and Windows local worker orchestration jobs."
+    },
+    "/renderJobs/{jobId}": {
+      "schema": { "$ref": "#/entities/JobRecord" },
+      "description": "FFmpeg and GPU render job execution telemetry."
+    },
+    "/publishJobs/{jobId}": {
+      "schema": { "$ref": "#/entities/JobRecord" },
+      "description": "Platform upload and verification jobs."
     },
     "/publishedPosts/{postId}": {
       "schema": { "$ref": "#/entities/PublishedPost" },
       "description": "Confirmed publication history linked to channels and drafts."
+    },
+    "/publishRecords/{recordId}": {
+      "schema": { "$ref": "#/entities/PublishedPost" },
+      "description": "Immutable publication ledger mirroring confirmed uploads."
+    },
+    "/analyticsDaily/{snapshotId}": {
+      "schema": { "$ref": "#/entities/AnalyticsDaily" },
+      "description": "Daily synced YouTube and Instagram analytics snapshots."
+    },
+    "/trainingProfiles/{profileId}": {
+      "schema": { "$ref": "#/entities/TrainingProfile" },
+      "description": "Channel AI persona and model customization profiles."
+    },
+    "/trainingExamples/{exampleId}": {
+      "schema": { "$ref": "#/entities/TrainingExample" },
+      "description": "Curated training examples for fine-tuning and evaluation."
+    },
+    "/knowledgeChunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/KnowledgeChunk" },
+      "description": "Tenant- and channel-isolated RAG knowledge vectors."
+    },
+    "/modelProviders/{providerId}": {
+      "schema": { "$ref": "#/entities/ModelProvider" },
+      "description": "Configured Gemini and Ollama provider health state."
+    },
+    "/modelSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/UserSettings" },
+      "description": "Model routing, quota fallback, and timeout settings."
+    },
+    "/voiceProfiles/{profileId}": {
+      "schema": { "$ref": "#/entities/VoiceProfile" },
+      "description": "Saved character and narrator voice configurations."
+    },
+    "/usageLedger/{entryId}": {
+      "schema": { "$ref": "#/entities/UsageLedgerEntry" },
+      "description": "Append-only AI token and render usage ledger."
+    },
+    "/dailyReports/{reportId}": {
+      "schema": { "$ref": "#/entities/DailyReport" },
+      "description": "Daily 10:00 AM IST email report status and summaries."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable governance and security audit log."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "Per-tenant alerts for quality gate blocks and failures."
     }
   }
 }

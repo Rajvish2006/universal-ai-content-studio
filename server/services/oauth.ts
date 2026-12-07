@@ -88,11 +88,12 @@ export function startChannelOAuth(
     'INSERT INTO oauth_nonces (nonce, owner_uid, channel_id, platform, expires_at, consumed) VALUES (?, ?, ?, ?, ?, 0)',
   ).run(nonce, ownerUid, channelId, 'instagram', exp);
 
+  const cleanClientId = config.metaAppId.trim();
   const params = new URLSearchParams({
-    client_id: config.metaAppId,
+    client_id: cleanClientId,
     redirect_uri: redirectUri,
     response_type: 'code',
-    scope: 'instagram_business_basic,instagram_business_content_publishing,instagram_business_manage_insights',
+    scope: 'instagram_business_basic,instagram_business_content_publish,instagram_business_manage_insights',
     state,
   });
   return {
@@ -146,7 +147,7 @@ export async function handleOAuthCallback(
     );
   }
 
-  const code = String(query.code || '');
+  const code = String(query.code || '').replace(/#_$/, '').trim();
   if (!code) {
     throw Object.assign(new Error(`${platform} did not return an authorization code.`), { status: 400 });
   }
@@ -311,7 +312,7 @@ export async function handleOAuthCallback(
   const accountLabel = profileData.username ? `@${profileData.username}` : igUserId;
   const grantedScopes = Array.isArray(shortTokenData.permissions)
     ? shortTokenData.permissions.join(',')
-    : 'instagram_business_basic,instagram_business_content_publishing';
+    : 'instagram_business_basic,instagram_business_content_publish';
   const expiresAt = new Date(Date.now() + expiresIn * 1000).toISOString();
   const encrypted = encryptJson({
     access_token: finalToken,

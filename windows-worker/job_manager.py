@@ -1,0 +1,303 @@
+"""
+Job execution orchestrator for Windows Local AI Worker.
+Handles:
+- Outbound HTTPS lease polling
+- Periodic background heartbeats (with GPU/RAM/Ollama status + logs)
+- Local AI generation (scripts, rewrites, embeddings via Ollama)
+- Audio TTS + Whisper SRT + FFmpeg NVENC rendering
+- Crash/restart recovery via persisted state + server idempotency keys
+"""
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from audio_processor import AudioProcessor
+from cloud_client import CloudWorkerClient
+from config import WorkerConfig
+from logger import get_recent_logs
+from ollama_client import OllamaClient
+from render_engine import RenderEngine
+from storage_client import StorageClient
+from video_processor import VideoProcessor
+
+
+class JobManager:
+    def __init__(self, cfg: WorkerConfig, cloud: CloudWorkerClient, log: logging.Logger) -> None:
+        self.cfg = cfg
+        self.cloud = cloud
+        self.log = log
+        self.ollama = OllamaClient(cfg)
+        self.audio = AudioProcessor(cfg)
+        self.video = VideoProcessor()
+        self.render = RenderEngine(cfg)
+        self.storage = StorageClient(cfg, cloud)
+        self._stop_event = threading.Event()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def collect_telemetry(self, active_job_id: Optional[int] = None) -> Dict[str, Any]:
+        hw = self.render.get_hardware_telemetry()
+        ollama_health = self.ollama.health_check()
+        return {
+            **hw,
+            "ollama_ok": ollama_health["ok"],
+            "ollama_latency_ms": ollama_health["latency_ms"],
+            "ollama_models": ollama_health["models"],
+            "active_job_id": active_job_id,
+            "device_name": self.cfg.worker_device_name,
+        }
+
+    def run_forever(self) -> None:
+        self._recover_pending_state()
+        self.log.info(
+            "Windows Local Worker started (device=%s, primary_model=%s, cloud=%s)",
+            self.cfg.worker_device_id,
+            self.cfg.ollama_primary_model,
+            self.cfg.cloud_api_url,
+        )
+
+        capabilities = [
+            "ollama_script",
+            "ollama_embed",
+            "whisper_srt",
+            "tts_voiceover",
+            "ffmpeg_render_shorts",
+            "ffmpeg_render_long",
+        ]
+
+        while not self._stop_event.is_set():
+            try:
+                telemetry = self.collect_telemetry()
+                job = self.cloud.lease_next_job(capabilities=capabilities, telemetry=telemetry)
+                if not job:
+                    self._stop_event.wait(self.cfg.poll_interval_seconds)
+                    continue
+
+                self.execute_job(job)
+            except KeyboardInterrupt:
+                self.stop()
+                break
+            except Exception as exc:
+                self.log.error("Worker poll loop error: %s", exc)
+                self._stop_event.wait(min(30, self.cfg.poll_interval_seconds * 2))
+
+    def execute_job(self, job: Dict[str, Any]) -> None:
+        job_id = int(job["id"])
+        lease_token = str(job["lease_token"])
+        job_type = str(job.get("job_type") or "local_render")
+        payload = job.get("payload") or {}
+        idempotency_key = str(job.get("idempotency_key") or f"wkr_{job_id}_{uuid.uuid4().hex[:12]}")
+
+        self._save_state({"active_job_id": job_id, "job_type": job_type, "idempotency_key": idempotency_key})
+        self.log.info("Leased job #%s (type=%s, channel=%s)", job_id, job_type, payload.get("channel_id"))
+
+        progress_state = {"progress": 10, "stage": "leased"}
+        hb_stop = threading.Event()
+
+        def heartbeat_loop() -> None:
+            while not hb_stop.wait(self.cfg.heartbeat_interval_seconds):
+                try:
+                    self.cloud.send_heartbeat(
+                        job_id=job_id,
+                        lease_token=lease_token,
+                        progress=progress_state["progress"],
+                        stage=progress_state["stage"],
+                        telemetry=self.collect_telemetry(active_job_id=job_id),
+                        logs_tail=get_recent_logs(20),
+                    )
+                except Exception as hb_err:
+                    self.log.warning("Heartbeat failed for job #%s: %s", job_id, hb_err)
+
+        hb_thread = threading.Thread(target=heartbeat_loop, daemon=True)
+        hb_thread.start()
+
+        try:
+            if job_type in ("ollama_script", "script_rewrite"):
+                result = self._handle_ollama_script(payload, progress_state)
+            elif job_type == "ollama_embed":
+                result = self._handle_ollama_embed(payload, progress_state)
+            else:
+                result = self._handle_render_job(job_id, lease_token, payload, progress_state)
+
+            progress_state["progress"] = 100
+            progress_state["stage"] = "completed"
+            self.cloud.complete_job(
+                job_id=job_id,
+                lease_token=lease_token,
+                result=result,
+                idempotency_key=idempotency_key,
+            )
+            self.log.info("Completed job #%s successfully.", job_id)
+        except Exception as exc:
+            self.log.exception("Job #%s failed: %s", job_id, exc)
+            try:
+                self.cloud.fail_job(
+                    job_id=job_id,
+                    lease_token=lease_token,
+                    error_message=str(exc),
+                    retryable=True,
+                    logs_tail=get_recent_logs(25),
+                )
+            except Exception as report_err:
+                self.log.error("Unable to report failure for job #%s: %s", job_id, report_err)
+        finally:
+            hb_stop.set()
+            hb_thread.join(timeout=2)
+            self._clear_state()
+
+    def _handle_ollama_script(self, payload: Dict[str, Any], state: Dict[str, Any]) -> Dict[str, Any]:
+        state["progress"] = 25
+        state["stage"] = "ollama_generating"
+        topic = str(payload.get("topic") or "Creator Insight")
+        language = str(payload.get("language") or "English")
+        format_mode = str(payload.get("format_mode") or "shorts")
+        requested_model = payload.get("model")
+
+        system_prompt = (
+            "You are a senior scriptwriter for YouTube & Instagram. "
+            "Respond ONLY with valid JSON containing keys: title, hook, script, description, hashtags, suggested_scenes."
+        )
+        user_prompt = (
+            f"Topic: {topic}\nLanguage: {language}\nFormat: {format_mode}\n"
+            f"Channel Style: {payload.get('style_notes', 'Crisp educational creator')}\n"
+            f"RAG Context: {payload.get('rag_context', '')}\n"
+            f"Rewrite/Notes: {payload.get('instructions', 'Write engaging spoken lines with concrete examples.')}"
+        )
+        res = self.ollama.generate_json(system_prompt=system_prompt, user_prompt=user_prompt, model=requested_model)
+        state["progress"] = 90
+        state["stage"] = "script_ready"
+        return {
+            "provider": "ollama",
+            "model": res["model"],
+            "latency_ms": res["latency_ms"],
+            "fallback_used": res["fallback_used"],
+            "draft": res["data"],
+        }
+
+    def _handle_ollama_embed(self, payload: Dict[str, Any], state: Dict[str, Any]) -> Dict[str, Any]:
+        state["progress"] = 30
+        state["stage"] = "embedding_chunks"
+        texts = payload.get("texts") or []
+        vectors: List[List[float]] = []
+        for t in texts:
+            vectors.append(self.ollama.embed_text(str(t), model=payload.get("model")))
+        state["progress"] = 95
+        state["stage"] = "embeddings_ready"
+        return {
+            "model": payload.get("model") or self.cfg.ollama_embed_model,
+            "embeddings": vectors,
+        }
+
+    def _handle_render_job(
+        self,
+        job_id: int,
+        lease_token: str,
+        payload: Dict[str, Any],
+        state: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        job_dir = self.cfg.work_dir / f"job_{job_id}"
+        job_dir.mkdir(parents=True, exist_ok=True)
+
+        title = str(payload.get("title") or payload.get("topic") or f"Content #{job_id}")
+        script_text = str(payload.get("script") or title)
+        language = str(payload.get("language") or "English")
+        voice_name = str(payload.get("voice_name") or "en-US-AndrewNeural")
+        format_mode = str(payload.get("format_mode") or "shorts")
+        target_dur = float(payload.get("duration_seconds") or (480 if format_mode == "long_form" else 35))
+        scenes = payload.get("suggested_scenes") or []
+        asset_ids = [int(a) for a in (payload.get("asset_ids") or []) if str(a).isdigit()]
+
+        state["progress"] = 18
+        state["stage"] = "fetching_assets"
+        downloaded_assets = self.storage.fetch_authorized_assets(job_id, asset_ids, self.cfg.work_dir)
+
+        state["progress"] = 32
+        state["stage"] = "synthesizing_voice"
+        audio_path = self.audio.synthesize_voiceover(
+            text=script_text,
+            output_audio_path=job_dir / "voiceover.mp3",
+            voice_name=voice_name,
+            language=language,
+        )
+        if audio_path and audio_path.exists():
+            target_dur = max(target_dur, self.audio.probe_duration(audio_path, target_dur))
+
+        state["progress"] = 48
+        state["stage"] = "transcribing_subtitles"
+        srt_path = self.audio.transcribe_to_srt(
+            audio_path=audio_path or (job_dir / "missing.mp3"),
+            output_srt_path=job_dir / "captions.srt",
+            fallback_script=script_text,
+            duration_seconds=target_dur,
+        )
+
+        state["progress"] = 62
+        state["stage"] = "building_scenes"
+        slides = self.video.build_scene_slides(
+            scenes=scenes,
+            title=title,
+            output_dir=job_dir / "slides",
+            format_mode=format_mode,
+            source_assets=downloaded_assets,
+        )
+
+        state["progress"] = 74
+        state["stage"] = "ffmpeg_rendering"
+        width, height = self.video.get_canvas_size(format_mode)
+        output_mp4 = job_dir / f"render_{job_id}.mp4"
+        render_info = self.render.render_video(
+            slides=slides,
+            audio_path=audio_path,
+            srt_path=srt_path,
+            output_mp4_path=output_mp4,
+            duration_seconds=target_dur,
+            width=width,
+            height=height,
+            on_progress=lambda p: state.update({"progress": max(state["progress"], p)}),
+        )
+
+        state["progress"] = 92
+        state["stage"] = "uploading_artifacts"
+        uploads = self.storage.upload_rendered_outputs(
+            job_id=job_id,
+            lease_token=lease_token,
+            mp4_path=output_mp4,
+            srt_path=srt_path,
+            signed_video_upload_url=payload.get("signed_video_upload_url"),
+            signed_srt_upload_url=payload.get("signed_srt_upload_url"),
+        )
+
+        return {
+            "render": render_info,
+            "uploads": uploads,
+            "voice_generated": bool(audio_path),
+            "subtitles_generated": srt_path.exists(),
+        }
+
+    def _save_state(self, data: Dict[str, Any]) -> None:
+        self.cfg.state_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    def _clear_state(self) -> None:
+        if self.cfg.state_file.exists():
+            self.cfg.state_file.unlink(missing_ok=True)
+
+    def _recover_pending_state(self) -> None:
+        if not self.cfg.state_file.exists():
+            return
+        try:
+            prev = json.loads(self.cfg.state_file.read_text(encoding="utf-8"))
+            self.log.warning(
+                "Recovered after Windows restart; previous in-flight job #%s will be cleanly re-leased by cloud queue once lease expires.",
+                prev.get("active_job_id"),
+            )
+        except Exception:
+            pass
+        finally:
+            self._clear_state()

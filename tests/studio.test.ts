@@ -54,8 +54,12 @@ import {
   isPhotoCandidateRelevant,
   rankPhotoCandidates,
 } from '../server/services/visuals.ts';
-import { DEFAULT_CHARACTER_DESIGN, buildTrainedPromptBlock } from '../server/services/training.ts';
+import { DEFAULT_CHARACTER_DESIGN, buildTrainedPromptBlock, exportTrainingDatasetJsonl } from '../server/services/training.ts';
 import { getChannelPlanQuota, pauseOrResumeAutomation, runDueChannelAgents } from '../server/services/agent.ts';
+import { runContentQualityGate } from '../server/services/qualityGate.ts';
+import { ingestKnowledgeDocument, retrieveChannelRagContext } from '../server/services/rag.ts';
+import { buildDailyReportDigest, dispatchDailyReportForOwner } from '../server/services/reports.ts';
+import { reclaimExpiredWorkerLeases } from '../server/services/workerQueue.ts';
 
 function makeTempDb() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-test-'));
@@ -71,6 +75,9 @@ async function startTestServer(db: ReturnType<typeof openDatabase>, mockFetch?: 
     }
     if (token === 'token-user-b') {
       return { uid: 'user_b_uid', email: 'bob@example.com', emailVerified: true, name: 'Bob', authProvider: 'password' };
+    }
+    if (token === 'token-viewer') {
+      return { uid: 'user_viewer_uid', email: 'viewer@example.com', emailVerified: true, name: 'Viewer', role: 'viewer', authProvider: 'password' };
     }
     if (token === 'token-unverified') {
       return { uid: 'user_unverified', email: 'unverified@example.com', emailVerified: false, name: 'Unverified', authProvider: 'password' };
@@ -4523,6 +4530,645 @@ test('Regression: legal/courtroom headline filter, pause_or_resume_automation & 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Multi-Tenant RBAC, Emergency Stop, Audit Logs & Windows Worker Outbound Queue Lifecycle', async () => {
+  const { db, tmpDir } = makeTempDb();
+  const srv = await startTestServer(db);
+  setSchedulerPaused(true);
+
+  try {
+    // 1. Viewer role is blocked from Channel Manager & Tenant Admin mutations
+    const viewerWorkerAttempt = await fetch(`${srv.baseUrl}/api/workers/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-viewer' },
+      body: JSON.stringify({ device_name: 'BlockedViewerPC' }),
+    });
+    assert.equal(viewerWorkerAttempt.status, 403);
+
+    const viewerStopAttempt = await fetch(`${srv.baseUrl}/api/emergency-stop`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-viewer' },
+      body: JSON.stringify({ active: true }),
+    });
+    assert.equal(viewerStopAttempt.status, 403);
+
+    // 2. Tenant Admin can inspect tenant context, invite members with RBAC roles, and register a Windows worker
+    const tenantRes = await fetch(`${srv.baseUrl}/api/tenant`, {
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(tenantRes.status, 200);
+    const tenantJson = await tenantRes.json();
+    assert.equal(tenantJson.context.role, 'Tenant Admin');
+    assert.ok(Array.isArray(tenantJson.available_roles) && tenantJson.available_roles.includes('Worker'));
+
+    const inviteRes = await fetch(`${srv.baseUrl}/api/tenant/members`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ email: 'editor-a@example.com', role: 'Editor' }),
+    });
+    assert.equal(inviteRes.status, 201);
+    const inviteJson = await inviteRes.json();
+    assert.ok(inviteJson.members.some((m: { email: string; role: string }) => m.email === 'editor-a@example.com' && m.role === 'Editor'));
+
+    // 3. Emergency Stop pauses pending jobs and clears cleanly
+    const chRes = await fetch(`${srv.baseUrl}/api/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        name: 'Autonomous Worker Channel',
+        platform: 'youtube',
+        niche_id: 2,
+        content_format: 'long_video',
+        default_privacy_status: 'public',
+        execution_preference: 'local_worker',
+        duration_seconds: 600,
+      }),
+    });
+    assert.equal(chRes.status, 201);
+    const channel = await chRes.json();
+    assert.equal(channel.content_format, 'long_video');
+    assert.equal(channel.default_privacy_status, 'public');
+    assert.equal(channel.execution_preference, 'local_worker');
+
+    const enqRes = await fetch(`${srv.baseUrl}/api/workers/enqueue`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ channel_id: channel.id, job_type: 'render_local', payload: { sceneCount: 4 } }),
+    });
+    assert.equal(enqRes.status, 201);
+    const enqJson = await enqRes.json();
+    assert.equal(enqJson.execution_target, 'local_worker');
+
+    const stopOn = await fetch(`${srv.baseUrl}/api/emergency-stop`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ active: true }),
+    });
+    assert.equal(stopOn.status, 200);
+    assert.equal((await stopOn.json()).emergency_stop, true);
+    const pausedJob = db.prepare('SELECT status FROM publishing_jobs WHERE id = ?').get(enqJson.job_id) as { status: string };
+    assert.equal(pausedJob.status, 'paused_emergency');
+
+    const stopOff = await fetch(`${srv.baseUrl}/api/emergency-stop`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ active: false }),
+    });
+    assert.equal(stopOff.status, 200);
+    const resumedJob = db.prepare('SELECT status FROM publishing_jobs WHERE id = ?').get(enqJson.job_id) as { status: string };
+    assert.equal(resumedJob.status, 'pending');
+
+    // 4. Register worker token, verify Worker token is blocked from /api/channels, and verify atomic lease/heartbeat/complete
+    const regRes = await fetch(`${srv.baseUrl}/api/workers/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ device_name: 'Windows-RTX3060-Test' }),
+    });
+    assert.equal(regRes.status, 201);
+    const workerReg = await regRes.json();
+    assert.ok(String(workerReg.worker_token).startsWith('wkt_'));
+
+    const workerBlockedAdmin = await fetch(`${srv.baseUrl}/api/channels`, {
+      headers: { Authorization: `Bearer ${workerReg.worker_token}` },
+    });
+    assert.equal(workerBlockedAdmin.status, 403);
+
+    const lease1 = await fetch(`${srv.baseUrl}/v1/worker/jobs/lease`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${workerReg.worker_token}` },
+      body: JSON.stringify({
+        supported_job_types: ['render_local'],
+        hardware: { gpu_name: 'NVIDIA RTX 3060', vram_total_mb: 12288, ram_percent: 42 },
+        ollama_models: ['qwen3:8b', 'qwen3:4b', 'llama3.2:latest', 'nomic-embed-text'],
+        active_ollama_model: 'qwen3:8b',
+      }),
+    });
+    assert.equal(lease1.status, 200);
+    const lease1Json = await lease1.json();
+    assert.equal(lease1Json.job.job_id, enqJson.job_id);
+    assert.ok(lease1Json.job.lease_token);
+
+    // Concurrent second poll must NOT double-lease the same running job
+    const lease2 = await fetch(`${srv.baseUrl}/v1/worker/jobs/lease`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${workerReg.worker_token}` },
+      body: JSON.stringify({ supported_job_types: ['render_local'] }),
+    });
+    assert.equal((await lease2.json()).job, null);
+
+    const hb = await fetch(`${srv.baseUrl}/v1/worker/jobs/${enqJson.job_id}/heartbeat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${workerReg.worker_token}` },
+      body: JSON.stringify({
+        lease_token: lease1Json.job.lease_token,
+        progress: 55,
+        stage: 'ffmpeg_nvenc',
+        log_line: 'Encoding 1080p stream with h264_nvenc',
+      }),
+    });
+    assert.equal(hb.status, 200);
+    assert.equal((await hb.json()).progress, 55);
+
+    const complete1 = await fetch(`${srv.baseUrl}/v1/worker/jobs/${enqJson.job_id}/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${workerReg.worker_token}` },
+      body: JSON.stringify({
+        lease_token: lease1Json.job.lease_token,
+        result: { status: 'ok', duration_seconds: 42, model: 'qwen3:8b' },
+      }),
+    });
+    assert.equal(complete1.status, 200);
+    assert.equal((await complete1.json()).idempotent, false);
+
+    // Idempotent duplicate complete must succeed cleanly without re-applying side effects
+    const complete2 = await fetch(`${srv.baseUrl}/v1/worker/jobs/${enqJson.job_id}/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${workerReg.worker_token}` },
+      body: JSON.stringify({
+        lease_token: lease1Json.job.lease_token,
+        result: { status: 'ok' },
+      }),
+    });
+    assert.equal(complete2.status, 200);
+    assert.equal((await complete2.json()).idempotent, true);
+
+    // 5. Expired worker lease reclaim + notifications + audit trail check
+    const staleJobId = Number(
+      db
+        .prepare(
+          `INSERT INTO publishing_jobs (tenant_id, owner_uid, channel_id, job_type, execution_target, status, worker_id, lease_token, lease_expires_at, attempts, max_attempts, idempotency_key, created_at, updated_at)
+           VALUES (?, 'user_a_uid', ?, 'generate_local', 'local_worker', 'running', ?, 'stale_tok', '2020-01-01T00:00:00.000Z', 1, 3, 'stale-k1', ?, ?)`,
+        )
+        .run(tenantJson.context.tenantId, channel.id, workerReg.device_id, new Date().toISOString(), new Date().toISOString()).lastInsertRowid,
+    );
+    const reclaimed = reclaimExpiredWorkerLeases(db);
+    assert.equal(reclaimed, 1);
+    const staleAfter = db.prepare('SELECT status, stage FROM publishing_jobs WHERE id = ?').get(staleJobId) as { status: string; stage: string };
+    assert.equal(staleAfter.status, 'pending');
+    assert.equal(staleAfter.stage, 'lease_expired_requeued');
+
+    const auditRes = await fetch(`${srv.baseUrl}/api/audit-logs`, { headers: { Authorization: 'Bearer token-user-a' } });
+    assert.equal(auditRes.status, 200);
+    const auditLogs = await auditRes.json();
+    assert.ok(auditLogs.length >= 3);
+  } finally {
+    setSchedulerPaused(false);
+    await srv.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Long-Form 16:9, Storyteller Series Continuity, Templates, Quality Gate, RAG Isolation, QLoRA JSONL & Daily Reports', async () => {
+  const { db, tmpDir } = makeTempDb();
+  const safeExportDir = path.join(EXPORTS_DIR, 'user_a_uid', 'channel-qg');
+  fs.mkdirSync(safeExportDir, { recursive: true });
+  const emptyMp4 = path.join(safeExportDir, 'empty.mp4');
+  const validMp4 = path.join(safeExportDir, 'valid.mp4');
+  fs.writeFileSync(emptyMp4, Buffer.alloc(0));
+  fs.writeFileSync(validMp4, Buffer.alloc(2048, 0x41));
+
+  const mockOllama = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      if (req.url === '/api/tags') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ models: [{ name: 'qwen3:8b' }] }));
+        return;
+      }
+      if (req.url === '/api/chat') {
+        const isStoryteller = body.includes('recap_summary') || body.includes('Episode #');
+        const payload = isStoryteller
+          ? {
+              title: 'Midnight Startup Files Episode',
+              hook: 'At 2 AM every revenue graph froze except one hidden server.',
+              script:
+                'Aarav checked the terminal logs twice before realizing an autonomous backup worker was rewriting invoices across three timezones. Here is how episode continuity tracks every clue forward.',
+              description: 'Episodic Hinglish tech thriller with persistent character continuity.',
+              hashtags: ['#storyteller', '#hinglish', '#series', '#techstory', '#ai'],
+              suggested_scenes: [
+                {
+                  timestamp_range: '0-10s',
+                  visual_cue: 'Founder checking dark server telemetry',
+                  narration_line: 'At 2 AM every revenue graph froze except one hidden server.',
+                  image_search_query: 'developer dark desk analytics',
+                  visual_mode: 'character',
+                  key_term: 'Episode Hook',
+                  term_explanation: 'Opens the continuing investigation cleanly.',
+                  relevant_example: 'Server logs show unexpected midnight activity.',
+                },
+              ],
+              chapters: [{ timestamp: '00:00', title: 'Midnight Alert', summary: 'Log discovery' }],
+              claims_to_check: [],
+              sourced_facts: [],
+              creative_suggestions: ['Hold dramatic pause before reveal'],
+              cited_source_urls: [],
+              recap_summary: 'Aarav traced the 2 AM billing anomaly to a hidden worker node.',
+              continuity_notes: 'Keep Aarav suspicious of the CFO and preserve the red USB drive prop.',
+              next_episode_hook: 'Next episode uncovers who issued the worker token.',
+              future_episode_ideas: ['Episode 2: Token Audit', 'Episode 3: The Vault'],
+              characters: [{ name: 'Aarav', role: 'Lead Investigator', voice_profile: 'Charon', personality: 'Sharp and methodical' }],
+            }
+          : {
+              title: 'Complete Guide to Local AI Workflows (16:9)',
+              hook: 'Running local models alongside cloud AI saves quota and keeps raw footage private.',
+              script:
+                'Chapter one covers hardware allocation on a twelve gigabyte GPU. Chapter two explains hybrid routing between Gemini planning and Ollama script rewrites. Chapter three demonstrates automated quality checks before public YouTube upload.',
+              description: 'Comprehensive 16:9 architecture walkthrough for hybrid local and cloud AI video pipelines.',
+              hashtags: ['#longform', '#ollama', '#gemini', '#youtube', '#automation'],
+              suggested_scenes: [
+                {
+                  timestamp_range: '0-20s',
+                  visual_cue: 'Architecture overview diagram',
+                  narration_line: 'Running local models alongside cloud AI saves quota and keeps raw footage private.',
+                  image_search_query: 'computer workstation dual monitor',
+                  visual_mode: 'photo',
+                  key_term: 'Hybrid Routing',
+                  term_explanation: 'Splits planning vs rewriting workloads automatically.',
+                  relevant_example: 'Gemini plans weekly topics while Ollama adapts drafts locally.',
+                },
+              ],
+              chapters: [
+                { timestamp: '00:00', title: 'Hardware Architecture', summary: 'RTX 3060 sizing' },
+                { timestamp: '03:00', title: 'Hybrid Routing', summary: 'Gemini + Ollama failover' },
+              ],
+              claims_to_check: [],
+              sourced_facts: [],
+              creative_suggestions: ['Show clear chapter cards'],
+              cited_source_urls: [],
+            };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ model: 'qwen3:8b', message: { role: 'assistant', content: JSON.stringify(payload) } }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+
+  await new Promise<void>((resolve) => mockOllama.listen(0, '127.0.0.1', () => resolve()));
+  const ollamaPort = (mockOllama.address() as { port: number }).port;
+  const srv = await startTestServer(db);
+  const prevResendKey = config.resendApiKey;
+  const prevGeminiKey = config.geminiApiKey;
+
+  try {
+    config.geminiApiKey = ''; // Force Ollama path deterministically in unit test
+
+    await fetch(`${srv.baseUrl}/api/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        llm_provider: 'ollama',
+        ollama_url: `http://127.0.0.1:${ollamaPort}`,
+        ollama_model: 'qwen3:8b',
+      }),
+    });
+
+    const chRes = await fetch(`${srv.baseUrl}/api/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ name: 'Long-Form Studio', platform: 'youtube', niche_id: 2, content_format: 'long_video' }),
+    });
+    const channel = await chRes.json();
+
+    // 1. Templates CRUD
+    const tplList = await (await fetch(`${srv.baseUrl}/api/templates`, { headers: { Authorization: 'Bearer token-user-a' } })).json();
+    assert.ok(tplList.some((t: { is_system: boolean }) => t.is_system));
+
+    const createTpl = await fetch(`${srv.baseUrl}/api/templates`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ name: '16:9 Documentary Test', content_format: 'long_video', aspect_ratio: '16:9', duration_seconds: 600 }),
+    });
+    assert.equal(createTpl.status, 201);
+    const tpl = await createTpl.json();
+
+    const delTpl = await fetch(`${srv.baseUrl}/api/templates/${tpl.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(delTpl.status, 200);
+
+    // 2. RAG Memory Ingestion & Strict Cross-Tenant Isolation
+    const tenantA = db.prepare("SELECT tenant_id FROM channels WHERE id = ?").get(channel.id) as { tenant_id: string };
+    const ing = await ingestKnowledgeDocument(db, {
+      tenantId: tenantA.tenant_id,
+      ownerUid: 'user_a_uid',
+      channelId: channel.id,
+      sourceType: 'brand_note',
+      title: 'RTX 3060 Hybrid Architecture Rule',
+      text: 'Always use qwen3:8b for local script rewrites and reserve Gemini 2.5 Flash for deep weekly topic planning and analytics reviews.',
+    });
+    assert.equal(ing.insertedChunks, 1);
+
+    const ragMatchA = await retrieveChannelRagContext(db, {
+      tenantId: tenantA.tenant_id,
+      ownerUid: 'user_a_uid',
+      channelId: channel.id,
+      query: 'qwen3:8b script rewrites Gemini analytics',
+    });
+    assert.equal(ragMatchA.matches.length, 1);
+
+    const ragLeakB = await retrieveChannelRagContext(db, {
+      tenantId: 'tenant_user_b_uid',
+      ownerUid: 'user_b_uid',
+      query: 'qwen3:8b script rewrites Gemini analytics',
+    });
+    assert.equal(ragLeakB.matches.length, 0, 'RAG query must enforce strict tenant_id isolation');
+
+    // 3. Long-Form 16:9 Generation + Usage Ledger
+    const lfRes = await fetch(`${srv.baseUrl}/api/long-form/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        channel_id: channel.id,
+        topic: 'Complete Guide to Local AI Workflows',
+        duration_seconds: 600,
+        language: 'English',
+      }),
+    });
+    assert.equal(lfRes.status, 201);
+    const lfJson = await lfRes.json();
+    assert.equal(lfJson.aspect_ratio, '16:9');
+    assert.equal(lfJson.content_format, 'long_video');
+    assert.ok(lfJson.rag_matches_used >= 1);
+
+    // 4. Storyteller Series Episode Continuity (Ep 1 -> Ep 2)
+    const ep1Res = await fetch(`${srv.baseUrl}/api/episodes/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        channel_id: channel.id,
+        series_title: 'Midnight Startup Files',
+        premise: 'A founder uncovers hidden midnight billing jobs on a local server.',
+        language: 'Hinglish',
+        format_mode: 'long_form',
+        duration_seconds: 300,
+      }),
+    });
+    assert.equal(ep1Res.status, 201);
+    const ep1 = await ep1Res.json();
+    assert.equal(ep1.draft.suggested_scenes.length >= 1, true);
+
+    const ep2Res = await fetch(`${srv.baseUrl}/api/episodes/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        channel_id: channel.id,
+        series_id: ep1.series_id,
+        series_title: 'Midnight Startup Files',
+        premise: 'Aarav inspects the worker token audit logs to find who started the job.',
+        language: 'Hinglish',
+      }),
+    });
+    assert.equal(ep2Res.status, 201);
+    const epsList = await (await fetch(`${srv.baseUrl}/api/episodes?channel_id=${channel.id}`, { headers: { Authorization: 'Bearer token-user-a' } })).json();
+    assert.equal(epsList.length, 2);
+    assert.equal(epsList[0].episode_number, 1);
+    assert.equal(epsList[1].episode_number, 2);
+
+    // 5. Content Quality Gate validation
+    const now = new Date().toISOString();
+    const corruptProjId = Number(
+      db
+        .prepare(
+          `INSERT INTO content_projects (tenant_id, owner_uid, channel_id, title, topic, script, description, hashtags_json, duration_seconds, rendered_path, status, created_at, updated_at)
+           VALUES (?, 'user_a_uid', ?, 'Valid Title Here', 'Topic', 'Valid spoken script content for check.', 'Detailed video description over twenty characters.', '["#ai"]', 30, ?, 'ready', ?, ?)`,
+        )
+        .run(tenantA.tenant_id, channel.id, emptyMp4, now, now).lastInsertRowid,
+    );
+    const corruptQg = await runContentQualityGate(db, 'user_a_uid', corruptProjId, { persist: true, notifyOnFail: true });
+    assert.equal(corruptQg.passed, false);
+    assert.ok(corruptQg.issues.some((i) => i.code === 'CORRUPT_VIDEO_SIZE'));
+
+    db.prepare('UPDATE content_projects SET rendered_path = ? WHERE id = ?').run(validMp4, corruptProjId);
+    const passQg = await runContentQualityGate(db, 'user_a_uid', corruptProjId, { persist: true, notifyOnFail: false });
+    assert.equal(passQg.passed, true);
+
+    // 6. QLoRA JSONL Deduplication & Filtering
+    await fetch(`${srv.baseUrl}/api/training/examples`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        channel_id: channel.id,
+        user_prompt: 'Explain local RAG in 30s',
+        ideal_output: 'RAG grounds every AI script inside your verified channel notes without hallucinations.',
+        quality_score: 92,
+      }),
+    });
+    await fetch(`${srv.baseUrl}/api/training/examples`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        channel_id: channel.id,
+        user_prompt: 'Explain local RAG in 30s',
+        ideal_output: 'Duplicate copy that should be deduplicated automatically during export.',
+        quality_score: 88,
+      }),
+    });
+    await fetch(`${srv.baseUrl}/api/training/examples`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        channel_id: channel.id,
+        user_prompt: 'Low quality prompt',
+        ideal_output: 'Low quality draft below min score threshold.',
+        quality_score: 20,
+      }),
+    });
+    const ds = exportTrainingDatasetJsonl(db, 'user_a_uid', { channelId: channel.id, minScore: 60 });
+    assert.equal(ds.deduplicatedCount, 1);
+    assert.ok(ds.rejectedCount >= 2);
+    assert.ok(ds.jsonl.includes('Explain local RAG in 30s'));
+
+    // 7. Daily 10:00 AM IST Email Report Digest & Duplicate-Send Prevention
+    const digest = buildDailyReportDigest(db, { ownerUid: 'user_a_uid', tenantId: tenantA.tenant_id, reportDate: '2026-12-06' });
+    assert.equal(digest.timezone, 'Asia/Kolkata');
+    assert.equal(digest.reportDate, '2026-12-06');
+
+    config.resendApiKey = 're_test_mock_key';
+    let emailRequests = 0;
+    const mockResendFetch: typeof fetch = async () => {
+      emailRequests++;
+      return new Response(JSON.stringify({ id: 'email_123' }), { status: 200 });
+    };
+
+    const send1 = await dispatchDailyReportForOwner(db, {
+      ownerUid: 'user_a_uid',
+      tenantId: tenantA.tenant_id,
+      recipientEmail: 'alice@example.com',
+      reportDate: '2026-12-06',
+      fetchFn: mockResendFetch,
+    });
+    assert.equal(send1.status, 'sent');
+    assert.equal(emailRequests, 1);
+
+    // Same owner + IST date must skip without force=true
+    const send2 = await dispatchDailyReportForOwner(db, {
+      ownerUid: 'user_a_uid',
+      tenantId: tenantA.tenant_id,
+      recipientEmail: 'alice@example.com',
+      reportDate: '2026-12-06',
+      fetchFn: mockResendFetch,
+    });
+    assert.equal(send2.status, 'duplicate_skipped');
+    assert.equal(emailRequests, 1);
+  } finally {
+    config.resendApiKey = prevResendKey;
+    config.geminiApiKey = prevGeminiKey;
+    await srv.close();
+    await new Promise<void>((resolve) => mockOllama.close(() => resolve()));
+    db.close();
+    fs.rmSync(safeExportDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Regression: Background async render reads content_format/execution_target cleanly and recovers stalled format_mode jobs', async () => {
+  const { db, tmpDir } = makeTempDb();
+  const srv = await startTestServer(db);
+  setSchedulerPaused(false);
+  const safeExportDir = path.join(EXPORTS_DIR, 'user_a_uid');
+
+  try {
+    // 1. Cloud async render path
+    const chRes = await fetch(`${srv.baseUrl}/api/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        name: 'Async Render Fix Channel',
+        platform: 'youtube',
+        niche_id: 2,
+        content_format: 'short',
+        execution_preference: 'cloud',
+        duration_seconds: 15,
+      }),
+    });
+    assert.equal(chRes.status, 201);
+    const channel = await chRes.json();
+
+    const now = new Date().toISOString();
+    const draftInfo = db
+      .prepare(
+        `INSERT INTO content_projects (
+           tenant_id, owner_uid, channel_id, title, hook, topic, language, duration_seconds,
+           content_format, aspect_ratio, tone, script, description, scenes_json,
+           presenter_mode, subtitle_style, approval_status, status, created_at, updated_at
+         ) VALUES ('ten_user_a_uid', 'user_a_uid', ?, 'Compound Interest Basics', 'Start early.', 'Compound Interest', 'English', 12, 'short', '9:16', 'Educational', 'Compounding rewards consistency over time.', 'Short guide.', ?, 'character_only', 'Minimal', 'approved', 'draft', ?, ?)`,
+      )
+      .run(
+        channel.id,
+        JSON.stringify([
+          {
+            timestamp_range: '00:00-00:12',
+            visual_cue: 'Animated explainer breaks down compounding',
+            narration_line: 'Compounding rewards consistency over time.',
+            visual_mode: 'character',
+            key_term: 'Compounding',
+            term_explanation: 'Returns earning extra returns every cycle.',
+          },
+        ]),
+        now,
+        now,
+      );
+    const contentId = Number(draftInfo.lastInsertRowid);
+
+    // Seed a stalled render job with the exact previous SQL error and verify recoverInterruptedJobs requeues it
+    const stalledJobInfo = db
+      .prepare(
+        `INSERT INTO publishing_jobs (
+           tenant_id, owner_uid, channel_id, content_id, job_type, execution_target,
+           status, stage, progress, attempts, max_attempts, error, next_retry_at,
+           idempotency_key, created_at, updated_at
+         ) VALUES ('ten_user_a_uid', 'user_a_uid', ?, ?, 'render', 'cloud', 'pending', 'queued_render', 0, 1, 3, 'no such column: format_mode', '2099-01-01T00:00:00.000Z', 'stalled-format-mode-fix', ?, ?)`,
+      )
+      .run(channel.id, contentId, now, now);
+    const stalledJobId = Number(stalledJobInfo.lastInsertRowid);
+
+    const recoveredCount = recoverInterruptedJobs(db);
+    assert.ok(recoveredCount >= 1);
+
+    const processed = await processNextPendingJob(db, false);
+    assert.equal(processed, true);
+
+    const jobAfter = db.prepare('SELECT status, stage, progress, error FROM publishing_jobs WHERE id = ?').get(stalledJobId) as {
+      status: string;
+      stage: string;
+      progress: number;
+      error: string | null;
+    };
+    assert.equal(jobAfter.status, 'ready');
+    assert.equal(jobAfter.progress, 100);
+    assert.equal(jobAfter.error, null);
+
+    // 2. Local worker routing path must set execution_target = 'local_worker' without crashing
+    const wkChRes = await fetch(`${srv.baseUrl}/api/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        name: 'Local Worker Routed Channel',
+        platform: 'youtube',
+        niche_id: 2,
+        content_format: 'long_video',
+        execution_preference: 'local_worker',
+        duration_seconds: 300,
+      }),
+    });
+    assert.equal(wkChRes.status, 201);
+    const wkChannel = await wkChRes.json();
+
+    const regRes = await fetch(`${srv.baseUrl}/api/workers/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ device_name: 'RTX3060-RenderTest' }),
+    });
+    assert.equal(regRes.status, 201);
+
+    const wkDraftInfo = db
+      .prepare(
+        `INSERT INTO content_projects (
+           tenant_id, owner_uid, channel_id, title, hook, topic, language, duration_seconds,
+           content_format, aspect_ratio, tone, script, description, scenes_json,
+           presenter_mode, subtitle_style, approval_status, status, created_at, updated_at
+         ) VALUES ('ten_user_a_uid', 'user_a_uid', ?, 'Local Render Routing', 'Hook.', 'Local AI', 'English', 300, 'long_video', '16:9', 'Technical', 'Script text.', 'Desc.', '[]', 'photo_first', 'Minimal', 'approved', 'draft', ?, ?)`,
+      )
+      .run(wkChannel.id, now, now);
+    const wkContentId = Number(wkDraftInfo.lastInsertRowid);
+
+    const wkJobInfo = db
+      .prepare(
+        `INSERT INTO publishing_jobs (
+           tenant_id, owner_uid, channel_id, content_id, job_type, execution_target,
+           status, stage, progress, attempts, max_attempts, idempotency_key, created_at, updated_at
+         ) VALUES ('ten_user_a_uid', 'user_a_uid', ?, ?, 'render', 'cloud', 'pending', 'queued_render', 0, 0, 3, 'wk-route-check-1', ?, ?)`,
+      )
+      .run(wkChannel.id, wkContentId, now, now);
+    const wkJobId = Number(wkJobInfo.lastInsertRowid);
+
+    const routed = await processNextPendingJob(db, false);
+    assert.equal(routed, true);
+
+    const wkJobAfter = db.prepare('SELECT status, stage, execution_target, error FROM publishing_jobs WHERE id = ?').get(wkJobId) as {
+      status: string;
+      stage: string;
+      execution_target: string;
+      error: string | null;
+    };
+    assert.equal(wkJobAfter.status, 'pending');
+    assert.equal(wkJobAfter.stage, 'awaiting_local_worker');
+    assert.equal(wkJobAfter.execution_target, 'local_worker');
+    assert.equal(wkJobAfter.error, null);
+  } finally {
+    setSchedulerPaused(false);
+    await srv.close();
+    db.close();
+    fs.rmSync(safeExportDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
 
 
 

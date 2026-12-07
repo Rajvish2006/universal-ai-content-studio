@@ -3,6 +3,7 @@ import { config, redactSecrets, validateOllamaUrl } from '../config.ts';
 
 export interface DraftGenerationInput {
   platform: 'youtube' | 'instagram';
+  formatMode?: 'shorts' | 'long_form' | 'storyteller';
   niche: string;
   topic: string;
   language: string;
@@ -13,6 +14,7 @@ export interface DraftGenerationInput {
   cta?: string;
   angle?: string;
   trainedSystemContext?: string;
+  ragContext?: string;
   sourceMaterial?: {
     title?: string;
     url?: string;
@@ -40,6 +42,13 @@ export interface SourcedFact {
   source_url: string;
 }
 
+export interface LongFormChapter {
+  chapter_number: number;
+  title: string;
+  timestamp_range: string;
+  summary: string;
+}
+
 export interface StructuredDraftOutput {
   title: string;
   hook: string;
@@ -51,6 +60,10 @@ export interface StructuredDraftOutput {
   creative_suggestions: string[];
   claims_to_check: string[];
   cited_source_urls: string[];
+  chapters?: LongFormChapter[];
+  thumbnail_title?: string;
+  intro_hook?: string;
+  outro_cta?: string;
   provider: 'gemini' | 'ollama';
   model: string;
 }
@@ -136,11 +149,16 @@ export interface LLMProvider {
 }
 
 function buildDraftPrompt(input: DraftGenerationInput): string {
-  const durationSec = Math.min(180, Math.max(10, Number(input.durationSeconds) || 35));
-  const targetWords = Math.max(70, Math.round(durationSec * 2.6));
+  const formatMode = input.formatMode || 'shorts';
+  const maxAllowedDur = formatMode === 'long_form' || formatMode === 'storyteller' ? 2400 : 180;
+  const durationSec = Math.min(maxAllowedDur, Math.max(10, Number(input.durationSeconds) || (formatMode === 'long_form' ? 480 : 35)));
+  const targetWords = Math.max(70, Math.round(durationSec * 2.5));
   const minWords = Math.max(55, Math.round(targetWords * 0.85));
   const maxWords = Math.round(targetWords * 1.25);
-  const sceneCount = Math.min(8, Math.max(4, Math.round(durationSec / 7)));
+  const sceneCount = formatMode === 'long_form'
+    ? Math.min(18, Math.max(8, Math.round(durationSec / 45)))
+    : Math.min(8, Math.max(4, Math.round(durationSec / 7)));
+  const isHinglish = /hinglish/i.test(input.language || '');
 
   const sourceBlock = input.sourceMaterial
     ? [
@@ -155,10 +173,10 @@ function buildDraftPrompt(input: DraftGenerationInput): string {
     : 'SOURCE MATERIAL: None provided. Stick strictly to accurate real-world concepts about the topic and list factual statements in claims_to_check.';
 
   return [
-    `Create a sharply focused, accurate, ready-to-produce short-form video production package for ${input.platform === 'youtube' ? 'YouTube Shorts' : 'Instagram Reels'}.`,
+    `Create a sharply focused, accurate, ready-to-produce ${formatMode === 'long_form' ? 'long-form 16:9 YouTube video' : formatMode === 'storyteller' ? 'episodic storyteller video' : input.platform === 'youtube' ? 'YouTube Shorts' : 'Instagram Reels'} production package.`,
     `Niche: ${input.niche}`,
     `EXACT TOPIC TO COVER: ${input.topic}`,
-    `Language: ${input.language}`,
+    `Language: ${input.language}${isHinglish ? ' (Use natural conversational Roman-script Hinglish blending Hindi & clear English tech/finance/story terms — e.g. "Aaj hum samjhenge ki...", readable in captions)' : ''}`,
     `Target audience: ${input.audience || 'General viewers interested in ' + input.niche}`,
     `Target duration: ${durationSec} seconds (aim for ${minWords}-${maxWords} spoken words total)`,
     `Tone: ${input.tone || 'Clear and informative'}`,
@@ -166,6 +184,7 @@ function buildDraftPrompt(input: DraftGenerationInput): string {
     input.angle ? `Key angle / viewer question to answer: ${input.angle}` : '',
     input.cta ? `Requested Call-To-Action (CTA): ${input.cta}` : '',
     input.trainedSystemContext ? `\n${input.trainedSystemContext}\n` : '',
+    input.ragContext ? `\nCHANNEL MEMORY & PAST PERFORMANCE CONTEXT (use these proven lessons):\n${input.ragContext}\n` : '',
     sourceBlock,
     '',
     'Strict topic-relevance & quality rules:',
@@ -1570,4 +1589,305 @@ export function selectBestScriptCandidate<
     })),
   };
 }
+
+export type AiTaskKind =
+  | 'research'
+  | 'topic_analysis'
+  | 'content_planning'
+  | 'complex_scripts'
+  | 'metadata'
+  | 'strategic_analysis'
+  | 'script_rewriting'
+  | 'content_adaptation'
+  | 'local_generation'
+  | 'feedback_analysis'
+  | 'rag_retrieval';
+
+const GEMINI_PREFERRED_TASKS = new Set<AiTaskKind>([
+  'research',
+  'topic_analysis',
+  'content_planning',
+  'complex_scripts',
+  'metadata',
+  'strategic_analysis',
+]);
+
+export interface RoutedAiJsonResult {
+  data: Record<string, unknown>;
+  provider: 'gemini' | 'ollama';
+  model: string;
+  latencyMs: number;
+  fallbackFrom?: string;
+}
+
+export async function routeAiJsonTask(params: {
+  taskKind: AiTaskKind;
+  systemText: string;
+  promptText: string;
+  geminiModel?: string;
+  ollamaUrl?: string;
+  ollamaModel?: string;
+  allowCloudFallback?: boolean;
+  freeTierOnly?: boolean;
+}): Promise<RoutedAiJsonResult> {
+  const preferGemini = GEMINI_PREFERRED_TASKS.has(params.taskKind);
+  const primary: 'gemini' | 'ollama' = preferGemini ? 'gemini' : 'ollama';
+  const secondary: 'gemini' | 'ollama' = primary === 'gemini' ? 'ollama' : 'gemini';
+
+  const runOnGemini = async (): Promise<RoutedAiJsonResult> => {
+    if (!config.geminiApiKey) {
+      throw new ProviderError('GEMINI_API_KEY is not configured.', 503, 'MISSING_GEMINI_KEY', false);
+    }
+    const ai = new GoogleGenAI({
+      apiKey: config.geminiApiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+    const chain = buildGeminiFallbackChain(
+      params.geminiModel || config.geminiModel || config.geminiAgentModel || 'gemini-4-hydrogen',
+      params.freeTierOnly ?? true,
+    );
+    let lastErr: unknown = null;
+    for (const modelId of chain) {
+      const started = Date.now();
+      try {
+        const res = await ai.models.generateContent({
+          model: modelId,
+          contents: `${params.systemText}\n\n${params.promptText}\n\nReturn ONLY a valid JSON object.`,
+          config: { responseMimeType: 'application/json' },
+        });
+        const parsed = extractJsonFromModelText(res.text || '');
+        if (!parsed || typeof parsed !== 'object') {
+          throw new ProviderError('Gemini returned non-object JSON.', 502, 'MALFORMED_OUTPUT', true);
+        }
+        return {
+          data: parsed as Record<string, unknown>,
+          provider: 'gemini',
+          model: modelId,
+          latencyMs: Math.max(1, Date.now() - started),
+        };
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new ProviderError('Gemini task failed.', 502, 'PROVIDER_ERROR', true);
+  };
+
+  const runOnOllama = async (): Promise<RoutedAiJsonResult> => {
+    const url = (params.ollamaUrl || config.ollamaUrl || '').trim();
+    const model = (params.ollamaModel || config.ollamaModel || 'qwen3:8b').trim();
+    const provider = new OllamaProvider(url, model);
+    const started = Date.now();
+    const res = await provider.generateJson(params.systemText, params.promptText, model);
+    return {
+      data: res.data,
+      provider: 'ollama',
+      model: res.model,
+      latencyMs: Math.max(1, Date.now() - started),
+    };
+  };
+
+  try {
+    return primary === 'gemini' ? await runOnGemini() : await runOnOllama();
+  } catch (primaryErr) {
+    if (secondary === 'gemini' && params.allowCloudFallback === false) {
+      throw primaryErr;
+    }
+    try {
+      const alt = secondary === 'gemini' ? await runOnGemini() : await runOnOllama();
+      return {
+        ...alt,
+        fallbackFrom: primary,
+      };
+    } catch {
+      throw primaryErr;
+    }
+  }
+}
+
+export async function generateLongFormVideoDraft(params: {
+  input: DraftGenerationInput;
+  primaryProvider: 'gemini' | 'ollama';
+  geminiModel?: string;
+  ollamaUrl?: string;
+  ollamaModel?: string;
+  freeTierOnly?: boolean;
+}): Promise<StructuredDraftOutput & { chapters: LongFormChapter[]; thumbnail_title: string; intro_hook: string; outro_cta: string }> {
+  const durationSec = Math.min(2400, Math.max(180, Number(params.input.durationSeconds) || 480));
+  const chapterCount = Math.min(10, Math.max(4, Math.round(durationSec / 90)));
+  const routed = await routeAiJsonTask({
+    taskKind: 'complex_scripts',
+    systemText:
+      'You are an executive YouTube long-form scriptwriter and showrunner. Return ONLY valid JSON with keys: title, thumbnail_title, intro_hook, hook, script, description, hashtags, chapters, suggested_scenes, outro_cta, creative_suggestions, claims_to_check.',
+    promptText: [
+      buildDraftPrompt({ ...params.input, formatMode: 'long_form', durationSeconds: durationSec }),
+      '',
+      `LONG-FORM REQUIREMENTS (${Math.round(durationSec / 60)} min YouTube video, 16:9):`,
+      `- Include "thumbnail_title": punchy 3-5 word clickable thumbnail headline.`,
+      `- Include "intro_hook": 2-sentence cold open teaser setting stakes.`,
+      `- Include "outro_cta": memorable closing summary + next video tease.`,
+      `- Include "chapters": ${chapterCount} structured chapters with fields: chapter_number, title, timestamp_range, summary.`,
+      `- Include ${Math.min(16, Math.max(8, chapterCount * 2))} detailed "suggested_scenes" distributed smoothly across 0-${durationSec}s with key_term, term_explanation, relevant_example, and narration_line.`,
+    ].join('\n'),
+    geminiModel: params.geminiModel,
+    ollamaUrl: params.ollamaUrl,
+    ollamaModel: params.ollamaModel,
+    freeTierOnly: params.freeTierOnly,
+  });
+
+  const validated = validateStructuredDraftPayload(
+    routed.data,
+    routed.provider,
+    routed.model,
+    params.input.sourceMaterial?.url,
+    durationSec,
+    params.input.topic,
+  );
+  const rawChapters = Array.isArray(routed.data.chapters) ? routed.data.chapters : [];
+  const chapters: LongFormChapter[] =
+    rawChapters.length > 0
+      ? rawChapters.map((c, idx) => {
+          const obj = (c && typeof c === 'object' ? c : {}) as Record<string, unknown>;
+          return {
+            chapter_number: Number(obj.chapter_number) || idx + 1,
+            title: String(obj.title || `Chapter ${idx + 1}`).trim(),
+            timestamp_range: String(obj.timestamp_range || '').trim(),
+            summary: String(obj.summary || '').trim(),
+          };
+        })
+      : validated.suggested_scenes.slice(0, chapterCount).map((sc, idx) => ({
+          chapter_number: idx + 1,
+          title: sc.key_term || sc.visual_motif || `Chapter ${idx + 1}`,
+          timestamp_range: sc.timestamp_range,
+          summary: sc.term_explanation || sc.narration_line.slice(0, 120),
+        }));
+
+  const thumbnail_title = String(routed.data.thumbnail_title || validated.title.slice(0, 42)).trim();
+  const intro_hook = String(routed.data.intro_hook || validated.hook).trim();
+  const outro_cta = String(routed.data.outro_cta || params.input.cta || 'Subscribe for part two.').trim();
+
+  return {
+    ...validated,
+    chapters,
+    thumbnail_title,
+    intro_hook,
+    outro_cta,
+  };
+}
+
+export interface StorytellerCharacter {
+  name: string;
+  role: string;
+  voice_profile: string;
+  personality: string;
+}
+
+export interface StorytellerEpisodePackage {
+  draft: StructuredDraftOutput;
+  episode_number: number;
+  series_title: string;
+  recap_summary: string;
+  continuity_notes: string;
+  next_episode_hook: string;
+  future_episode_ideas: string[];
+  characters: StorytellerCharacter[];
+}
+
+export async function generateStorytellerEpisodeDraft(params: {
+  seriesTitle: string;
+  episodeNumber: number;
+  premise: string;
+  language: string;
+  formatMode?: 'shorts' | 'long_form';
+  durationSeconds?: number;
+  characters: StorytellerCharacter[];
+  previousEpisodes: Array<{ episode_number: number; title: string; recap_summary: string; continuity_notes: string }>;
+  niche: string;
+  audience: string;
+  geminiModel?: string;
+  ollamaUrl?: string;
+  ollamaModel?: string;
+  freeTierOnly?: boolean;
+}): Promise<StorytellerEpisodePackage> {
+  const durationSec = Math.max(30, Number(params.durationSeconds) || (params.formatMode === 'long_form' ? 420 : 55));
+  const priorBlock = params.previousEpisodes.length > 0
+    ? params.previousEpisodes
+        .map(
+          (ep) =>
+            `Episode ${ep.episode_number} ("${ep.title}"): Recap=${ep.recap_summary} | Continuity=${ep.continuity_notes}`,
+        )
+        .join('\n')
+    : 'This is Episode 1 (series premiere). Establish memorable characters and the central conflict.';
+
+  const charBlock = params.characters.length > 0
+    ? params.characters.map((c) => `- ${c.name} (${c.role}, voice=${c.voice_profile}): ${c.personality}`).join('\n')
+    : 'Introduce 2-3 recurring named characters with distinct voice cues.';
+
+  const routed = await routeAiJsonTask({
+    taskKind: 'complex_scripts',
+    systemText:
+      'You are an episodic narrative series creator maintaining strict character and plot continuity. Return ONLY valid JSON.',
+    promptText: [
+      `Series Title: ${params.seriesTitle}`,
+      `Episode Number: ${params.episodeNumber}`,
+      `Series Premise / Arc: ${params.premise}`,
+      `Language: ${params.language}`,
+      `Target Duration: ${durationSec}s`,
+      `Persistent Characters:\n${charBlock}`,
+      `Previous Episodes Memory:\n${priorBlock}`,
+      '',
+      'Return JSON with keys: title, hook, script, description, hashtags, suggested_scenes, creative_suggestions, claims_to_check, recap_summary (concise 1-2 sentence recap to anchor future episodes), continuity_notes (facts/props/relationships to keep consistent), next_episode_hook (cliffhanger or teaser), future_episode_ideas (3 short follow-up episode pitches), characters (updated list of {name, role, voice_profile, personality}).',
+      buildDraftPrompt({
+        platform: 'youtube',
+        formatMode: 'storyteller',
+        niche: params.niche,
+        topic: `${params.seriesTitle} Episode ${params.episodeNumber}: ${params.premise}`,
+        language: params.language,
+        audience: params.audience,
+        durationSeconds: durationSec,
+        tone: 'Cinematic narrative',
+        style: 'Episodic Storyteller',
+      }),
+    ].join('\n'),
+    geminiModel: params.geminiModel,
+    ollamaUrl: params.ollamaUrl,
+    ollamaModel: params.ollamaModel,
+    freeTierOnly: params.freeTierOnly,
+  });
+
+  const validated = validateStructuredDraftPayload(
+    routed.data,
+    routed.provider,
+    routed.model,
+    undefined,
+    durationSec,
+    params.premise,
+  );
+
+  const rawChars = Array.isArray(routed.data.characters) ? routed.data.characters : params.characters;
+  const characters: StorytellerCharacter[] = rawChars
+    .map((c) => {
+      const obj = (c && typeof c === 'object' ? c : {}) as Record<string, unknown>;
+      return {
+        name: String(obj.name || '').trim(),
+        role: String(obj.role || 'Narrator').trim(),
+        voice_profile: String(obj.voice_profile || 'Kore').trim(),
+        personality: String(obj.personality || '').trim(),
+      };
+    })
+    .filter((c) => Boolean(c.name));
+
+  return {
+    draft: validated,
+    episode_number: params.episodeNumber,
+    series_title: params.seriesTitle,
+    recap_summary: String(routed.data.recap_summary || validated.description).trim().slice(0, 600),
+    continuity_notes: String(routed.data.continuity_notes || '').trim().slice(0, 800),
+    next_episode_hook: String(routed.data.next_episode_hook || '').trim().slice(0, 400),
+    future_episode_ideas: Array.isArray(routed.data.future_episode_ideas)
+      ? routed.data.future_episode_ideas.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 5)
+      : [],
+    characters: characters.length > 0 ? characters : params.characters,
+  };
+}
+
 

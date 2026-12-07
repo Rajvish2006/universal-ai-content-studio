@@ -538,3 +538,130 @@ export async function createOllamaTrainedModel(params: {
     status: body.status || 'success',
   };
 }
+
+export interface TrainingDatasetRecord {
+  instruction: string;
+  input: string;
+  output: string;
+  source: string;
+  quality_score: number;
+}
+
+export function exportTrainingDatasetJsonl(
+  db: Database.Database,
+  ownerUid: string,
+  options?: { channelId?: number; minScore?: number },
+): {
+  jsonl: string;
+  recordsCount: number;
+  deduplicatedCount: number;
+  rejectedCount: number;
+} {
+  const minScore = options?.minScore ?? 60;
+  const seenInstructions = new Set<string>();
+  const validRecords: TrainingDatasetRecord[] = [];
+  let rejectedCount = 0;
+
+  const pushCandidate = (rec: TrainingDatasetRecord) => {
+    const norm = `${rec.instruction}::${rec.input}`.trim().toLowerCase().replace(/\s+/g, ' ');
+    if (!rec.instruction.trim() || rec.output.trim().length < 25 || rec.quality_score < minScore) {
+      rejectedCount++;
+      return;
+    }
+    if (seenInstructions.has(norm)) {
+      rejectedCount++;
+      return;
+    }
+    seenInstructions.add(norm);
+    validRecords.push(rec);
+  };
+
+  // 1) Explicit curated training_examples table
+  const exRows = options?.channelId
+    ? (db
+        .prepare(
+          `SELECT user_prompt, ideal_output, quality_score, source_type
+           FROM training_examples
+           WHERE owner_uid = ? AND (channel_id = ? OR channel_id IS NULL) AND approved = 1
+           ORDER BY quality_score DESC, created_at DESC LIMIT 200`,
+        )
+        .all(ownerUid, options.channelId) as Array<Record<string, unknown>>)
+    : (db
+        .prepare(
+          `SELECT user_prompt, ideal_output, quality_score, source_type
+           FROM training_examples
+           WHERE owner_uid = ? AND approved = 1
+           ORDER BY quality_score DESC, created_at DESC LIMIT 200`,
+        )
+        .all(ownerUid) as Array<Record<string, unknown>>);
+
+  for (const r of exRows) {
+    pushCandidate({
+      instruction: String(r.user_prompt || ''),
+      input: '',
+      output: String(r.ideal_output || ''),
+      source: String(r.source_type || 'curated'),
+      quality_score: Number(r.quality_score ?? 85),
+    });
+  }
+
+  // 2) Active AI training profiles few-shot examples
+  const profileRows = db
+    .prepare('SELECT name, style_rules, sample_examples_json FROM ai_training_profiles WHERE owner_uid = ?')
+    .all(ownerUid) as Array<{ name: string; style_rules: string; sample_examples_json: string }>;
+  for (const pr of profileRows) {
+    for (const ex of parseTrainingExamples(JSON.parse(pr.sample_examples_json || '[]'))) {
+      pushCandidate({
+        instruction: ex.user_prompt,
+        input: pr.style_rules ? `Style: ${pr.style_rules}` : '',
+        output: ex.ideal_output,
+        source: `profile:${pr.name}`,
+        quality_score: 90,
+      });
+    }
+  }
+
+  // 3) Published approved high-quality channel projects
+  const pubRows = options?.channelId
+    ? (db
+        .prepare(
+          `SELECT cp.topic, cp.title, cp.hook, cp.script, cp.language, cp.quality_checked
+           FROM content_projects cp
+           WHERE cp.owner_uid = ? AND cp.channel_id = ? AND cp.approval_status = 'approved'
+             AND cp.status IN ('ready', 'published')
+           ORDER BY cp.updated_at DESC LIMIT 100`,
+        )
+        .all(ownerUid, options.channelId) as Array<Record<string, unknown>>)
+    : (db
+        .prepare(
+          `SELECT cp.topic, cp.title, cp.hook, cp.script, cp.language, cp.quality_checked
+           FROM content_projects cp
+           WHERE cp.owner_uid = ? AND cp.approval_status = 'approved'
+             AND cp.status IN ('ready', 'published')
+           ORDER BY cp.updated_at DESC LIMIT 100`,
+        )
+        .all(ownerUid) as Array<Record<string, unknown>>);
+
+  for (const cp of pubRows) {
+    pushCandidate({
+      instruction: `Write a concise engaging ${String(cp.language || 'English')} creator script about: ${String(cp.topic || cp.title || '')}`,
+      input: '',
+      output: JSON.stringify({
+        title: String(cp.title || ''),
+        hook: String(cp.hook || ''),
+        script: String(cp.script || ''),
+      }),
+      source: 'published_content',
+      quality_score: Number(cp.quality_checked || 1) === 1 ? 88 : 65,
+    });
+  }
+
+  const jsonl = validRecords.map((r) => JSON.stringify(r)).join('\n') + (validRecords.length ? '\n' : '');
+  return {
+    jsonl,
+    recordsCount: validRecords.length,
+    deduplicatedCount: validRecords.length,
+    rejectedCount,
+  };
+}
+

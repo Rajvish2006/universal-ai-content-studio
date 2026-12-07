@@ -13,13 +13,15 @@ import {
   redactSecrets,
   validateOllamaUrl,
 } from './config.ts';
-import { addOwnerLog, ensureOwnerCloudIds, getOrInitUserSettings, nowIso } from './db.ts';
+import { addOwnerLog, createNotification, ensureDefaultTenantForUser, ensureOwnerCloudIds, getOrInitUserSettings, nowIso, recordUsageEntry } from './db.ts';
 import {
   STUDIO_ADMIN_UID,
   createAuthMiddleware,
+  createWorkerAuthMiddleware,
   hashPassword,
   isAdminUser,
   requireAdminMiddleware,
+  requireTenantRoleMiddleware,
   signStudioSessionToken,
   verifyPassword,
   verifySecretTextEqual,
@@ -32,8 +34,12 @@ import {
   buildGeminiFallbackChain,
   createLlmProvider,
   generateDraftWithProviderFallback,
+  generateLongFormVideoDraft,
+  generateStorytellerEpisodeDraft,
   OllamaProvider,
   ProviderError,
+  routeAiJsonTask,
+  type AiTaskKind,
 } from './services/llm.ts';
 import { discoverNicheTrends } from './services/research.ts';
 import {
@@ -52,6 +58,7 @@ import {
   CHARACTER_PRESETS,
   buildTrainedPromptBlock,
   createOllamaTrainedModel,
+  exportTrainingDatasetJsonl,
   generateTrainedCharacterBlueprint,
   parseCharacterDesign,
   parseTrainingExamples,
@@ -84,6 +91,26 @@ import {
   createRollingBatchFromTrends,
   planChannelMonth,
 } from './services/autopilot.ts';
+import {
+  TENANT_RBAC_ROLES,
+  addOrUpdateTenantMember,
+  listTenantMembers,
+  recordAuditLog,
+  resolveTenantContext,
+  type TenantRbacRole,
+} from './services/tenant.ts';
+import {
+  completeWorkerJob,
+  enqueueWorkerJob,
+  failWorkerJob,
+  heartbeatWorkerJob,
+  leaseNextWorkerJob,
+  listWorkerDevices,
+  registerWorkerDevice,
+} from './services/workerQueue.ts';
+import { runContentQualityGate } from './services/qualityGate.ts';
+import { ingestKnowledgeDocument, retrieveChannelRagContext } from './services/rag.ts';
+import { buildDailyReportDigest, dispatchDailyReportForOwner, dispatchDueMorningReportsIST } from './services/reports.ts';
 
 function renderOAuthPopupResultHtml(ok: boolean, platform: string, message: string): string {
   const safePayload = JSON.stringify({
@@ -119,6 +146,7 @@ export function createStudioApp(
   const app = express();
   app.set('trust proxy', 1);
   const requireAuth = createAuthMiddleware(db, options?.tokenVerifier);
+  const requireWorkerAuth = createWorkerAuthMiddleware(db, options?.tokenVerifier);
   const requireAdmin = requireAdminMiddleware(db);
   const fetchFn = options?.fetchFn || fetch;
 
@@ -1536,6 +1564,7 @@ export function createStudioApp(
     }
 
     const now = nowIso();
+    const tenantId = req.tenantContext?.tenantId || ensureDefaultTenantForUser(db, uid);
     const preferredTimes = Array.isArray(req.body?.preferred_times) ? req.body.preferred_times.slice(0, 10) : ['12:30'];
     const contentKind = String(req.body?.content_kind || req.body?.style || 'Educational Explainer').slice(0, 80);
     const contentBrief = String(req.body?.content_brief || '').slice(0, 300);
@@ -1543,6 +1572,16 @@ export function createStudioApp(
     const automationMode = req.body?.automation_mode === 'auto' ? 'auto' : 'manual';
     const agentEnabled = req.body?.agent_enabled === true ? 1 : 0;
     const agentAutoApprove = req.body?.agent_auto_approve === true ? 1 : 0;
+    const contentFormat = ['short', 'long_video', 'storyteller'].includes(String(req.body?.content_format))
+      ? String(req.body.content_format)
+      : 'short';
+    const defaultPrivacyStatus = ['public', 'unlisted', 'private'].includes(String(req.body?.default_privacy_status))
+      ? String(req.body.default_privacy_status)
+      : 'private';
+    const executionPreference = ['auto', 'cloud', 'local_worker'].includes(String(req.body?.execution_preference))
+      ? String(req.body.execution_preference)
+      : 'auto';
+    const maxDur = contentFormat === 'long_video' ? 2400 : 180;
     let trainingProfileId: number | null = null;
     if (req.body?.training_profile_id !== undefined && req.body?.training_profile_id !== null && req.body?.training_profile_id !== '') {
       const candidatePid = Number(req.body.training_profile_id);
@@ -1554,15 +1593,17 @@ export function createStudioApp(
     const info = db
       .prepare(
         `INSERT INTO channels (
-           owner_uid, name, platform, niche_id, language, audience, style, tone,
+           tenant_id, owner_uid, name, platform, niche_id, language, audience, style, tone,
            content_kind, content_brief, preferred_feed_url,
            duration_seconds, subtitle_style, posts_per_day, preferred_times_json,
            publish_window_start, publish_window_end, timezone, automation_mode,
            agent_enabled, agent_auto_approve, training_profile_id,
+           content_format, default_privacy_status, execution_preference,
            approval_required, active, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?)`,
       )
       .run(
+        tenantId,
         uid,
         name,
         platform,
@@ -1574,7 +1615,7 @@ export function createStudioApp(
         contentKind,
         contentBrief,
         preferredFeedUrl,
-        Math.min(180, Math.max(10, Number(req.body?.duration_seconds) || 35)),
+        Math.min(maxDur, Math.max(10, Number(req.body?.duration_seconds) || (contentFormat === 'long_video' ? 480 : 35))),
         String(req.body?.subtitle_style || 'Bold').slice(0, 40),
         Math.min(20, Math.max(1, Number(req.body?.posts_per_day) || 1)),
         JSON.stringify(preferredTimes),
@@ -1585,15 +1626,18 @@ export function createStudioApp(
         agentEnabled,
         agentAutoApprove,
         trainingProfileId,
+        contentFormat,
+        defaultPrivacyStatus,
+        executionPreference,
         now,
         now,
       );
 
     const channelId = Number(info.lastInsertRowid);
     db.prepare(
-      `INSERT INTO platform_accounts (owner_uid, channel_id, platform, connected, updated_at)
-       VALUES (?, ?, ?, 0, ?)`,
-    ).run(uid, channelId, platform, now);
+      `INSERT INTO platform_accounts (tenant_id, owner_uid, channel_id, platform, connected, updated_at)
+       VALUES (?, ?, ?, ?, 0, ?)`,
+    ).run(tenantId, uid, channelId, platform, now);
 
     addOwnerLog(db, uid, 'channels', `Created ${platform} channel profile "${name}".`, channelId);
     if (agentEnabled === 1 || automationMode === 'auto') {
@@ -1633,6 +1677,18 @@ export function createStudioApp(
         params.push(req.body[field].trim().slice(0, maxLen));
       }
     }
+    if (['short', 'long_video', 'storyteller'].includes(String(req.body?.content_format))) {
+      updates.push('content_format = ?');
+      params.push(String(req.body.content_format));
+    }
+    if (['public', 'unlisted', 'private'].includes(String(req.body?.default_privacy_status))) {
+      updates.push('default_privacy_status = ?');
+      params.push(String(req.body.default_privacy_status));
+    }
+    if (['auto', 'cloud', 'local_worker'].includes(String(req.body?.execution_preference))) {
+      updates.push('execution_preference = ?');
+      params.push(String(req.body.execution_preference));
+    }
     if (typeof req.body?.content_kind === 'string' && typeof req.body?.style !== 'string') {
       updates.push('style = ?');
       params.push(req.body.content_kind.trim().slice(0, 80));
@@ -1646,7 +1702,7 @@ export function createStudioApp(
     }
     if (typeof req.body?.duration_seconds === 'number') {
       updates.push('duration_seconds = ?');
-      params.push(Math.min(180, Math.max(10, Math.round(req.body.duration_seconds))));
+      params.push(Math.min(2400, Math.max(10, Math.round(req.body.duration_seconds))));
     }
     if (typeof req.body?.active === 'boolean') {
       updates.push('active = ?');
@@ -2299,6 +2355,22 @@ export function createStudioApp(
         production_brief: JSON.parse(String(r.production_brief_json || '{}')),
         subtitle_style: String(r.subtitle_style || 'Bold'),
         caption_text: String(r.caption_text || ''),
+        quality_checked: Boolean(r.quality_checked),
+        quality_issues: (() => {
+          try {
+            return JSON.parse(String(r.quality_issues_json || '[]'));
+          } catch {
+            return [];
+          }
+        })(),
+        chapters: (() => {
+          try {
+            return JSON.parse(String(r.chapters_json || '[]'));
+          } catch {
+            return [];
+          }
+        })(),
+        thumbnail_url: r.thumbnail_path ? `/api/exports/${r.channel_id}/${r.id}/thumbnail` : null,
         rendered_url: r.rendered_path ? `/api/exports/${r.channel_id}/${r.id}` : null,
         subtitle_url:
           r.subtitle_path || r.rendered_path || r.script
@@ -2622,8 +2694,23 @@ export function createStudioApp(
       relevant_example?: string;
     }>;
 
+    const projectExt = project as unknown as {
+      content_format?: string;
+      aspect_ratio?: string;
+    };
+    const renderFormatMode =
+      projectExt.content_format === 'long_video' || projectExt.content_format === 'storyteller'
+        ? projectExt.content_format
+        : 'short';
+    const renderAspectRatio =
+      projectExt.aspect_ratio === '16:9' || projectExt.aspect_ratio === '9:16'
+        ? projectExt.aspect_ratio
+        : renderFormatMode === 'long_video'
+          ? '16:9'
+          : '9:16';
+
     try {
-      const { outputPath, subtitlePath, encoder, mode, narrationIncluded, sceneCount, visualSources } =
+      const { outputPath, subtitlePath, thumbnailPath, encoder, mode, narrationIncluded, sceneCount, visualSources } =
         await runPersistentRenderJob(db, {
           jobId,
           ownerUid: uid,
@@ -2631,6 +2718,13 @@ export function createStudioApp(
           contentId: project.id,
           assetPath: asset?.path || null,
           durationSeconds: project.duration_seconds || 35,
+          formatMode:
+            renderFormatMode === 'long_video'
+              ? 'long_form'
+              : renderFormatMode === 'storyteller'
+                ? 'storyteller'
+                : 'shorts',
+          aspectRatio: renderAspectRatio,
           includeNarration,
           ttsProvider: userSettings.tts_provider,
           ttsVoice: userSettings.tts_voice,
@@ -2648,8 +2742,9 @@ export function createStudioApp(
         });
       const doneAt = nowIso();
       db.prepare(
-        "UPDATE content_projects SET rendered_path = ?, subtitle_path = ?, render_encoder = ?, subtitle_style = ?, status = 'ready', updated_at = ? WHERE id = ?",
-      ).run(outputPath, subtitlePath, encoder, subtitleStyle, doneAt, project.id);
+        "UPDATE content_projects SET rendered_path = ?, subtitle_path = ?, thumbnail_path = ?, render_encoder = ?, subtitle_style = ?, status = 'ready', updated_at = ? WHERE id = ?",
+      ).run(outputPath, subtitlePath, thumbnailPath, encoder, subtitleStyle, doneAt, project.id);
+      const qg = await runContentQualityGate(db, uid, project.id, { persist: true, notifyOnFail: true }).catch(() => null);
       db.prepare("UPDATE publishing_jobs SET status = 'ready', stage = 'rendered', progress = 100, updated_at = ? WHERE id = ?").run(
         doneAt,
         jobId,
@@ -2659,6 +2754,7 @@ export function createStudioApp(
         content_id: project.id,
         encoder,
         render_mode: mode,
+        aspect_ratio: renderAspectRatio,
         narration_included: narrationIncluded,
         scene_count: sceneCount,
         visual_sources: visualSources,
@@ -2666,6 +2762,8 @@ export function createStudioApp(
         caption_alignment: narrationIncluded ? 'audio_duration_synced' : 'estimated_from_script',
         url: `/api/exports/${project.channel_id}/${project.id}`,
         subtitle_url: `/api/exports/${project.channel_id}/${project.id}/subtitles`,
+        thumbnail_url: thumbnailPath ? `/api/exports/${project.channel_id}/${project.id}/thumbnail` : null,
+        quality_gate: qg,
       });
     } catch (err) {
       const msg = redactSecrets(err);
@@ -3391,6 +3489,13 @@ export function createStudioApp(
       app_secret_source: config.appSecretSource,
       toolchain,
       storage: getMediaStorageStatus(),
+      routing_mode: userSettings.routing_mode || 'intelligent',
+      ollama_timeout_ms: userSettings.ollama_timeout_ms || 45000,
+      cloud_fallback_enabled: Boolean(userSettings.cloud_fallback_enabled ?? 1),
+      local_fallback_enabled: Boolean(userSettings.local_fallback_enabled ?? 1),
+      report_email: userSettings.report_email || req.authUser?.email || '',
+      daily_report_enabled: Boolean(userSettings.daily_report_enabled ?? 1),
+      emergency_stop: Boolean(userSettings.emergency_stop ?? 0),
     });
   });
 
@@ -3451,6 +3556,35 @@ export function createStudioApp(
     if (['auto', 'character_only', 'photo_first'].includes(String(req.body?.presenter_mode))) {
       updates.push('presenter_mode = ?');
       params.push(String(req.body.presenter_mode));
+    }
+    if (['intelligent', 'gemini_only', 'ollama_preferred'].includes(String(req.body?.routing_mode))) {
+      updates.push('routing_mode = ?');
+      params.push(String(req.body.routing_mode));
+    }
+    if (typeof req.body?.ollama_timeout_ms === 'number') {
+      updates.push('ollama_timeout_ms = ?');
+      params.push(Math.min(180000, Math.max(5000, Math.round(req.body.ollama_timeout_ms))));
+    }
+    if (typeof req.body?.cloud_fallback_enabled === 'boolean') {
+      updates.push('cloud_fallback_enabled = ?');
+      params.push(req.body.cloud_fallback_enabled ? 1 : 0);
+    }
+    if (typeof req.body?.local_fallback_enabled === 'boolean') {
+      updates.push('local_fallback_enabled = ?');
+      params.push(req.body.local_fallback_enabled ? 1 : 0);
+    }
+    if (typeof req.body?.report_email === 'string') {
+      updates.push('report_email = ?');
+      params.push(req.body.report_email.trim().slice(0, 200));
+    }
+    if (typeof req.body?.daily_report_enabled === 'boolean') {
+      updates.push('daily_report_enabled = ?');
+      params.push(req.body.daily_report_enabled ? 1 : 0);
+    }
+    if (typeof req.body?.emergency_stop === 'boolean') {
+      updates.push('emergency_stop = ?');
+      params.push(req.body.emergency_stop ? 1 : 0);
+      setSchedulerPaused(req.body.emergency_stop);
     }
     if (req.body?.active_training_profile_id === null || req.body?.active_training_profile_id === '') {
       updates.push('active_training_profile_id = NULL');
@@ -4327,6 +4461,1083 @@ export function createStudioApp(
       restored_published: restoredPublished,
       settings_restored: settingsRestored,
     });
+  });
+
+  // =========================================================================
+  // --- Windows Local AI Worker Outbound Polling API (/v1/worker/*) --------
+  // =========================================================================
+  const uploadWorkerExport = multer({
+    storage: multer.diskStorage({
+      destination: (req: AuthedRequest, _file, cb) => {
+        try {
+          const worker = req.workerAuth;
+          const jobId = Number(req.params.job_id);
+          if (!worker) return cb(new Error('Unauthorized worker'), '');
+          const job = db
+            .prepare('SELECT channel_id FROM publishing_jobs WHERE id = ? AND tenant_id = ?')
+            .get(jobId, worker.tenantId) as { channel_id: number } | undefined;
+          if (!job) return cb(new Error('Worker job not found'), '');
+          const safeUid = worker.ownerUid.replace(/[^a-zA-Z0-9_-]/g, '_');
+          const dir = resolveSafePath(EXPORTS_DIR, path.join(EXPORTS_DIR, safeUid, `channel-${job.channel_id}`));
+          fs.mkdirSync(dir, { recursive: true });
+          cb(null, dir);
+        } catch (err) {
+          cb(err instanceof Error ? err : new Error('Worker upload directory error'), '');
+        }
+      },
+      filename: (req, file, cb) => {
+        const jobId = Number(req.params.job_id);
+        const ext = path.extname(file.originalname || '').toLowerCase() || '.bin';
+        const safeExt = ext.replace(/[^a-z0-9.]/g, '') || '.bin';
+        cb(null, `worker-job-${jobId}-${Date.now()}${safeExt}`);
+      },
+    }),
+    limits: { fileSize: 1024 * 1024 * 1024 },
+  });
+
+  app.post('/v1/worker/jobs/lease', requireWorkerAuth, (req: AuthedRequest, res) => {
+    const w = req.workerAuth!;
+    const leased = leaseNextWorkerJob(db, {
+      workerId: w.deviceId,
+      tenantId: w.tenantId,
+      ownerUid: w.ownerUid,
+      supportedJobTypes: Array.isArray(req.body?.supported_job_types) ? req.body.supported_job_types.map(String) : undefined,
+      hardware: req.body?.hardware && typeof req.body.hardware === 'object' ? (req.body.hardware as Record<string, unknown>) : undefined,
+      ollamaModels: Array.isArray(req.body?.ollama_models) ? req.body.ollama_models.map(String) : undefined,
+      activeOllamaModel: typeof req.body?.active_ollama_model === 'string' ? req.body.active_ollama_model : undefined,
+      leaseSeconds: typeof req.body?.lease_seconds === 'number' ? req.body.lease_seconds : undefined,
+    });
+    res.json({ job: leased });
+  });
+
+  app.post('/v1/worker/jobs/:job_id/heartbeat', requireWorkerAuth, (req: AuthedRequest, res) => {
+    const w = req.workerAuth!;
+    const jobId = Number(req.params.job_id);
+    const out = heartbeatWorkerJob(db, {
+      jobId,
+      workerId: w.deviceId,
+      tenantId: w.tenantId,
+      leaseToken: String(req.body?.lease_token || ''),
+      progress: typeof req.body?.progress === 'number' ? req.body.progress : undefined,
+      stage: typeof req.body?.stage === 'string' ? req.body.stage : undefined,
+      logLine: typeof req.body?.log_line === 'string' ? req.body.log_line : undefined,
+      hardware: req.body?.hardware && typeof req.body.hardware === 'object' ? (req.body.hardware as Record<string, unknown>) : undefined,
+      ollamaModels: Array.isArray(req.body?.ollama_models) ? req.body.ollama_models.map(String) : undefined,
+      activeOllamaModel: typeof req.body?.active_ollama_model === 'string' ? req.body.active_ollama_model : undefined,
+      leaseSeconds: typeof req.body?.lease_seconds === 'number' ? req.body.lease_seconds : undefined,
+    });
+    if (!out.ok) return res.status(out.status || 400).json({ detail: out.detail });
+    res.json(out);
+  });
+
+  app.post('/v1/worker/jobs/:job_id/upload', requireWorkerAuth, (req: AuthedRequest, res) => {
+    uploadWorkerExport.single('file')(req, res, (err) => {
+      if (err) return res.status(400).json({ detail: err instanceof Error ? err.message : 'Upload failed' });
+      const w = req.workerAuth!;
+      const jobId = Number(req.params.job_id);
+      const leaseToken = String(req.headers['x-lease-token'] || req.body?.lease_token || '');
+      const job = db
+        .prepare('SELECT id, lease_token, status, channel_id, content_id FROM publishing_jobs WHERE id = ? AND tenant_id = ?')
+        .get(jobId, w.tenantId) as
+        | { id: number; lease_token: string | null; status: string; channel_id: number; content_id: number | null }
+        | undefined;
+      if (!job || job.status !== 'running' || !leaseToken || job.lease_token !== leaseToken) {
+        if (req.file?.path) fs.rmSync(req.file.path, { force: true });
+        return res.status(409).json({ detail: 'Invalid lease token for worker file upload.' });
+      }
+      if (!req.file?.path) return res.status(400).json({ detail: 'Multipart file field "file" is required.' });
+      const fileType = String(req.body?.file_kind || 'video');
+      if (job.content_id) {
+        if (fileType === 'subtitle') {
+          db.prepare('UPDATE content_projects SET subtitle_path = ?, updated_at = ? WHERE id = ?').run(
+            req.file.path,
+            nowIso(),
+            job.content_id,
+          );
+        } else if (fileType === 'thumbnail') {
+          db.prepare('UPDATE content_projects SET thumbnail_path = ?, updated_at = ? WHERE id = ?').run(
+            req.file.path,
+            nowIso(),
+            job.content_id,
+          );
+        } else {
+          db.prepare('UPDATE content_projects SET rendered_path = ?, updated_at = ? WHERE id = ?').run(
+            req.file.path,
+            nowIso(),
+            job.content_id,
+          );
+        }
+      }
+      res.json({
+        uploaded: true,
+        file_kind: fileType,
+        path: req.file.path,
+        size_bytes: req.file.size,
+      });
+    });
+  });
+
+  app.post('/v1/worker/jobs/:job_id/complete', requireWorkerAuth, async (req: AuthedRequest, res) => {
+    const w = req.workerAuth!;
+    const jobId = Number(req.params.job_id);
+    const job = db
+      .prepare('SELECT content_id FROM publishing_jobs WHERE id = ? AND tenant_id = ?')
+      .get(jobId, w.tenantId) as { content_id: number | null } | undefined;
+    const contentRow = job?.content_id
+      ? (db
+          .prepare('SELECT rendered_path, subtitle_path FROM content_projects WHERE id = ?')
+          .get(job.content_id) as { rendered_path: string | null; subtitle_path: string | null } | undefined)
+      : undefined;
+
+    const out = completeWorkerJob(db, {
+      jobId,
+      workerId: w.deviceId,
+      tenantId: w.tenantId,
+      ownerUid: w.ownerUid,
+      leaseToken: String(req.body?.lease_token || ''),
+      result: (req.body?.result && typeof req.body.result === 'object' ? req.body.result : req.body) as Record<string, unknown>,
+      renderedLocalPath:
+        typeof req.body?.rendered_local_path === 'string'
+          ? req.body.rendered_local_path
+          : contentRow?.rendered_path || undefined,
+      subtitleLocalPath:
+        typeof req.body?.subtitle_local_path === 'string'
+          ? req.body.subtitle_local_path
+          : contentRow?.subtitle_path || undefined,
+    });
+    if (!out.ok) return res.status(typeof out.status === 'number' ? out.status : 400).json({ detail: out.detail });
+
+    if (!out.idempotent && job?.content_id && (contentRow?.rendered_path || req.body?.result?.staged_video_url)) {
+      await runContentQualityGate(db, w.ownerUid, job.content_id, { persist: true, notifyOnFail: true }).catch(() => null);
+    }
+    res.json(out);
+  });
+
+  app.post('/v1/worker/jobs/:job_id/fail', requireWorkerAuth, (req: AuthedRequest, res) => {
+    const w = req.workerAuth!;
+    const jobId = Number(req.params.job_id);
+    const out = failWorkerJob(db, {
+      jobId,
+      workerId: w.deviceId,
+      tenantId: w.tenantId,
+      ownerUid: w.ownerUid,
+      leaseToken: String(req.body?.lease_token || ''),
+      errorMessage: String(req.body?.error || 'Worker task execution failed.'),
+      retryable: Boolean(req.body?.retryable),
+    });
+    if (!out.ok) return res.status(typeof out.status === 'number' ? out.status : 400).json({ detail: out.detail });
+    res.json(out);
+  });
+
+  app.get('/v1/worker/jobs/:job_id/assets/:asset_id', requireWorkerAuth, (req: AuthedRequest, res) => {
+    const w = req.workerAuth!;
+    const jobId = Number(req.params.job_id);
+    const assetId = Number(req.params.asset_id);
+    const job = db
+      .prepare('SELECT id, channel_id, status FROM publishing_jobs WHERE id = ? AND tenant_id = ? AND worker_id = ?')
+      .get(jobId, w.tenantId, w.deviceId) as { id: number; channel_id: number; status: string } | undefined;
+    if (!job || job.status !== 'running') {
+      return res.status(403).json({ detail: 'Worker does not hold an active lease on this job.' });
+    }
+    const asset = db
+      .prepare('SELECT path, filename FROM media_assets WHERE id = ? AND channel_id = ? AND owner_uid = ?')
+      .get(assetId, job.channel_id, w.ownerUid) as { path: string; filename: string } | undefined;
+    if (!asset) return res.status(404).json({ detail: 'Authorized asset not found' });
+    try {
+      const safe = resolveSafePath(ASSETS_DIR, asset.path);
+      if (!fs.existsSync(safe)) return res.status(404).json({ detail: 'Asset file missing on disk' });
+      return res.download(safe, asset.filename);
+    } catch {
+      return res.status(403).json({ detail: 'Access denied' });
+    }
+  });
+
+  // =========================================================================
+  // --- Worker Management, Tenant RBAC, Emergency Stop & Notifications ------
+  // =========================================================================
+  app.get('/api/workers', requireAuth, (req: AuthedRequest, res) => {
+    res.json({ workers: listWorkerDevices(db, req.authUser!.uid) });
+  });
+
+  app.post('/api/workers/token', requireAuth, requireTenantRoleMiddleware('Channel Manager'), (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const deviceName = String(req.body?.device_name || 'Windows-RTX3060').trim().slice(0, 120) || 'Windows-RTX3060';
+    const created = registerWorkerDevice(db, {
+      ownerUid: uid,
+      tenantId: req.tenantContext?.tenantId,
+      deviceName,
+      workerUid: typeof req.body?.worker_uid === 'string' ? req.body.worker_uid : undefined,
+      workerEmail: typeof req.body?.worker_email === 'string' ? req.body.worker_email : undefined,
+    });
+    res.status(201).json(created);
+  });
+
+  app.delete('/api/workers/:device_id', requireAuth, requireTenantRoleMiddleware('Channel Manager'), (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const deviceId = String(req.params.device_id || '');
+    const info = db
+      .prepare("UPDATE worker_devices SET status = 'revoked', token_hash = '', updated_at = ? WHERE id = ? AND owner_uid = ?")
+      .run(nowIso(), deviceId, uid);
+    if (info.changes === 0) return res.status(404).json({ detail: 'Worker device not found' });
+    recordAuditLog(db, {
+      tenantId: req.tenantContext?.tenantId || '',
+      actorUid: uid,
+      actorRole: req.tenantContext?.role,
+      action: 'worker.revoke',
+      resourceType: 'worker_devices',
+      resourceId: deviceId,
+    });
+    res.json({ revoked: true, device_id: deviceId });
+  });
+
+  app.post('/api/workers/enqueue', requireAuth, requireTenantRoleMiddleware('Creator'), (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const channelId = Number(req.body?.channel_id);
+    const contentId = req.body?.content_id ? Number(req.body.content_id) : null;
+    const jobType = ['generate_local', 'render_local', 'transcribe_local', 'embed_local', 'tts_local'].includes(
+      String(req.body?.job_type),
+    )
+      ? (String(req.body.job_type) as 'generate_local' | 'render_local' | 'transcribe_local' | 'embed_local' | 'tts_local')
+      : 'render_local';
+    const channel = db.prepare('SELECT id FROM channels WHERE id = ? AND owner_uid = ?').get(channelId, uid);
+    if (!channel) return res.status(404).json({ detail: 'Channel not found' });
+    const jobId = enqueueWorkerJob(db, {
+      ownerUid: uid,
+      tenantId: req.tenantContext?.tenantId,
+      channelId,
+      contentId,
+      jobType,
+      payload: req.body?.payload && typeof req.body.payload === 'object' ? (req.body.payload as Record<string, unknown>) : {},
+    });
+    res.status(201).json({ job_id: jobId, execution_target: 'local_worker', job_type: jobType });
+  });
+
+  app.get('/api/tenant', requireAuth, (req: AuthedRequest, res) => {
+    const ctx = req.tenantContext!;
+    const row = db.prepare('SELECT * FROM tenants WHERE id = ?').get(ctx.tenantId) as Record<string, unknown> | undefined;
+    res.json({
+      context: ctx,
+      tenant: row || null,
+      available_roles: TENANT_RBAC_ROLES,
+    });
+  });
+
+  app.patch('/api/tenant', requireAuth, requireTenantRoleMiddleware('Tenant Admin'), (req: AuthedRequest, res) => {
+    const ctx = req.tenantContext!;
+    const updates: string[] = [];
+    const params: unknown[] = [];
+    if (typeof req.body?.name === 'string' && req.body.name.trim()) {
+      updates.push('name = ?');
+      params.push(req.body.name.trim().slice(0, 120));
+    }
+    if (typeof req.body?.daily_publish_limit === 'number') {
+      updates.push('daily_publish_limit = ?');
+      params.push(Math.min(50, Math.max(1, Math.round(req.body.daily_publish_limit))));
+    }
+    if (typeof req.body?.report_email === 'string') {
+      updates.push('report_email = ?');
+      params.push(req.body.report_email.trim().slice(0, 200));
+    }
+    if (updates.length > 0) {
+      updates.push('updated_at = ?');
+      params.push(nowIso(), ctx.tenantId);
+      db.prepare(`UPDATE tenants SET ${updates.join(', ')} WHERE id = ?`).run(...params);
+    }
+    res.json(db.prepare('SELECT * FROM tenants WHERE id = ?').get(ctx.tenantId));
+  });
+
+  app.get('/api/tenant/members', requireAuth, (req: AuthedRequest, res) => {
+    const ctx = req.tenantContext!;
+    res.json({ tenant_id: ctx.tenantId, role: ctx.role, members: listTenantMembers(db, ctx.tenantId) });
+  });
+
+  app.post('/api/tenant/members', requireAuth, requireTenantRoleMiddleware('Tenant Admin'), (req: AuthedRequest, res) => {
+    const ctx = req.tenantContext!;
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const role = String(req.body?.role || 'Viewer') as TenantRbacRole;
+    if (!email || !EMAIL_PATTERN.test(email)) {
+      return res.status(422).json({ detail: 'Valid member email address is required.' });
+    }
+    if (!TENANT_RBAC_ROLES.includes(role)) {
+      return res.status(422).json({ detail: `Role must be one of: ${TENANT_RBAC_ROLES.join(', ')}` });
+    }
+    if (role === 'Super Admin' && !ctx.isSuperAdmin) {
+      return res.status(403).json({ detail: 'Only a Super Admin can grant Super Admin privileges.' });
+    }
+    const members = addOrUpdateTenantMember(db, {
+      tenantId: ctx.tenantId,
+      actorUid: req.authUser!.uid,
+      email,
+      role,
+      active: req.body?.active !== false,
+    });
+    res.status(201).json({ tenant_id: ctx.tenantId, members });
+  });
+
+  app.delete('/api/tenant/members/:member_uid', requireAuth, requireTenantRoleMiddleware('Tenant Admin'), (req: AuthedRequest, res) => {
+    const ctx = req.tenantContext!;
+    const targetUid = String(req.params.member_uid || '');
+    if (targetUid === req.authUser!.uid) {
+      return res.status(400).json({ detail: 'Cannot remove your own active workspace membership.' });
+    }
+    db.prepare('DELETE FROM tenant_members WHERE tenant_id = ? AND uid = ?').run(ctx.tenantId, targetUid);
+    recordAuditLog(db, {
+      tenantId: ctx.tenantId,
+      actorUid: req.authUser!.uid,
+      actorRole: ctx.role,
+      action: 'tenant_member.remove',
+      resourceType: 'tenant_members',
+      resourceId: targetUid,
+    });
+    res.json({ deleted: true, members: listTenantMembers(db, ctx.tenantId) });
+  });
+
+  app.post('/api/emergency-stop', requireAuth, requireTenantRoleMiddleware('Channel Manager'), (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const ctx = req.tenantContext!;
+    const active = req.body?.active !== false;
+    const now = nowIso();
+    getOrInitUserSettings(db, uid);
+
+    db.prepare('UPDATE user_settings SET emergency_stop = ?, updated_at = ? WHERE owner_uid = ?').run(active ? 1 : 0, now, uid);
+    db.prepare('UPDATE tenants SET emergency_stop = ?, updated_at = ? WHERE id = ?').run(active ? 1 : 0, now, ctx.tenantId);
+    setSchedulerPaused(active);
+
+    if (active) {
+      db.prepare("UPDATE publishing_jobs SET status = 'paused_emergency', stage = 'emergency_stop', updated_at = ? WHERE owner_uid = ? AND status IN ('pending', 'scheduled')").run(
+        now,
+        uid,
+      );
+      createNotification(db, {
+        ownerUid: uid,
+        tenantId: ctx.tenantId,
+        severity: 'critical',
+        category: 'safety',
+        title: 'Emergency Stop Activated',
+        message: 'All automated publishing, scheduling, and autonomous channel agents are halted until you resume.',
+      });
+    } else {
+      db.prepare("UPDATE publishing_jobs SET status = 'pending', stage = 'resumed', updated_at = ? WHERE owner_uid = ? AND status = 'paused_emergency'").run(
+        now,
+        uid,
+      );
+    }
+
+    recordAuditLog(db, {
+      tenantId: ctx.tenantId,
+      actorUid: uid,
+      actorRole: ctx.role,
+      action: active ? 'safety.emergency_stop_on' : 'safety.emergency_stop_off',
+      resourceType: 'tenants',
+      resourceId: ctx.tenantId,
+    });
+    addOwnerLog(db, uid, 'safety', active ? 'Emergency Stop ACTIVATED across workspace.' : 'Emergency Stop CLEARED.');
+    res.json({ emergency_stop: active, scheduler_paused: isSchedulerPaused() });
+  });
+
+  app.get('/api/audit-logs', requireAuth, (req: AuthedRequest, res) => {
+    const ctx = req.tenantContext!;
+    const rows = db
+      .prepare('SELECT * FROM audit_logs WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 120')
+      .all(ctx.tenantId) as Array<Record<string, unknown>>;
+    res.json(
+      rows.map((r) => ({
+        ...r,
+        details: (() => {
+          try {
+            return JSON.parse(String(r.details_json || '{}'));
+          } catch {
+            return {};
+          }
+        })(),
+      })),
+    );
+  });
+
+  app.get('/api/notifications', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const rows = db
+      .prepare('SELECT * FROM notifications WHERE owner_uid = ? ORDER BY created_at DESC LIMIT 60')
+      .all(uid) as Array<Record<string, unknown>>;
+    const unreadCount = rows.filter((r) => Number(r.read) === 0).length;
+    res.json({
+      unread_count: unreadCount,
+      notifications: rows.map((r) => ({ ...r, read: Boolean(r.read) })),
+    });
+  });
+
+  app.post('/api/notifications/:id/read', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    if (req.params.id === 'all') {
+      db.prepare('UPDATE notifications SET read = 1 WHERE owner_uid = ?').run(uid);
+      return res.json({ updated: true });
+    }
+    const id = Number(req.params.id);
+    db.prepare('UPDATE notifications SET read = 1 WHERE id = ? AND owner_uid = ?').run(id, uid);
+    res.json({ updated: true });
+  });
+
+  // =========================================================================
+  // --- Video Templates, Long-Form 16:9, Storyteller Episodes & Quality -----
+  // =========================================================================
+  app.get('/api/templates', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const rows = db
+      .prepare('SELECT * FROM video_templates WHERE is_system = 1 OR owner_uid = ? ORDER BY is_system DESC, id DESC')
+      .all(uid) as Array<Record<string, unknown>>;
+    res.json(
+      rows.map((r) => ({
+        ...r,
+        is_system: Boolean(r.is_system),
+        template_config: (() => {
+          try {
+            return JSON.parse(String(r.template_config_json || '{}'));
+          } catch {
+            return {};
+          }
+        })(),
+      })),
+    );
+  });
+
+  app.post('/api/templates', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const ctx = req.tenantContext!;
+    const name = String(req.body?.name || '').trim().slice(0, 120);
+    if (name.length < 2) return res.status(422).json({ detail: 'Template name is required.' });
+    const contentFormat = ['short', 'long_video', 'storyteller'].includes(String(req.body?.content_format))
+      ? String(req.body.content_format)
+      : 'short';
+    const aspectRatio = req.body?.aspect_ratio === '16:9' ? '16:9' : '9:16';
+    const now = nowIso();
+    const info = db
+      .prepare(
+        `INSERT INTO video_templates (
+           tenant_id, owner_uid, name, content_format, aspect_ratio, duration_seconds,
+           subtitle_style, presenter_mode, template_config_json, is_system, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+      )
+      .run(
+        ctx.tenantId,
+        uid,
+        name,
+        contentFormat,
+        aspectRatio,
+        Math.min(2400, Math.max(10, Number(req.body?.duration_seconds) || 35)),
+        String(req.body?.subtitle_style || 'Bold').slice(0, 40),
+        String(req.body?.presenter_mode || 'auto').slice(0, 30),
+        JSON.stringify(req.body?.template_config || {}),
+        now,
+        now,
+      );
+    res.status(201).json(db.prepare('SELECT * FROM video_templates WHERE id = ?').get(info.lastInsertRowid));
+  });
+
+  app.delete('/api/templates/:id', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const id = Number(req.params.id);
+    const info = db.prepare('DELETE FROM video_templates WHERE id = ? AND owner_uid = ? AND is_system = 0').run(id, uid);
+    if (info.changes === 0) return res.status(404).json({ detail: 'Custom template not found' });
+    res.json({ deleted: true });
+  });
+
+  app.post('/api/long-form/generate', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const ctx = req.tenantContext!;
+    const channelId = Number(req.body?.channel_id);
+    const topic = String(req.body?.topic || '').trim();
+    if (topic.length < 3) return res.status(422).json({ detail: 'Long-form topic is required (min 3 chars).' });
+    const channel = db.prepare('SELECT * FROM channels WHERE id = ? AND owner_uid = ?').get(channelId, uid) as
+      | Record<string, unknown>
+      | undefined;
+    if (!channel) return res.status(404).json({ detail: 'Channel not found' });
+
+    const niche = db.prepare('SELECT name FROM niches WHERE id = ?').get(Number(channel.niche_id)) as { name: string } | undefined;
+    const settings = getOrInitUserSettings(db, uid);
+    const trainingProfile = resolveEffectiveTrainingProfile(db, uid, { channelId });
+    const rag = await retrieveChannelRagContext(db, {
+      tenantId: ctx.tenantId,
+      ownerUid: uid,
+      channelId,
+      query: topic,
+      limit: 5,
+      ollamaUrl: settings.ollama_url || config.ollamaUrl,
+    }).catch(() => ({ matches: [], formattedContext: '' }));
+
+    const durationSec = Math.min(2400, Math.max(180, Number(req.body?.duration_seconds) || 480));
+    try {
+      const generated = await generateLongFormVideoDraft({
+        input: {
+          platform: 'youtube',
+          formatMode: 'long_form',
+          niche: niche?.name || 'General',
+          topic,
+          language: String(req.body?.language || channel.language || 'English'),
+          audience: String(req.body?.audience || channel.audience || ''),
+          durationSeconds: durationSec,
+          tone: String(req.body?.tone || channel.tone || 'Clear and insightful'),
+          style: String(channel.content_kind || channel.style || 'Deep Dive Documentary'),
+          trainedSystemContext: buildTrainedPromptBlock(trainingProfile) || undefined,
+          ragContext: rag.formattedContext || undefined,
+        },
+        primaryProvider: settings.llm_provider === 'ollama' ? 'ollama' : 'gemini',
+        geminiModel: settings.gemini_model,
+        ollamaUrl: settings.ollama_url,
+        ollamaModel: settings.ollama_model,
+        freeTierOnly: Boolean(settings.free_tier_only),
+      });
+
+      const now = nowIso();
+      const info = db
+        .prepare(
+          `INSERT INTO content_projects (
+             tenant_id, owner_uid, channel_id, title, hook, topic, language, duration_seconds,
+             content_format, aspect_ratio, tone, script, description, hashtags_json, scenes_json,
+             chapters_json, claims_to_check_json, source_urls_json, sourced_facts_json,
+             creative_suggestions_json, provider_name, model_id, training_profile_id,
+             presenter_mode, subtitle_style, approval_status, status, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'long_video', '16:9', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'photo_first', ?, 'pending_review', 'draft', ?, ?)`,
+        )
+        .run(
+          ctx.tenantId,
+          uid,
+          channelId,
+          generated.title,
+          generated.hook,
+          topic,
+          String(req.body?.language || channel.language || 'English'),
+          durationSec,
+          String(req.body?.tone || channel.tone || 'Insightful'),
+          generated.script,
+          generated.description,
+          JSON.stringify(generated.hashtags),
+          JSON.stringify(generated.suggested_scenes),
+          JSON.stringify(generated.chapters),
+          JSON.stringify(generated.claims_to_check),
+          JSON.stringify(generated.cited_source_urls),
+          JSON.stringify(generated.sourced_facts),
+          JSON.stringify(generated.creative_suggestions),
+          generated.provider,
+          generated.model,
+          trainingProfile?.id ?? null,
+          String(channel.subtitle_style || 'Minimal'),
+          now,
+          now,
+        );
+      recordUsageEntry(db, {
+        tenantId: ctx.tenantId,
+        ownerUid: uid,
+        channelId,
+        provider: generated.provider,
+        model: generated.model,
+        operation: 'long_form_generate',
+        videoSeconds: durationSec,
+      });
+      res.status(201).json({
+        id: Number(info.lastInsertRowid),
+        content_format: 'long_video',
+        aspect_ratio: '16:9',
+        rag_matches_used: rag.matches.length,
+        ...generated,
+      });
+    } catch (err) {
+      if (err instanceof ProviderError) return res.status(err.status).json({ detail: err.message, code: err.code });
+      res.status(502).json({ detail: redactSecrets(err) });
+    }
+  });
+
+  app.get('/api/episodes', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const channelId = req.query.channel_id ? Number(req.query.channel_id) : null;
+    const rows = (
+      channelId
+        ? db
+            .prepare('SELECT * FROM video_episodes WHERE owner_uid = ? AND channel_id = ? ORDER BY series_id, episode_number ASC')
+            .all(uid, channelId)
+        : db.prepare('SELECT * FROM video_episodes WHERE owner_uid = ? ORDER BY created_at DESC LIMIT 100').all(uid)
+    ) as Array<Record<string, unknown>>;
+    res.json(
+      rows.map((r) => ({
+        ...r,
+        characters: (() => {
+          try {
+            return JSON.parse(String(r.characters_json || '[]'));
+          } catch {
+            return [];
+          }
+        })(),
+        future_ideas: (() => {
+          try {
+            return JSON.parse(String(r.future_ideas_json || '[]'));
+          } catch {
+            return [];
+          }
+        })(),
+      })),
+    );
+  });
+
+  app.post('/api/episodes/generate', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const ctx = req.tenantContext!;
+    const channelId = Number(req.body?.channel_id);
+    const seriesTitle = String(req.body?.series_title || '').trim();
+    const premise = String(req.body?.premise || '').trim();
+    if (!seriesTitle || premise.length < 4) {
+      return res.status(422).json({ detail: 'series_title and premise (min 4 chars) are required.' });
+    }
+    const channel = db.prepare('SELECT * FROM channels WHERE id = ? AND owner_uid = ?').get(channelId, uid) as
+      | Record<string, unknown>
+      | undefined;
+    if (!channel) return res.status(404).json({ detail: 'Channel not found' });
+
+    const seriesId =
+      typeof req.body?.series_id === 'string' && req.body.series_id.trim()
+        ? req.body.series_id.trim().slice(0, 80)
+        : seriesTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 60) || `series-${Date.now()}`;
+
+    const prevEpisodes = db
+      .prepare('SELECT episode_number, title, recap_summary, continuity_notes, characters_json FROM video_episodes WHERE owner_uid = ? AND channel_id = ? AND series_id = ? ORDER BY episode_number ASC')
+      .all(uid, channelId, seriesId) as Array<{
+      episode_number: number;
+      title: string;
+      recap_summary: string;
+      continuity_notes: string;
+      characters_json: string;
+    }>;
+
+    const nextEpisodeNumber = prevEpisodes.length > 0 ? prevEpisodes[prevEpisodes.length - 1].episode_number + 1 : 1;
+    let existingCharacters: Array<{ name: string; role: string; voice_profile: string; personality: string }> = Array.isArray(req.body?.characters)
+      ? req.body.characters
+      : [];
+    if (existingCharacters.length === 0 && prevEpisodes.length > 0) {
+      try {
+        existingCharacters = JSON.parse(prevEpisodes[prevEpisodes.length - 1].characters_json || '[]');
+      } catch {
+        existingCharacters = [];
+      }
+    }
+
+    const niche = db.prepare('SELECT name FROM niches WHERE id = ?').get(Number(channel.niche_id)) as { name: string } | undefined;
+    const settings = getOrInitUserSettings(db, uid);
+    const isLong = req.body?.aspect_ratio === '16:9' || req.body?.format_mode === 'long_form';
+    const durationSec = Math.max(30, Number(req.body?.duration_seconds) || (isLong ? 300 : 55));
+
+    try {
+      const pkg = await generateStorytellerEpisodeDraft({
+        seriesTitle,
+        episodeNumber: nextEpisodeNumber,
+        premise,
+        language: String(req.body?.language || channel.language || 'English'),
+        formatMode: isLong ? 'long_form' : 'shorts',
+        durationSeconds: durationSec,
+        characters: existingCharacters,
+        previousEpisodes: prevEpisodes.map((p) => ({
+          episode_number: p.episode_number,
+          title: p.title,
+          recap_summary: p.recap_summary,
+          continuity_notes: p.continuity_notes,
+        })),
+        niche: niche?.name || 'Storytelling',
+        audience: String(channel.audience || ''),
+        geminiModel: settings.gemini_model,
+        ollamaUrl: settings.ollama_url,
+        ollamaModel: settings.ollama_model,
+        freeTierOnly: Boolean(settings.free_tier_only),
+      });
+
+      const now = nowIso();
+      const aspectRatio = isLong ? '16:9' : '9:16';
+      const contentInfo = db
+        .prepare(
+          `INSERT INTO content_projects (
+             tenant_id, owner_uid, channel_id, title, hook, topic, language, duration_seconds,
+             content_format, aspect_ratio, series_id, episode_number, tone, script, description,
+             hashtags_json, scenes_json, claims_to_check_json, source_urls_json, sourced_facts_json,
+             creative_suggestions_json, provider_name, model_id, presenter_mode, subtitle_style,
+             approval_status, status, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'storyteller', ?, ?, ?, 'Cinematic narrative', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'character_only', 'High Contrast', 'pending_review', 'draft', ?, ?)`,
+        )
+        .run(
+          ctx.tenantId,
+          uid,
+          channelId,
+          pkg.draft.title,
+          pkg.draft.hook,
+          `${seriesTitle} Ep ${nextEpisodeNumber}: ${premise}`.slice(0, 280),
+          String(req.body?.language || channel.language || 'English'),
+          durationSec,
+          aspectRatio,
+          seriesId,
+          nextEpisodeNumber,
+          pkg.draft.script,
+          pkg.draft.description,
+          JSON.stringify(pkg.draft.hashtags),
+          JSON.stringify(pkg.draft.suggested_scenes),
+          JSON.stringify(pkg.draft.claims_to_check),
+          JSON.stringify(pkg.draft.cited_source_urls),
+          JSON.stringify(pkg.draft.sourced_facts),
+          JSON.stringify(pkg.draft.creative_suggestions),
+          pkg.draft.provider,
+          pkg.draft.model,
+          now,
+          now,
+        );
+
+      const contentId = Number(contentInfo.lastInsertRowid);
+      const epInfo = db
+        .prepare(
+          `INSERT INTO video_episodes (
+             tenant_id, owner_uid, channel_id, series_id, series_title, episode_number,
+             content_id, title, recap_summary, continuity_notes, next_episode_hook,
+             characters_json, future_ideas_json, status, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?)`,
+        )
+        .run(
+          ctx.tenantId,
+          uid,
+          channelId,
+          seriesId,
+          seriesTitle,
+          nextEpisodeNumber,
+          contentId,
+          pkg.draft.title,
+          pkg.recap_summary,
+          pkg.continuity_notes,
+          pkg.next_episode_hook,
+          JSON.stringify(pkg.characters),
+          JSON.stringify(pkg.future_episode_ideas),
+          now,
+          now,
+        );
+
+      res.status(201).json({
+        episode_id: Number(epInfo.lastInsertRowid),
+        content_id: contentId,
+        series_id: seriesId,
+        ...pkg,
+      });
+    } catch (err) {
+      if (err instanceof ProviderError) return res.status(err.status).json({ detail: err.message, code: err.code });
+      res.status(502).json({ detail: redactSecrets(err) });
+    }
+  });
+
+  app.get('/api/exports/:channel_id/:content_id/thumbnail', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const channelId = Number(req.params.channel_id);
+    const contentId = Number(req.params.content_id);
+    const row = db
+      .prepare('SELECT thumbnail_path FROM content_projects WHERE id = ? AND channel_id = ? AND owner_uid = ?')
+      .get(contentId, channelId, uid) as { thumbnail_path: string | null } | undefined;
+    if (!row || !row.thumbnail_path) return res.status(404).json({ detail: 'Thumbnail not generated yet' });
+    try {
+      const safe = resolveSafePath(EXPORTS_DIR, row.thumbnail_path);
+      if (!fs.existsSync(safe)) return res.status(404).json({ detail: 'Thumbnail missing on disk' });
+      return res.sendFile(safe);
+    } catch {
+      return res.status(403).json({ detail: 'Access denied' });
+    }
+  });
+
+  app.post('/api/content/:content_id/quality-check', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const contentId = Number(req.params.content_id);
+    try {
+      const result = await runContentQualityGate(db, uid, contentId, { persist: true, notifyOnFail: false });
+      res.json(result);
+    } catch (err) {
+      const status = (err as { status?: number })?.status || 500;
+      res.status(status).json({ detail: redactSecrets(err) });
+    }
+  });
+
+  // =========================================================================
+  // --- RAG Memory, Voice Profiles, AI Routing, Training JSONL & Reports ----
+  // =========================================================================
+  app.get('/api/rag/chunks', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const ctx = req.tenantContext!;
+    const channelId = req.query.channel_id ? Number(req.query.channel_id) : null;
+    const rows = (
+      channelId
+        ? db
+            .prepare(
+              'SELECT id, channel_id, source_type, title, chunk_text, chunk_index, embedding_model, metadata_json, created_at FROM knowledge_chunks WHERE tenant_id = ? AND owner_uid = ? AND (channel_id = ? OR channel_id IS NULL) ORDER BY created_at DESC LIMIT 100',
+            )
+            .all(ctx.tenantId, uid, channelId)
+        : db
+            .prepare(
+              'SELECT id, channel_id, source_type, title, chunk_text, chunk_index, embedding_model, metadata_json, created_at FROM knowledge_chunks WHERE tenant_id = ? AND owner_uid = ? ORDER BY created_at DESC LIMIT 100',
+            )
+            .all(ctx.tenantId, uid)
+    ) as Array<Record<string, unknown>>;
+    res.json({ chunks: rows });
+  });
+
+  app.post('/api/rag/ingest', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const ctx = req.tenantContext!;
+    const title = String(req.body?.title || '').trim();
+    const text = String(req.body?.text || '').trim();
+    if (!title || text.length < 10) {
+      return res.status(422).json({ detail: 'Title and knowledge text (min 10 chars) are required.' });
+    }
+    const channelId = req.body?.channel_id ? Number(req.body.channel_id) : null;
+    const settings = getOrInitUserSettings(db, uid);
+    const out = await ingestKnowledgeDocument(db, {
+      tenantId: ctx.tenantId,
+      ownerUid: uid,
+      channelId,
+      sourceType: String(req.body?.source_type || 'brand_note').slice(0, 40),
+      title,
+      text,
+      ollamaUrl: settings.ollama_url || config.ollamaUrl,
+      fetchFn,
+    });
+    res.status(201).json(out);
+  });
+
+  app.post('/api/rag/query', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const ctx = req.tenantContext!;
+    const query = String(req.body?.query || '').trim();
+    if (!query) return res.status(422).json({ detail: 'Search query is required.' });
+    const channelId = req.body?.channel_id ? Number(req.body.channel_id) : null;
+    const settings = getOrInitUserSettings(db, uid);
+    const result = await retrieveChannelRagContext(db, {
+      tenantId: ctx.tenantId,
+      ownerUid: uid,
+      channelId,
+      query,
+      limit: Number(req.body?.limit || 5),
+      ollamaUrl: settings.ollama_url || config.ollamaUrl,
+      fetchFn,
+    });
+    res.json(result);
+  });
+
+  app.delete('/api/rag/chunks/:id', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const ctx = req.tenantContext!;
+    const id = Number(req.params.id);
+    db.prepare('DELETE FROM knowledge_chunks WHERE id = ? AND tenant_id = ? AND owner_uid = ?').run(id, ctx.tenantId, uid);
+    res.json({ deleted: true });
+  });
+
+  app.get('/api/voice-profiles', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const rows = db
+      .prepare('SELECT * FROM voice_profiles WHERE owner_uid = ? ORDER BY created_at DESC')
+      .all(uid);
+    res.json({ voices: VALID_GEMINI_TTS_VOICES, effects: VALID_TTS_EFFECTS, profiles: rows });
+  });
+
+  app.post('/api/voice-profiles', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const ctx = req.tenantContext!;
+    const name = String(req.body?.name || '').trim().slice(0, 80);
+    if (name.length < 2) return res.status(422).json({ detail: 'Voice profile name is required.' });
+    const now = nowIso();
+    const info = db
+      .prepare(
+        `INSERT INTO voice_profiles (
+           tenant_id, owner_uid, channel_id, name, provider, voice_id, effect_preset,
+           language, speaking_rate, character_role, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        ctx.tenantId,
+        uid,
+        req.body?.channel_id ? Number(req.body.channel_id) : null,
+        name,
+        req.body?.provider === 'elevenlabs' ? 'elevenlabs' : 'gemini',
+        String(req.body?.voice_id || 'Kore').slice(0, 80),
+        String(req.body?.effect_preset || 'studio').slice(0, 40),
+        String(req.body?.language || 'English').slice(0, 40),
+        Number(req.body?.speaking_rate || 1.0),
+        String(req.body?.character_role || 'Host').slice(0, 80),
+        now,
+        now,
+      );
+    res.status(201).json(db.prepare('SELECT * FROM voice_profiles WHERE id = ?').get(info.lastInsertRowid));
+  });
+
+  app.get('/api/models/providers', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const settings = getOrInitUserSettings(db, uid);
+    const workers = listWorkerDevices(db, uid);
+    const recentUsage = db
+      .prepare(
+        `SELECT provider, model, COUNT(*) as calls, ROUND(AVG(latency_ms)) as avg_latency_ms, SUM(CASE WHEN status = 'ok' THEN 0 ELSE 1 END) as errors
+         FROM usage_ledger
+         WHERE owner_uid = ?
+         GROUP BY provider, model
+         ORDER BY calls DESC LIMIT 20`,
+      )
+      .all(uid);
+
+    res.json({
+      gemini: {
+        configured: Boolean(config.geminiApiKey),
+        active_model: settings.gemini_model || config.geminiModel,
+        fallback_chain: buildGeminiFallbackChain(settings.gemini_model || config.geminiModel, Boolean(settings.free_tier_only)),
+        recommended_tasks: ['research', 'topic_analysis', 'content_planning', 'complex_scripts', 'metadata', 'strategic_analysis'],
+      },
+      ollama: {
+        configured: Boolean(settings.ollama_url || config.ollamaUrl),
+        url: settings.ollama_url || config.ollamaUrl,
+        active_model: settings.ollama_model || config.ollamaModel,
+        initial_models: ['qwen3:8b', 'qwen3:4b', 'llama3.2:latest', 'nomic-embed-text'],
+        recommended_tasks: ['script_rewriting', 'content_adaptation', 'local_generation', 'feedback_analysis', 'rag_retrieval'],
+        online_workers: workers.filter((w) => w.status === 'online' || w.status === 'busy').length,
+      },
+      routing_mode: settings.routing_mode || 'intelligent',
+      usage_summary: recentUsage,
+    });
+  });
+
+  app.post('/api/models/route-test', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const ctx = req.tenantContext!;
+    const settings = getOrInitUserSettings(db, uid);
+    const taskKind = String(req.body?.task_kind || 'script_rewriting') as AiTaskKind;
+    const promptText = String(req.body?.prompt || 'Write a concise 2-sentence YouTube Shorts hook about disciplined saving.').slice(0, 1200);
+    try {
+      const result = await routeAiJsonTask({
+        taskKind,
+        systemText: 'Return valid JSON with keys: sample_output, rationale.',
+        promptText,
+        geminiModel: settings.gemini_model,
+        ollamaUrl: typeof req.body?.ollama_url === 'string' ? req.body.ollama_url : settings.ollama_url,
+        ollamaModel: typeof req.body?.ollama_model === 'string' ? req.body.ollama_model : settings.ollama_model,
+        freeTierOnly: Boolean(settings.free_tier_only),
+      });
+      recordUsageEntry(db, {
+        tenantId: ctx.tenantId,
+        ownerUid: uid,
+        provider: result.provider,
+        model: result.model,
+        operation: `route_test:${taskKind}`,
+        latencyMs: result.latencyMs,
+      });
+      res.json(result);
+    } catch (err) {
+      if (err instanceof ProviderError) return res.status(err.status).json({ detail: err.message, code: err.code });
+      res.status(502).json({ detail: redactSecrets(err) });
+    }
+  });
+
+  app.get('/api/usage/ledger', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const rows = db
+      .prepare('SELECT * FROM usage_ledger WHERE owner_uid = ? ORDER BY created_at DESC LIMIT 120')
+      .all(uid);
+    res.json({ entries: rows });
+  });
+
+  app.get('/api/training/examples', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const rows = db
+      .prepare('SELECT * FROM training_examples WHERE owner_uid = ? ORDER BY created_at DESC LIMIT 150')
+      .all(uid);
+    res.json({ examples: rows });
+  });
+
+  app.post('/api/training/examples', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const ctx = req.tenantContext!;
+    const userPrompt = String(req.body?.user_prompt || '').trim();
+    const idealOutput = String(req.body?.ideal_output || '').trim();
+    if (!userPrompt || idealOutput.length < 15) {
+      return res.status(422).json({ detail: 'user_prompt and ideal_output (min 15 chars) are required.' });
+    }
+    const now = nowIso();
+    const info = db
+      .prepare(
+        `INSERT INTO training_examples (
+           tenant_id, owner_uid, channel_id, training_profile_id, user_prompt,
+           ideal_output, quality_score, source_type, approved, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+      )
+      .run(
+        ctx.tenantId,
+        uid,
+        req.body?.channel_id ? Number(req.body.channel_id) : null,
+        req.body?.training_profile_id ? Number(req.body.training_profile_id) : null,
+        userPrompt.slice(0, 1500),
+        idealOutput.slice(0, 6000),
+        Math.min(100, Math.max(1, Number(req.body?.quality_score) || 85)),
+        String(req.body?.source_type || 'manual').slice(0, 40),
+        now,
+      );
+    res.status(201).json(db.prepare('SELECT * FROM training_examples WHERE id = ?').get(info.lastInsertRowid));
+  });
+
+  app.get('/api/training/dataset/export', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const channelId = req.query.channel_id ? Number(req.query.channel_id) : undefined;
+    const minScore = req.query.min_score ? Number(req.query.min_score) : 60;
+    const exported = exportTrainingDatasetJsonl(db, uid, { channelId, minScore });
+    if (req.query.download === '1') {
+      res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="channel-training-dataset.jsonl"');
+      return res.send(exported.jsonl);
+    }
+    res.json(exported);
+  });
+
+  app.get('/api/reports/daily', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const rows = db
+      .prepare('SELECT * FROM daily_reports WHERE owner_uid = ? ORDER BY report_date DESC LIMIT 30')
+      .all(uid);
+    res.json({ reports: rows });
+  });
+
+  app.post('/api/reports/daily/preview', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const ctx = req.tenantContext!;
+    const digest = buildDailyReportDigest(db, {
+      ownerUid: uid,
+      tenantId: ctx.tenantId,
+      reportDate: typeof req.body?.report_date === 'string' ? req.body.report_date : undefined,
+    });
+    res.json(digest);
+  });
+
+  app.post('/api/reports/daily/send', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const ctx = req.tenantContext!;
+    const settings = getOrInitUserSettings(db, uid);
+    try {
+      const result = await dispatchDailyReportForOwner(db, {
+        ownerUid: uid,
+        tenantId: ctx.tenantId,
+        recipientEmail:
+          typeof req.body?.recipient_email === 'string' && req.body.recipient_email.trim()
+            ? req.body.recipient_email.trim()
+            : settings.report_email || req.authUser!.email,
+        reportDate: typeof req.body?.report_date === 'string' ? req.body.report_date : undefined,
+        force: req.body?.force === true,
+        dryRun: req.body?.dry_run === true,
+        fetchFn,
+      });
+      res.json(result);
+    } catch (err) {
+      const status = (err as { status?: number })?.status || 500;
+      res.status(status).json({ detail: redactSecrets(err) });
+    }
+  });
+
+  app.post('/api/reports/cron-dispatch', async (req: Request, res: Response) => {
+    const cronSecret = (process.env.REPORT_CRON_SECRET || config.appSecret || '').trim();
+    const provided = String(req.headers['x-cron-secret'] || '');
+    if (!cronSecret || !verifySecretTextEqual(provided, cronSecret)) {
+      return res.status(401).json({ detail: 'Invalid x-cron-secret header.' });
+    }
+    const sent = await dispatchDueMorningReportsIST(db);
+    res.json({ dispatched: sent });
   });
 
   return app;

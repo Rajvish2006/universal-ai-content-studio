@@ -1,0 +1,6 @@
+requests>=2.32.3
+psutil>=6.1.0
+Pillow>=11.0.0
+edge-tts>=6.1.19
+faster-whisper>=1.1.0
+pyttsx3>=2.98

@@ -8,6 +8,8 @@ import { db } from './server/db.ts';
 import { createStudioApp } from './server/app.ts';
 import { processNextPendingJob, recoverInterruptedJobs } from './server/services/scheduler.ts';
 import { runDueChannelAgents } from './server/services/agent.ts';
+import { reclaimExpiredWorkerLeases } from './server/services/workerQueue.ts';
+import { dispatchDueMorningReportsIST } from './server/services/reports.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -15,6 +17,10 @@ async function startServer() {
   const recovered = recoverInterruptedJobs(db);
   if (recovered > 0) {
     console.log(`Recovered ${recovered} interrupted persistent job(s) on startup.`);
+  }
+  const reclaimed = reclaimExpiredWorkerLeases(db);
+  if (reclaimed > 0) {
+    console.log(`Reclaimed ${reclaimed} expired worker job lease(s) on startup.`);
   }
 
   const wakeAutomation = () => {
@@ -52,6 +58,8 @@ async function startServer() {
   }, 5000);
 
   setInterval(() => {
+    reclaimExpiredWorkerLeases(db);
+    void dispatchDueMorningReportsIST(db);
     void runDueChannelAgents(db).then((ran) => {
       if (ran > 0) void processNextPendingJob(db);
     });

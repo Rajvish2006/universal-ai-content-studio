@@ -20,6 +20,7 @@ export function openDatabase(dbPath: string = DB_PATH): Database.Database {
   db.pragma('foreign_keys = ON');
   runMigrations(db);
   seedDefaultNiches(db);
+  seedDefaultTemplates(db);
   return db;
 }
 
@@ -433,10 +434,379 @@ const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_ai_training_owner ON ai_training_profiles(owner_uid);
     `,
   },
+  {
+    version: 13,
+    name: 'autonomous_platform_v2_tenants_workers_rag_storyteller_reports',
+    sql: `
+      CREATE TABLE IF NOT EXISTS tenants (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        slug TEXT NOT NULL UNIQUE,
+        owner_uid TEXT NOT NULL,
+        plan TEXT NOT NULL DEFAULT 'free_autonomous',
+        daily_publish_limit INTEGER NOT NULL DEFAULT 10,
+        emergency_stop INTEGER NOT NULL DEFAULT 0,
+        report_email TEXT NOT NULL DEFAULT '',
+        report_timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_tenants_owner ON tenants(owner_uid);
+
+      CREATE TABLE IF NOT EXISTS tenant_members (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        uid TEXT NOT NULL,
+        email TEXT NOT NULL DEFAULT '',
+        role TEXT NOT NULL CHECK(role IN (
+          'Super Admin', 'Tenant Admin', 'Channel Manager',
+          'Editor', 'Creator', 'Viewer', 'Worker'
+        )),
+        active INTEGER NOT NULL DEFAULT 1,
+        invited_by TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(tenant_id, uid)
+      );
+      CREATE INDEX IF NOT EXISTS idx_tenant_members_uid ON tenant_members(uid, active);
+
+      CREATE TABLE IF NOT EXISTS worker_devices (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        owner_uid TEXT NOT NULL,
+        device_name TEXT NOT NULL,
+        worker_uid TEXT NOT NULL DEFAULT '',
+        token_hash TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'offline' CHECK(status IN ('online', 'busy', 'offline', 'revoked')),
+        hardware_json TEXT NOT NULL DEFAULT '{}',
+        ollama_models_json TEXT NOT NULL DEFAULT '[]',
+        active_ollama_model TEXT NOT NULL DEFAULT '',
+        active_job_id INTEGER,
+        render_progress INTEGER NOT NULL DEFAULT 0,
+        completed_jobs_count INTEGER NOT NULL DEFAULT 0,
+        failed_jobs_count INTEGER NOT NULL DEFAULT 0,
+        last_heartbeat_at TEXT,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_worker_devices_tenant ON worker_devices(tenant_id, owner_uid);
+
+      CREATE TABLE IF NOT EXISTS video_templates (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tenant_id TEXT NOT NULL DEFAULT '',
+        owner_uid TEXT,
+        name TEXT NOT NULL,
+        content_format TEXT NOT NULL DEFAULT 'short' CHECK(content_format IN ('short', 'long_video', 'storyteller')),
+        aspect_ratio TEXT NOT NULL DEFAULT '9:16',
+        duration_seconds INTEGER NOT NULL DEFAULT 35,
+        subtitle_style TEXT NOT NULL DEFAULT 'Bold',
+        presenter_mode TEXT NOT NULL DEFAULT 'auto',
+        template_config_json TEXT NOT NULL DEFAULT '{}',
+        is_system INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_video_templates_owner ON video_templates(owner_uid, content_format);
+
+      CREATE TABLE IF NOT EXISTS video_episodes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tenant_id TEXT NOT NULL DEFAULT '',
+        owner_uid TEXT NOT NULL,
+        channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+        content_id INTEGER REFERENCES content_projects(id) ON DELETE SET NULL,
+        series_id TEXT NOT NULL,
+        series_title TEXT NOT NULL DEFAULT '',
+        episode_number INTEGER NOT NULL DEFAULT 1,
+        title TEXT NOT NULL,
+        recap_summary TEXT NOT NULL DEFAULT '',
+        continuity_notes TEXT NOT NULL DEFAULT '',
+        next_episode_hook TEXT NOT NULL DEFAULT '',
+        characters_json TEXT NOT NULL DEFAULT '[]',
+        future_ideas_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'draft',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(channel_id, series_id, episode_number)
+      );
+      CREATE INDEX IF NOT EXISTS idx_video_episodes_series ON video_episodes(owner_uid, channel_id, series_id, episode_number);
+
+      CREATE TABLE IF NOT EXISTS knowledge_chunks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tenant_id TEXT NOT NULL DEFAULT '',
+        owner_uid TEXT NOT NULL,
+        channel_id INTEGER REFERENCES channels(id) ON DELETE CASCADE,
+        source_type TEXT NOT NULL DEFAULT 'channel_learning',
+        source_id TEXT,
+        title TEXT NOT NULL DEFAULT '',
+        chunk_text TEXT NOT NULL DEFAULT '',
+        chunk_index INTEGER NOT NULL DEFAULT 0,
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        embedding_json TEXT NOT NULL DEFAULT '[]',
+        embedding_model TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_scope ON knowledge_chunks(tenant_id, owner_uid, channel_id);
+
+      CREATE TABLE IF NOT EXISTS voice_profiles (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tenant_id TEXT NOT NULL DEFAULT '',
+        owner_uid TEXT NOT NULL,
+        channel_id INTEGER REFERENCES channels(id) ON DELETE SET NULL,
+        name TEXT NOT NULL,
+        provider TEXT NOT NULL DEFAULT 'gemini' CHECK(provider IN ('gemini', 'elevenlabs', 'local_tts', 'piper', 'coqui')),
+        voice_id TEXT NOT NULL DEFAULT 'Kore',
+        language TEXT NOT NULL DEFAULT 'English',
+        effect_preset TEXT NOT NULL DEFAULT 'studio',
+        character_role TEXT NOT NULL DEFAULT 'narrator',
+        speaking_rate REAL NOT NULL DEFAULT 1.0,
+        pitch REAL NOT NULL DEFAULT 0.0,
+        config_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_voice_profiles_owner ON voice_profiles(owner_uid, channel_id);
+
+      CREATE TABLE IF NOT EXISTS model_providers_config (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tenant_id TEXT NOT NULL DEFAULT '',
+        owner_uid TEXT NOT NULL,
+        provider_type TEXT NOT NULL CHECK(provider_type IN ('gemini', 'ollama')),
+        display_name TEXT NOT NULL,
+        base_url TEXT NOT NULL DEFAULT '',
+        default_model TEXT NOT NULL DEFAULT '',
+        available_models_json TEXT NOT NULL DEFAULT '[]',
+        routing_roles_json TEXT NOT NULL DEFAULT '[]',
+        priority INTEGER NOT NULL DEFAULT 1,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        timeout_ms INTEGER NOT NULL DEFAULT 60000,
+        last_health_status TEXT NOT NULL DEFAULT 'unknown',
+        last_latency_ms INTEGER,
+        last_checked_at TEXT,
+        last_error TEXT,
+        updated_at TEXT NOT NULL,
+        UNIQUE(owner_uid, provider_type)
+      );
+
+      CREATE TABLE IF NOT EXISTS training_examples (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tenant_id TEXT NOT NULL DEFAULT '',
+        owner_uid TEXT NOT NULL,
+        channel_id INTEGER REFERENCES channels(id) ON DELETE SET NULL,
+        training_profile_id INTEGER REFERENCES ai_training_profiles(id) ON DELETE CASCADE,
+        user_prompt TEXT NOT NULL DEFAULT '',
+        ideal_output TEXT NOT NULL DEFAULT '',
+        content_format TEXT NOT NULL DEFAULT 'short',
+        quality_score REAL NOT NULL DEFAULT 85,
+        source_type TEXT NOT NULL DEFAULT 'manual',
+        approved INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_training_examples_profile ON training_examples(owner_uid, training_profile_id);
+
+      CREATE TABLE IF NOT EXISTS usage_ledger (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tenant_id TEXT NOT NULL DEFAULT '',
+        owner_uid TEXT NOT NULL,
+        channel_id INTEGER,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL DEFAULT '',
+        operation TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        audio_seconds REAL NOT NULL DEFAULT 0,
+        video_seconds REAL NOT NULL DEFAULT 0,
+        latency_ms INTEGER NOT NULL DEFAULT 0,
+        estimated_cost_usd REAL NOT NULL DEFAULT 0,
+        units REAL NOT NULL DEFAULT 1,
+        status TEXT NOT NULL DEFAULT 'ok',
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_usage_ledger_owner ON usage_ledger(tenant_id, owner_uid, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS daily_reports (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tenant_id TEXT NOT NULL DEFAULT '',
+        owner_uid TEXT NOT NULL,
+        report_date TEXT NOT NULL,
+        timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
+        recipient_email TEXT NOT NULL,
+        subject TEXT NOT NULL DEFAULT '',
+        summary_json TEXT NOT NULL DEFAULT '{}',
+        delivery_status TEXT NOT NULL DEFAULT 'generated' CHECK(delivery_status IN ('generated', 'sent', 'failed', 'skipped')),
+        delivery_provider TEXT NOT NULL DEFAULT '',
+        error_message TEXT,
+        sent_at TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE(owner_uid, report_date)
+      );
+      CREATE INDEX IF NOT EXISTS idx_daily_reports_owner ON daily_reports(owner_uid, report_date DESC);
+
+      CREATE TABLE IF NOT EXISTS audit_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tenant_id TEXT NOT NULL DEFAULT '',
+        actor_uid TEXT NOT NULL,
+        actor_role TEXT NOT NULL DEFAULT '',
+        action TEXT NOT NULL,
+        resource_type TEXT NOT NULL,
+        resource_id TEXT NOT NULL DEFAULT '',
+        details_json TEXT NOT NULL DEFAULT '{}',
+        ip_address TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant ON audit_logs(tenant_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS notifications (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tenant_id TEXT NOT NULL DEFAULT '',
+        owner_uid TEXT NOT NULL,
+        channel_id INTEGER,
+        content_id INTEGER,
+        severity TEXT NOT NULL DEFAULT 'info' CHECK(severity IN ('info', 'warning', 'error', 'critical')),
+        category TEXT NOT NULL DEFAULT 'system',
+        title TEXT NOT NULL,
+        message TEXT NOT NULL,
+        read INTEGER NOT NULL DEFAULT 0,
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_notifications_owner ON notifications(owner_uid, read, created_at DESC);
+
+      ALTER TABLE channels ADD COLUMN tenant_id TEXT NOT NULL DEFAULT '';
+      ALTER TABLE channels ADD COLUMN content_format TEXT NOT NULL DEFAULT 'short';
+      ALTER TABLE channels ADD COLUMN default_privacy_status TEXT NOT NULL DEFAULT 'private';
+      ALTER TABLE channels ADD COLUMN execution_preference TEXT NOT NULL DEFAULT 'auto';
+      ALTER TABLE channels ADD COLUMN series_memory_json TEXT NOT NULL DEFAULT '{}';
+
+      ALTER TABLE content_projects ADD COLUMN tenant_id TEXT NOT NULL DEFAULT '';
+      ALTER TABLE content_projects ADD COLUMN content_format TEXT NOT NULL DEFAULT 'short';
+      ALTER TABLE content_projects ADD COLUMN aspect_ratio TEXT NOT NULL DEFAULT '9:16';
+      ALTER TABLE content_projects ADD COLUMN chapters_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE content_projects ADD COLUMN series_id TEXT NOT NULL DEFAULT '';
+      ALTER TABLE content_projects ADD COLUMN episode_number INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE content_projects ADD COLUMN thumbnail_path TEXT;
+      ALTER TABLE content_projects ADD COLUMN quality_checked INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE content_projects ADD COLUMN quality_issues_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE content_projects ADD COLUMN privacy_status TEXT NOT NULL DEFAULT 'private';
+
+      ALTER TABLE publishing_jobs ADD COLUMN tenant_id TEXT NOT NULL DEFAULT '';
+      ALTER TABLE publishing_jobs ADD COLUMN execution_target TEXT NOT NULL DEFAULT 'cloud';
+      ALTER TABLE publishing_jobs ADD COLUMN worker_id TEXT;
+      ALTER TABLE publishing_jobs ADD COLUMN lease_token TEXT;
+      ALTER TABLE publishing_jobs ADD COLUMN lease_expires_at TEXT;
+      ALTER TABLE publishing_jobs ADD COLUMN heartbeat_at TEXT;
+      ALTER TABLE publishing_jobs ADD COLUMN payload_json TEXT NOT NULL DEFAULT '{}';
+      ALTER TABLE publishing_jobs ADD COLUMN result_json TEXT NOT NULL DEFAULT '{}';
+
+      ALTER TABLE media_assets ADD COLUMN tenant_id TEXT NOT NULL DEFAULT '';
+      ALTER TABLE platform_accounts ADD COLUMN tenant_id TEXT NOT NULL DEFAULT '';
+      ALTER TABLE published_posts ADD COLUMN tenant_id TEXT NOT NULL DEFAULT '';
+      ALTER TABLE ai_training_profiles ADD COLUMN tenant_id TEXT NOT NULL DEFAULT '';
+      ALTER TABLE ai_training_profiles ADD COLUMN evaluation_score REAL NOT NULL DEFAULT 0;
+      ALTER TABLE ai_training_profiles ADD COLUMN active_version INTEGER NOT NULL DEFAULT 1;
+
+      ALTER TABLE user_settings ADD COLUMN routing_mode TEXT NOT NULL DEFAULT 'intelligent';
+      ALTER TABLE user_settings ADD COLUMN ollama_timeout_ms INTEGER NOT NULL DEFAULT 45000;
+      ALTER TABLE user_settings ADD COLUMN cloud_fallback_enabled INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE user_settings ADD COLUMN local_fallback_enabled INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE user_settings ADD COLUMN report_email TEXT NOT NULL DEFAULT '';
+      ALTER TABLE user_settings ADD COLUMN daily_report_enabled INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE user_settings ADD COLUMN emergency_stop INTEGER NOT NULL DEFAULT 0;
+    `,
+  },
 ];
 
 export function createCloudId(prefix: 'ch' | 'tr' | 'dr' | 'pub'): string {
   return `${prefix}_${crypto.randomBytes(12).toString('hex')}`;
+}
+
+export function ensureDefaultTenantForUser(
+  db: Database.Database,
+  uid: string,
+  email = '',
+  displayName = '',
+  defaultRole: 'Super Admin' | 'Tenant Admin' | 'Channel Manager' | 'Editor' | 'Creator' | 'Viewer' | 'Worker' = 'Tenant Admin',
+): string {
+  const existingMember = db
+    .prepare('SELECT tenant_id FROM tenant_members WHERE uid = ? AND active = 1 ORDER BY id ASC LIMIT 1')
+    .get(uid) as { tenant_id: string } | undefined;
+  if (existingMember?.tenant_id) {
+    return existingMember.tenant_id;
+  }
+
+  const cleanUid = uid.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'user';
+  const tenantId = `ten_${cleanUid}`;
+  const slugBase = cleanUid.toLowerCase();
+  const ts = nowIso();
+  const label = displayName ? `${displayName} Workspace` : email ? `${email.split('@')[0]} Studio` : 'Studio Workspace';
+
+  const tx = db.transaction(() => {
+    db.prepare(
+      `INSERT OR IGNORE INTO tenants (id, name, slug, owner_uid, plan, daily_publish_limit, emergency_stop, report_email, report_timezone, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'free_autonomous', 10, 0, ?, ?, ?, ?)`,
+    ).run(tenantId, label.slice(0, 120), slugBase, uid, email, config.timezone || 'Asia/Kolkata', ts, ts);
+
+    db.prepare(
+      `INSERT OR IGNORE INTO tenant_members (tenant_id, uid, email, role, active, invited_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 1, ?, ?, ?)`,
+    ).run(tenantId, uid, email, defaultRole, uid, ts, ts);
+
+    db.prepare("UPDATE channels SET tenant_id = ? WHERE owner_uid = ? AND (tenant_id IS NULL OR tenant_id = '')").run(tenantId, uid);
+    db.prepare("UPDATE content_projects SET tenant_id = ? WHERE owner_uid = ? AND (tenant_id IS NULL OR tenant_id = '')").run(tenantId, uid);
+    db.prepare("UPDATE publishing_jobs SET tenant_id = ? WHERE owner_uid = ? AND (tenant_id IS NULL OR tenant_id = '')").run(tenantId, uid);
+    db.prepare("UPDATE media_assets SET tenant_id = ? WHERE owner_uid = ? AND (tenant_id IS NULL OR tenant_id = '')").run(tenantId, uid);
+    db.prepare("UPDATE platform_accounts SET tenant_id = ? WHERE owner_uid = ? AND (tenant_id IS NULL OR tenant_id = '')").run(tenantId, uid);
+    db.prepare("UPDATE published_posts SET tenant_id = ? WHERE owner_uid = ? AND (tenant_id IS NULL OR tenant_id = '')").run(tenantId, uid);
+    db.prepare("UPDATE ai_training_profiles SET tenant_id = ? WHERE owner_uid = ? AND (tenant_id IS NULL OR tenant_id = '')").run(tenantId, uid);
+  });
+  tx();
+  return tenantId;
+}
+
+export function seedDefaultTemplates(db: Database.Database): void {
+  const existing = (db.prepare('SELECT COUNT(*) as c FROM video_templates WHERE is_system = 1').get() as { c: number })?.c || 0;
+  if (existing > 0) return;
+  const ts = nowIso();
+  const templates = [
+    {
+      name: 'Crisp Fact & Explainer Short (9:16)',
+      content_format: 'short',
+      aspect_ratio: '9:16',
+      duration_seconds: 35,
+      subtitle_style: 'Bold',
+      presenter_mode: 'auto',
+      config: { hook_max_seconds: 3, scene_count: 5, lower_third_key_term: true, music_bed: 'subtle_ambient' },
+    },
+    {
+      name: 'Deep Dive Documentary Long-Form (16:9)',
+      content_format: 'long_video',
+      aspect_ratio: '16:9',
+      duration_seconds: 600,
+      subtitle_style: 'Minimal',
+      presenter_mode: 'photo_first',
+      config: { chapters: 5, intro_seconds: 12, outro_seconds: 15, chapter_cards: true },
+    },
+    {
+      name: 'Episodic Storyteller Serial (9:16 / 16:9)',
+      content_format: 'storyteller',
+      aspect_ratio: '9:16',
+      duration_seconds: 60,
+      subtitle_style: 'High Contrast',
+      presenter_mode: 'character_only',
+      config: { include_recap: true, recurring_cast: true, cliffhanger_outro: true },
+    },
+  ];
+  const insert = db.prepare(
+    `INSERT INTO video_templates (tenant_id, owner_uid, name, content_format, aspect_ratio, duration_seconds, subtitle_style, presenter_mode, template_config_json, is_system, created_at, updated_at)
+     VALUES ('', NULL, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+  );
+  const tx = db.transaction(() => {
+    for (const t of templates) {
+      insert.run(t.name, t.content_format, t.aspect_ratio, t.duration_seconds, t.subtitle_style, t.presenter_mode, JSON.stringify(t.config), ts, ts);
+    }
+  });
+  tx();
 }
 
 export function ensureOwnerCloudIds(db: Database.Database, ownerUid: string): void {
@@ -488,6 +858,33 @@ export function runMigrations(db: Database.Database): void {
     });
     tx();
   }
+
+  // Ensure any pre-existing v13 database missing aligned column names receives them idempotently
+  const requiredColumns: Array<[string, string, string]> = [
+    ['video_episodes', 'next_episode_hook', "TEXT NOT NULL DEFAULT ''"],
+    ['video_episodes', 'future_ideas_json', "TEXT NOT NULL DEFAULT '[]'"],
+    ['knowledge_chunks', 'source_id', 'TEXT'],
+    ['knowledge_chunks', 'chunk_text', "TEXT NOT NULL DEFAULT ''"],
+    ['knowledge_chunks', 'chunk_index', 'INTEGER NOT NULL DEFAULT 0'],
+    ['voice_profiles', 'effect_preset', "TEXT NOT NULL DEFAULT 'studio'"],
+    ['training_examples', 'training_profile_id', 'INTEGER'],
+    ['training_examples', 'user_prompt', "TEXT NOT NULL DEFAULT ''"],
+    ['training_examples', 'ideal_output', "TEXT NOT NULL DEFAULT ''"],
+    ['training_examples', 'quality_score', 'REAL NOT NULL DEFAULT 85'],
+    ['training_examples', 'source_type', "TEXT NOT NULL DEFAULT 'manual'"],
+    ['training_examples', 'approved', 'INTEGER NOT NULL DEFAULT 1'],
+    ['daily_reports', 'subject', "TEXT NOT NULL DEFAULT ''"],
+    ['daily_reports', 'delivery_provider', "TEXT NOT NULL DEFAULT ''"],
+    ['daily_reports', 'error_message', 'TEXT'],
+    ['usage_ledger', 'units', 'REAL NOT NULL DEFAULT 1'],
+    ['notifications', 'content_id', 'INTEGER'],
+  ];
+  for (const [table, col, colDef] of requiredColumns) {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (cols.length > 0 && !cols.some((c) => c.name === col)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${colDef}`);
+    }
+  }
 }
 
 export function seedDefaultNiches(db: Database.Database): void {
@@ -518,6 +915,92 @@ export function addOwnerLog(
   ).run(ownerUid, level, component, message, channelId, nowIso());
 }
 
+export function createNotification(
+  db: Database.Database,
+  input: {
+    ownerUid: string;
+    tenantId?: string;
+    channelId?: number | null;
+    contentId?: number | null;
+    severity?: 'info' | 'warning' | 'error' | 'critical';
+    category?: string;
+    title: string;
+    message: string;
+    metadata?: Record<string, unknown>;
+  },
+): number {
+  const tenantId = input.tenantId || ensureDefaultTenantForUser(db, input.ownerUid);
+  const info = db
+    .prepare(
+      `INSERT INTO notifications (tenant_id, owner_uid, channel_id, content_id, severity, category, title, message, read, metadata_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+    )
+    .run(
+      tenantId,
+      input.ownerUid,
+      input.channelId ?? null,
+      input.contentId ?? null,
+      input.severity || 'info',
+      input.category || 'system',
+      input.title.slice(0, 180),
+      input.message.slice(0, 1000),
+      JSON.stringify(input.metadata || {}),
+      nowIso(),
+    );
+  return Number(info.lastInsertRowid);
+}
+
+export function recordUsageEntry(
+  db: Database.Database,
+  input: {
+    ownerUid: string;
+    tenantId?: string;
+    channelId?: number | null;
+    provider: string;
+    model?: string;
+    operation: string;
+    inputTokens?: number;
+    outputTokens?: number;
+    audioSeconds?: number;
+    videoSeconds?: number;
+    latencyMs?: number;
+    estimatedCostUsd?: number;
+    units?: number;
+    status?: string;
+    metadata?: Record<string, unknown>;
+  },
+): void {
+  try {
+    const tenantId = input.tenantId || ensureDefaultTenantForUser(db, input.ownerUid);
+    db.prepare(
+      `INSERT INTO usage_ledger (
+         tenant_id, owner_uid, channel_id, provider, model, operation,
+         input_tokens, output_tokens, audio_seconds, video_seconds, latency_ms,
+         estimated_cost_usd, units, status, metadata_json, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      tenantId,
+      input.ownerUid,
+      input.channelId ?? null,
+      input.provider,
+      input.model || '',
+      input.operation,
+      Math.max(0, Math.round(input.inputTokens || 0)),
+      Math.max(0, Math.round(input.outputTokens || 0)),
+      Number(input.audioSeconds || 0),
+      Number(input.videoSeconds || 0),
+      Math.max(0, Math.round(input.latencyMs || 0)),
+      Number(input.estimatedCostUsd || 0),
+      Number(input.units ?? 1),
+      input.status || 'ok',
+      JSON.stringify(input.metadata || {}),
+      nowIso(),
+    );
+  } catch {
+    // Usage ledger tracking should never break core workflows
+  }
+}
+
 export function getOrInitUserSettings(db: Database.Database, ownerUid: string) {
   let row = db
     .prepare('SELECT * FROM user_settings WHERE owner_uid = ?')
@@ -537,6 +1020,13 @@ export function getOrInitUserSettings(db: Database.Database, ownerUid: string) {
         presenter_mode?: string;
         active_training_profile_id?: number | null;
         cloud_purge_pending: number;
+        routing_mode?: string;
+        ollama_timeout_ms?: number;
+        cloud_fallback_enabled?: number;
+        local_fallback_enabled?: number;
+        report_email?: string;
+        daily_report_enabled?: number;
+        emergency_stop?: number;
         updated_at: string;
       }
     | undefined;
@@ -564,4 +1054,10 @@ export function getOrInitUserSettings(db: Database.Database, ownerUid: string) {
   return row!;
 }
 
-export const db = openDatabase();
+export function openInitializedDatabase(dbPath: string = DB_PATH): Database.Database {
+  const database = openDatabase(dbPath);
+  seedDefaultTemplates(database);
+  return database;
+}
+
+export const db = openInitializedDatabase();

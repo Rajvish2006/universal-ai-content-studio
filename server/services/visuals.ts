@@ -392,12 +392,16 @@ function buildPhotoSceneSvgFrame(params: {
   segmentIndex: number;
   campaignStyle?: string;
   photoDataUri: string;
+  width?: number;
+  height?: number;
 }): string {
+  const width = params.width || 1080;
+  const height = params.height || 1920;
   const campaignPreset = detectCampaignVisualPreset(params.campaignStyle, params.segmentIndex);
   const scrimId = `s_${params.segmentIndex}`;
   const glowId = `glow_${params.segmentIndex}`;
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1920" viewBox="0 0 1080 1920">
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
     <defs>
       <radialGradient id="${glowId}" cx="50%" cy="42%" r="70%">
         <stop offset="0%" stop-color="${campaignPreset.accent}" stop-opacity="0.10" />
@@ -410,10 +414,10 @@ function buildPhotoSceneSvgFrame(params: {
         <stop offset="100%" stop-color="#04060d" stop-opacity="0.90" />
       </linearGradient>
     </defs>
-    <rect width="1080" height="1920" fill="${campaignPreset.bgTop}" />
-    <image href="${params.photoDataUri}" x="0" y="0" width="1080" height="1920" preserveAspectRatio="xMidYMid slice" />
-    <rect width="1080" height="1920" fill="url(#${glowId})" opacity="0.34" />
-    <rect width="1080" height="1920" fill="url(#${scrimId})" />
+    <rect width="${width}" height="${height}" fill="${campaignPreset.bgTop}" />
+    <image href="${params.photoDataUri}" x="0" y="0" width="${width}" height="${height}" preserveAspectRatio="xMidYMid slice" />
+    <rect width="${width}" height="${height}" fill="url(#${glowId})" opacity="0.34" />
+    <rect width="${width}" height="${height}" fill="url(#${scrimId})" />
   </svg>`;
 }
 
@@ -651,7 +655,12 @@ export function buildCharacterExplainerFrameSvg(params: {
   campaignStyle?: string;
   design?: CharacterDesignConfig;
   poseIndex: 0 | 1 | 2 | 3;
+  width?: number;
+  height?: number;
 }): string {
+  const width = params.width || 1080;
+  const height = params.height || 1920;
+  const isLandscape = width > height;
   const design = params.design || DEFAULT_CHARACTER_DESIGN;
   const campaignPreset = detectCampaignVisualPreset(params.campaignStyle, params.segment.index);
   const bgTop = design.bgColor || campaignPreset.bgTop;
@@ -659,11 +668,67 @@ export function buildCharacterExplainerFrameSvg(params: {
   const bgBottom = campaignPreset.bgBottom;
 
   const teaching = deriveSceneTeachingContent(params.segment, params.topic);
+  const characterBadge = `${escapeXml(design.characterName || 'Alex')}${design.roleTitle ? ` · ${escapeXml(design.roleTitle)}` : ''}`;
+  const pulseWidth = 96 + params.poseIndex * 24;
+
+  if (isLandscape) {
+    const termLines = wrapSvgTextLines(teaching.keyTerm, 28, 2);
+    const explanationLines = wrapSvgTextLines(teaching.termExplanation, 44, 3);
+    const exampleLines = wrapSvgTextLines(teaching.relevantExample, 44, 3);
+    const termStartY = 250;
+    const explainStartY = termStartY + Math.max(1, termLines.length) * 52 + 16;
+    const exampleCardY = 580;
+
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
+      <defs>
+        <linearGradient id="studioBg" x1="0" y1="0" x2="0.8" y2="1">
+          <stop offset="0%" stop-color="${escapeXml(bgTop)}" />
+          <stop offset="65%" stop-color="${escapeXml(bgBottom)}" />
+          <stop offset="100%" stop-color="#04060d" />
+        </linearGradient>
+        <radialGradient id="stageGlow" cx="76%" cy="54%" r="48%">
+          <stop offset="0%" stop-color="${escapeXml(accent)}" stop-opacity="0.22" />
+          <stop offset="100%" stop-color="${escapeXml(bgTop)}" stop-opacity="0" />
+        </radialGradient>
+      </defs>
+      <rect width="${width}" height="${height}" fill="url(#studioBg)" />
+      <rect width="${width}" height="${height}" fill="url(#stageGlow)" />
+      <g stroke="#ffffff" stroke-opacity="0.045" stroke-width="1">
+        <line x1="480" y1="0" x2="480" y2="${height}" />
+        <line x1="960" y1="0" x2="960" y2="${height}" />
+        <line x1="1440" y1="0" x2="1440" y2="${height}" />
+        <line x1="0" y1="360" x2="${width}" y2="360" />
+        <line x1="0" y1="720" x2="${width}" y2="720" />
+      </g>
+
+      <!-- Left Teaching Board (16:9 Wide) -->
+      <rect x="76" y="108" width="1100" height="752" rx="28" fill="#090d16" fill-opacity="0.92" stroke="${escapeXml(accent)}" stroke-opacity="0.52" stroke-width="2.5" />
+      <rect x="76" y="108" width="1100" height="72" rx="28" fill="${escapeXml(accent)}" fill-opacity="0.14" />
+      <circle cx="118" cy="144" r="7" fill="${escapeXml(accent)}" />
+      <text x="140" y="153" fill="${escapeXml(accent)}" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="24" font-weight="700" letter-spacing="1.6">${escapeXml(teaching.headerBadge)}</text>
+      <rect x="980" y="139" width="${pulseWidth}" height="10" rx="5" fill="${escapeXml(accent)}" fill-opacity="0.72" />
+
+      ${termLines.map((line, idx) => `<text x="116" y="${termStartY + idx * 52}" fill="#ffffff" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="46" font-weight="800">${escapeXml(line)}</text>`).join('\n')}
+      ${explanationLines.map((line, idx) => `<text x="116" y="${explainStartY + idx * 42}" fill="#cbd5e1" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="32" font-weight="500">${escapeXml(line)}</text>`).join('\n')}
+
+      <rect x="112" y="${exampleCardY}" width="1028" height="224" rx="18" fill="${escapeXml(accent)}" fill-opacity="0.10" stroke="${escapeXml(accent)}" stroke-opacity="0.32" stroke-width="1.5" />
+      <rect x="112" y="${exampleCardY}" width="10" height="224" rx="5" fill="${escapeXml(accent)}" />
+      <text x="144" y="${exampleCardY + 42}" fill="${escapeXml(accent)}" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="22" font-weight="700" letter-spacing="1.5">RELEVANT EXAMPLE</text>
+      ${exampleLines.map((line, idx) => `<text x="144" y="${exampleCardY + 88 + idx * 40}" fill="#f8fafc" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="30" font-weight="600">${escapeXml(line)}</text>`).join('\n')}
+
+      <!-- Right Stage Animated Explainer Character -->
+      <g transform="translate(1030, -560) scale(0.95)">
+        ${buildCharacterIllustrationGroup(design, params.poseIndex)}
+      </g>
+      <rect x="1290" y="882" width="500" height="52" rx="12" fill="#090d16" fill-opacity="0.88" stroke="${escapeXml(accent)}" stroke-opacity="0.45" stroke-width="1.5" />
+      <circle cx="1326" cy="908" r="7" fill="${escapeXml(accent)}" />
+      <text x="1348" y="917" fill="#e2e8f0" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="24" font-weight="600">${characterBadge.slice(0, 38)}</text>
+    </svg>`;
+  }
+
   const termLines = wrapSvgTextLines(teaching.keyTerm, 24, 2);
   const explanationLines = wrapSvgTextLines(teaching.termExplanation, 38, 3);
   const exampleLines = wrapSvgTextLines(teaching.relevantExample, 38, 3);
-
-  const characterBadge = `${escapeXml(design.characterName || 'Alex')}${design.roleTitle ? ` · ${escapeXml(design.roleTitle)}` : ''}`;
 
   const termStartY = 278;
   const termTextElements = termLines
@@ -688,8 +753,6 @@ export function buildCharacterExplainerFrameSvg(params: {
         `<text x="142" y="${exampleCardY + 86 + idx * 40}" fill="#f8fafc" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="30" font-weight="600">${escapeXml(line)}</text>`,
     )
     .join('\n');
-
-  const pulseWidth = 96 + params.poseIndex * 24;
 
   return `<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1920" viewBox="0 0 1080 1920">
     <defs>
@@ -743,6 +806,52 @@ export function buildCharacterExplainerFrameSvg(params: {
   </svg>`;
 }
 
+export function generateVideoThumbnailPng(params: {
+  outputPath: string;
+  title: string;
+  kicker?: string;
+  campaignStyle?: string;
+  design?: CharacterDesignConfig;
+  aspectRatio?: '16:9' | '9:16';
+}): string {
+  const isVertical = params.aspectRatio === '9:16';
+  const width = isVertical ? 1080 : 1280;
+  const height = isVertical ? 1920 : 720;
+  const design = params.design || DEFAULT_CHARACTER_DESIGN;
+  const preset = detectCampaignVisualPreset(params.campaignStyle, 0);
+  const accent = design.accentColor || preset.accent;
+  const titleLines = wrapSvgTextLines(params.title || 'AI Creator Video', isVertical ? 18 : 22, 3);
+  const kicker = escapeXml((params.kicker || params.campaignStyle || 'FEATURED').toUpperCase().slice(0, 36));
+
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
+    <defs>
+      <linearGradient id="thumbBg" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="${escapeXml(design.bgColor || preset.bgTop)}" />
+        <stop offset="65%" stop-color="${escapeXml(preset.bgBottom)}" />
+        <stop offset="100%" stop-color="#030712" />
+      </linearGradient>
+    </defs>
+    <rect width="${width}" height="${height}" fill="url(#thumbBg)" />
+    <circle cx="${Math.round(width * 0.8)}" cy="${Math.round(height * 0.48)}" r="${Math.round(height * 0.45)}" fill="${escapeXml(accent)}" fill-opacity="0.16" />
+    <rect x="68" y="72" width="${Math.round(width * 0.56)}" height="48" rx="10" fill="${escapeXml(accent)}" fill-opacity="0.18" stroke="${escapeXml(accent)}" stroke-width="2" />
+    <text x="92" y="104" fill="${escapeXml(accent)}" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="24" font-weight="800" letter-spacing="1.8">${kicker}</text>
+    ${titleLines
+      .map(
+        (line, idx) =>
+          `<text x="68" y="${Math.round(height * (isVertical ? 0.24 : 0.34)) + idx * (isVertical ? 88 : 82)}" fill="#ffffff" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="${isVertical ? 72 : 66}" font-weight="900">${escapeXml(line)}</text>`,
+      )
+      .join('\n')}
+    <g transform="${isVertical ? 'translate(0, 120)' : 'translate(430, -560) scale(0.76)'}">
+      ${buildCharacterIllustrationGroup(design, 1)}
+    </g>
+  </svg>`;
+
+  fs.mkdirSync(path.dirname(params.outputPath), { recursive: true });
+  const pngBuf = new Resvg(svg, { fitTo: { mode: 'width', value: width } }).render().asPng();
+  fs.writeFileSync(params.outputPath, pngBuf);
+  return params.outputPath;
+}
+
 export async function generateSynchronizedSceneVisuals(params: {
   workDir: string;
   topic: string;
@@ -751,11 +860,15 @@ export async function generateSynchronizedSceneVisuals(params: {
   presenterMode?: 'auto' | 'character_only' | 'photo_first';
   characterDesign?: CharacterDesignConfig;
   segments: SceneTimingSegment[];
+  width?: number;
+  height?: number;
   fetchFn?: typeof fetch;
   enableExternalPhotoSearch?: boolean;
   onSceneProgress?: (done: number, total: number, sourceType: string) => void;
 }): Promise<RenderedSceneVisual[]> {
   fs.mkdirSync(params.workDir, { recursive: true });
+  const width = params.width || 1080;
+  const height = params.height || 1920;
   const fetchFn = params.fetchFn || fetch;
   const allowExternal = params.enableExternalPhotoSearch !== false;
   const presenterMode = params.presenterMode || 'auto';
@@ -817,8 +930,10 @@ export async function generateSynchronizedSceneVisuals(params: {
         segmentIndex: seg.index,
         campaignStyle: params.campaignStyle,
         photoDataUri: photo.dataUri,
+        width,
+        height,
       });
-      const pngBuf = new Resvg(svg, { fitTo: { mode: 'width', value: 1080 } }).render().asPng();
+      const pngBuf = new Resvg(svg, { fitTo: { mode: 'width', value: width } }).render().asPng();
       const outPath = path.join(params.workDir, `scene-${String(i).padStart(2, '0')}.png`);
       fs.writeFileSync(outPath, pngBuf);
 
@@ -843,8 +958,10 @@ export async function generateSynchronizedSceneVisuals(params: {
           campaignStyle: params.campaignStyle,
           design: characterDesign,
           poseIndex: pose,
+          width,
+          height,
         });
-        const frameBuf = new Resvg(frameSvg, { fitTo: { mode: 'width', value: 1080 } }).render().asPng();
+        const frameBuf = new Resvg(frameSvg, { fitTo: { mode: 'width', value: width } }).render().asPng();
         const frameOut = path.join(params.workDir, `scene-${String(i).padStart(2, '0')}-f${pose}.png`);
         fs.writeFileSync(frameOut, frameBuf);
         framePaths.push(frameOut);

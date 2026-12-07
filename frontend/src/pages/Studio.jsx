@@ -1,16 +1,23 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   ArrowUpRight,
   BarChart3,
+  Bell,
+  BookOpen,
   Bot,
   CheckCircle2,
   Clapperboard,
   Copy,
+  Cpu,
   Download,
+  Film,
   FlaskConical,
+  HardDrive,
   Headphones,
   KeyRound,
+  Layers,
   LayoutDashboard,
   LoaderCircle,
   LogOut,
@@ -25,14 +32,18 @@ import {
   Radio,
   RefreshCw,
   Send,
+  Server,
   Settings,
+  ShieldAlert,
   ShieldCheck,
   Sliders,
   Sparkles,
   Square,
+  Terminal,
   Trash2,
   UserCheck,
   UserPlus,
+  Users,
   Video,
   Volume2,
   Wand2,
@@ -609,6 +620,10 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
     presets: [],
     profiles: [],
   });
+  const [workersData, setWorkersData] = useState([]);
+  const [templates, setTemplates] = useState([]);
+  const [notificationsData, setNotificationsData] = useState({ unread_count: 0, notifications: [] });
+  const [notifOpen, setNotifOpen] = useState(false);
 
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -692,7 +707,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
 
   async function load() {
     try {
-      const [d, c, n, t, p, a, j, b, runs, pub, s, tr] = await Promise.all([
+      const [d, c, n, t, p, a, j, b, runs, pub, s, tr, wk, tpl, notif] = await Promise.all([
         api('/dashboard'),
         api('/channels'),
         api('/niches'),
@@ -705,6 +720,9 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
         api('/published'),
         api(`/settings?origin=${encodeURIComponent(window.location.origin)}`),
         api('/training/profiles').catch(() => ({ active_training_profile_id: null, presets: [], profiles: [] })),
+        api('/workers').catch(() => ({ workers: [] })),
+        api('/templates').catch(() => []),
+        api('/notifications').catch(() => ({ unread_count: 0, notifications: [] })),
       ]);
       setDashboard(d);
       setChannels(c);
@@ -718,6 +736,9 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
       setPublished(pub);
       setSettings(s);
       setTrainingData(tr || { active_training_profile_id: null, presets: [], profiles: [] });
+      setWorkersData(Array.isArray(wk?.workers) ? wk.workers : []);
+      setTemplates(Array.isArray(tpl) ? tpl : []);
+      setNotificationsData(notif || { unread_count: 0, notifications: [] });
       setError('');
 
       if (cloudHydratedUidRef.current === firebaseUser?.uid && emailVerified) {
@@ -980,11 +1001,17 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
     [batches],
   );
 
+  const onlineWorkerCount = useMemo(
+    () => workersData.filter((w) => w.status === 'online' || w.status === 'busy').length,
+    [workersData],
+  );
+
   const navItems = [
     { key: 'Campaigns', label: 'Campaigns', icon: LayoutDashboard, count: activeCampaignCount || undefined },
     { key: 'Live AI Manager', label: 'Live AI Manager', icon: MessageSquare },
     { key: 'Channels & Insights', label: 'Channels & Insights', icon: Radio, count: channels.length || undefined },
     { key: 'Video Studio & Upload', label: 'Video Studio & Upload', icon: Clapperboard, count: readyVideoCount || undefined },
+    { key: 'Workers & AI Router', label: 'Workers & AI Router', icon: Cpu, count: onlineWorkerCount || undefined },
     {
       key: 'AI Training & Characters',
       label: 'AI Training & Characters',
@@ -998,9 +1025,10 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
     Campaigns: 'See every video campaign clearly from idea to script, animated explainer or real scenes, and ready to publish.',
     'Live AI Manager': 'Talk or type live to your AI manager to plan videos, check real analytics, and publish.',
     'Channels & Insights': 'Connect your YouTube or Instagram channels and discover trending stories for your audience.',
-    'Video Studio & Upload': 'Create new videos, choose animated character or real-photo presentation, preview MP4s, and upload.',
-    'AI Training & Characters': 'Design animated explainer characters, train AI script/persona styles with examples, and test voiceover mastering.',
-    'Account & Settings': 'Manage publishing safety, voiceover speaker & mastering effects, free AI models, and your account.',
+    'Video Studio & Upload': 'Create Shorts, 16:9 Long-Form videos, or Storyteller Series, run quality checks, and upload.',
+    'Workers & AI Router': 'Manage your Windows RTX 3060 local Ollama/FFmpeg worker, AI routing policies, and usage ledger.',
+    'AI Training & Characters': 'Design explainer characters, manage RAG knowledge memory, and export QLoRA training datasets.',
+    'Account & Settings': 'Manage safety controls, daily 10 AM IST reports, team RBAC permissions, and audit logs.',
   };
 
   const avatarLetter = (firebaseUser?.displayName || firebaseUser?.email || 'U').charAt(0).toUpperCase();
@@ -1101,6 +1129,91 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
             <strong>{page}</strong>
           </div>
           <div className="top-actions">
+            <button
+              type="button"
+              className={`button sm ${settings.emergency_stop ? 'danger-soft' : 'secondary'}`}
+              disabled={busy}
+              onClick={() =>
+                act(
+                  () =>
+                    api('/emergency-stop', {
+                      method: 'POST',
+                      body: JSON.stringify({ active: !settings.emergency_stop }),
+                    }),
+                  settings.emergency_stop ? 'Emergency Stop cleared' : 'Emergency Stop ACTIVATED across workspace',
+                )
+              }
+            >
+              <ShieldAlert size={14} /> {settings.emergency_stop ? 'Resume Studio' : 'Emergency Stop'}
+            </button>
+            <div className="notif-wrap">
+              <button
+                type="button"
+                className="button secondary sm"
+                onClick={() => setNotifOpen((v) => !v)}
+                aria-label="Notifications"
+              >
+                <Bell size={14} />
+                {notificationsData.unread_count > 0 ? `Alerts (${notificationsData.unread_count})` : 'Alerts'}
+              </button>
+              {notifOpen && (
+                <div className="notif-popover">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <b style={{ fontSize: 13 }}>Notifications ({notificationsData.unread_count} unread)</b>
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      {notificationsData.unread_count > 0 && (
+                        <button
+                          type="button"
+                          className="text-button"
+                          style={{ fontSize: 12 }}
+                          onClick={() =>
+                            act(
+                              () => api('/notifications/all/read', { method: 'POST' }),
+                              'All notifications marked read',
+                            )
+                          }
+                        >
+                          Mark all read
+                        </button>
+                      )}
+                      <button type="button" className="text-button" style={{ fontSize: 12 }} onClick={() => setNotifOpen(false)}>
+                        Close
+                      </button>
+                    </div>
+                  </div>
+                  {(notificationsData.notifications || []).length === 0 ? (
+                    <div className="meta-line">No alerts yet. Quality gate, worker, and report notices appear here.</div>
+                  ) : (
+                    (notificationsData.notifications || []).slice(0, 12).map((nt) => (
+                      <div key={nt.id} className={`notif-item ${!nt.read ? 'unread' : ''}`}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6, alignItems: 'center' }}>
+                          <b style={{ fontSize: 12.5 }}>{nt.title}</b>
+                          <span className={`status-text ${nt.severity === 'critical' ? 'err' : nt.severity === 'warning' ? 'warn' : 'info'}`}>
+                            {nt.category}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>{nt.message}</div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 2 }}>
+                          <span className="meta-line" style={{ margin: 0, fontSize: 11 }}>
+                            {nt.created_at ? new Date(nt.created_at).toLocaleString() : ''}
+                          </span>
+                          {!nt.read && (
+                            <button
+                              type="button"
+                              className="text-button"
+                              style={{ fontSize: 11 }}
+                              onClick={() => act(() => api(`/notifications/${nt.id}/read`, { method: 'POST' }))}
+                            >
+                              Mark read
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+            </div>
             <button type="button" className="button secondary sm" onClick={() => navigateToAiManager()}>
               <MessageSquare size={14} /> Ask AI Manager
             </button>
@@ -1111,6 +1224,33 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
         </header>
 
         <div className="page-content">
+          {settings.emergency_stop && (
+            <div className="emergency-banner">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <ShieldAlert size={18} />
+                <div>
+                  <b>EMERGENCY STOP ACTIVE</b>
+                  <div style={{ fontSize: 12.5 }}>
+                    Autonomous channel runs, scheduled jobs, and live publishing are paused until you resume.
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="button secondary sm"
+                disabled={busy}
+                onClick={() =>
+                  act(
+                    () => api('/emergency-stop', { method: 'POST', body: JSON.stringify({ active: false }) }),
+                    'Emergency Stop cleared',
+                  )
+                }
+              >
+                <Play size={13} /> Clear Emergency Stop
+              </button>
+            </div>
+          )}
+
           {isFirebaseSession && !emailVerified && (
             <div className="callout" style={{ marginBottom: 16, justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap' }}>
               <span>
@@ -1247,6 +1387,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
               published={published}
               dashboard={dashboard}
               settings={settings}
+              templates={templates}
               trainingProfiles={trainingData?.profiles || []}
               firebaseUser={firebaseUser}
               preselectedTrend={preselectedTrend}
@@ -1261,6 +1402,17 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
               onOpenTraining={() => setPage('AI Training & Characters')}
               onDownloadSrt={downloadSrtFile}
               onWipeVideos={() => handleResetWorkspaceCreations(false)}
+              act={act}
+              busy={busy}
+              setError={setError}
+              showToast={showToast}
+            />
+          )}
+
+          {page === 'Workers & AI Router' && (
+            <WorkersAndAiRouterPage
+              workers={workersData}
+              settings={settings}
               act={act}
               busy={busy}
               setError={setError}
@@ -1290,6 +1442,8 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
               onLogout={onLogout}
               act={act}
               busy={busy}
+              setError={setError}
+              showToast={showToast}
               syncStateRef={syncStateRef}
               onResetCreations={handleResetWorkspaceCreations}
             />
@@ -2656,6 +2810,9 @@ function ChannelManagerSection({ channels, niches, settings, trainingProfiles = 
   const [windowStart, setWindowStart] = useState('09:00');
   const [windowEnd, setWindowEnd] = useState('21:00');
   const [postsPerDay, setPostsPerDay] = useState(1);
+  const [contentFormat, setContentFormat] = useState('short');
+  const [defaultPrivacyStatus, setDefaultPrivacyStatus] = useState('public');
+  const [executionPreference, setExecutionPreference] = useState('auto');
   const [enableAutoPilotOnCreate, setEnableAutoPilotOnCreate] = useState(false);
 
   useEffect(() => {
@@ -2707,6 +2864,9 @@ function ChannelManagerSection({ channels, niches, settings, trainingProfiles = 
           publish_window_start: windowStart,
           publish_window_end: windowEnd,
           posts_per_day: Number(postsPerDay),
+          content_format: contentFormat,
+          default_privacy_status: defaultPrivacyStatus,
+          execution_preference: executionPreference,
           training_profile_id: trainingProfileId ? Number(trainingProfileId) : null,
           automation_mode: enableAutoPilotOnCreate ? 'auto' : 'manual',
           agent_enabled: enableAutoPilotOnCreate,
@@ -2831,6 +2991,30 @@ function ChannelManagerSection({ channels, niches, settings, trainingProfiles = 
               ))}
             </select>
           </label>
+          <label>
+            Default Video Format
+            <select value={contentFormat} onChange={(e) => setContentFormat(e.target.value)}>
+              <option value="short">YouTube Shorts / Reels (9:16)</option>
+              <option value="long_video">Long-Form YouTube (16:9)</option>
+              <option value="storyteller">Episodic Storyteller Series</option>
+            </select>
+          </label>
+          <label>
+            Default Auto-Publish Privacy
+            <select value={defaultPrivacyStatus} onChange={(e) => setDefaultPrivacyStatus(e.target.value)}>
+              <option value="public">Public (Autonomous Publishing)</option>
+              <option value="unlisted">Unlisted</option>
+              <option value="private">Private (Safety Hold)</option>
+            </select>
+          </label>
+          <label>
+            Execution Target
+            <select value={executionPreference} onChange={(e) => setExecutionPreference(e.target.value)}>
+              <option value="auto">Auto (Local Worker if online, else Cloud)</option>
+              <option value="local_worker">Queue for Windows RTX 3060 Worker</option>
+              <option value="cloud">Cloud Only (Gemini + Cloud FFmpeg)</option>
+            </select>
+          </label>
         </div>
         <label className="checkbox-row" style={{ marginTop: 10, marginBottom: 4 }}>
           <input
@@ -2922,6 +3106,68 @@ function ChannelManagerSection({ channels, niches, settings, trainingProfiles = 
                     </select>
                   </label>
                 )}
+
+                <div className="form-grid" style={{ margin: '4px 0' }}>
+                  <label style={{ fontSize: 12 }}>
+                    Format
+                    <select
+                      value={c.content_format || 'short'}
+                      disabled={busy}
+                      onChange={(e) =>
+                        act(
+                          () => api(`/channels/${c.id}`, { method: 'PATCH', body: JSON.stringify({ content_format: e.target.value }) }),
+                          `Updated format for ${c.name}`,
+                        )
+                      }
+                    >
+                      <option value="short">Shorts (9:16)</option>
+                      <option value="long_video">Long-Form (16:9)</option>
+                      <option value="storyteller">Storyteller Series</option>
+                    </select>
+                  </label>
+                  <label style={{ fontSize: 12 }}>
+                    Privacy
+                    <select
+                      value={c.default_privacy_status || 'private'}
+                      disabled={busy}
+                      onChange={(e) =>
+                        act(
+                          () =>
+                            api(`/channels/${c.id}`, {
+                              method: 'PATCH',
+                              body: JSON.stringify({ default_privacy_status: e.target.value }),
+                            }),
+                          `Default privacy updated for ${c.name}`,
+                        )
+                      }
+                    >
+                      <option value="public">Public</option>
+                      <option value="unlisted">Unlisted</option>
+                      <option value="private">Private</option>
+                    </select>
+                  </label>
+                  <label style={{ fontSize: 12 }}>
+                    Render Target
+                    <select
+                      value={c.execution_preference || 'auto'}
+                      disabled={busy}
+                      onChange={(e) =>
+                        act(
+                          () =>
+                            api(`/channels/${c.id}`, {
+                              method: 'PATCH',
+                              body: JSON.stringify({ execution_preference: e.target.value }),
+                            }),
+                          `Execution preference updated for ${c.name}`,
+                        )
+                      }
+                    >
+                      <option value="auto">Auto</option>
+                      <option value="local_worker">RTX Worker</option>
+                      <option value="cloud">Cloud</option>
+                    </select>
+                  </label>
+                </div>
 
                 <div className="draft-actions">
                   <button
@@ -3469,6 +3715,7 @@ function VideoStudioPage({
   published,
   dashboard,
   settings,
+  templates = [],
   trainingProfiles = [],
   firebaseUser,
   preselectedTrend,
@@ -3496,14 +3743,21 @@ function VideoStudioPage({
             className={`subtab ${subtab === 'create' ? 'active' : ''}`}
             onClick={() => setSubtab('create')}
           >
-            Create &amp; Plan Campaign
+            Shorts &amp; Wave Campaigns
+          </button>
+          <button
+            type="button"
+            className={`subtab ${subtab === 'longform' ? 'active' : ''}`}
+            onClick={() => setSubtab('longform')}
+          >
+            Long-Form 16:9 &amp; Storyteller
           </button>
           <button
             type="button"
             className={`subtab ${subtab === 'review' ? 'active' : ''}`}
             onClick={() => setSubtab('review')}
           >
-            Review, Captions &amp; Upload ({drafts.length})
+            Review, Quality &amp; Upload ({drafts.length})
           </button>
         </div>
 
@@ -3552,6 +3806,7 @@ function VideoStudioPage({
           trends={trends}
           assets={assets}
           settings={settings}
+          templates={templates}
           trainingProfiles={trainingProfiles}
           preselectedTrend={preselectedTrend}
           onClearPreselectedTrend={onClearPreselectedTrend}
@@ -3561,6 +3816,17 @@ function VideoStudioPage({
           act={act}
           busy={busy}
           setError={setError}
+          showToast={showToast}
+        />
+      ) : subtab === 'longform' ? (
+        <LongFormAndSeriesSection
+          channels={channels}
+          templates={templates}
+          settings={settings}
+          onOpenChannels={onOpenChannels}
+          onDraftCreated={() => setSubtab('review')}
+          act={act}
+          busy={busy}
           showToast={showToast}
         />
       ) : (
@@ -4186,6 +4452,8 @@ function ReviewAndUploadSection({
   const [showSrtEditor, setShowSrtEditor] = useState(false);
   const [srtDraftText, setSrtDraftText] = useState('');
   const [previewUrls, setPreviewUrls] = useState({});
+  const [thumbUrls, setThumbUrls] = useState({});
+  const [qualityReports, setQualityReports] = useState({});
   const previewBlobUrlsRef = useRef(new Set());
   const [regeneratingId, setRegeneratingId] = useState(null);
   const uploadBoxRef = useRef(null);
@@ -4230,6 +4498,7 @@ function ReviewAndUploadSection({
       return;
     }
     setUploadTitle(selectedDraft.title || '');
+    setPrivacyStatus(selectedChannel?.default_privacy_status || 'private');
     const tags = (selectedDraft.hashtags || []).join(' ');
     const defaultCap =
       selectedDraft.caption_text ||
@@ -4290,6 +4559,27 @@ function ReviewAndUploadSection({
       if (draft.staged_video_url) {
         setPreviewUrls((prev) => ({ ...prev, [draft.id]: draft.staged_video_url }));
       }
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  async function loadThumbPreview(draft) {
+    if (!draft?.thumbnail_url) return;
+    try {
+      const blobUrl = await fetchAuthenticatedBlobUrl(draft.thumbnail_url);
+      previewBlobUrlsRef.current.add(blobUrl);
+      setThumbUrls((prev) => ({ ...prev, [draft.id]: blobUrl }));
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  async function runQualityCheckForDraft(draftId) {
+    try {
+      const res = await api(`/content/${draftId}/quality-check`, { method: 'POST' });
+      setQualityReports((prev) => ({ ...prev, [draftId]: res }));
+      showToast?.(res.passed ? 'Quality Check passed!' : 'Quality Check found blocking issues');
     } catch (err) {
       setError(err.message);
     }
@@ -4413,7 +4703,7 @@ function ReviewAndUploadSection({
   }
 
   const ytHasUploadScope = Boolean(selectedChannel?.granted_scopes?.includes('youtube.upload'));
-  const igHasPublishScope = Boolean(selectedChannel?.granted_scopes?.includes('instagram_business_content_publishing'));
+  const igHasPublishScope = Boolean(selectedChannel?.granted_scopes?.includes('instagram_business_content_publish'));
   const draftHasMp4 = Boolean(selectedDraft?.rendered_url || selectedDraft?.staged_video_url);
 
   return (
@@ -4742,7 +5032,8 @@ function ReviewAndUploadSection({
                   <div>
                     <b style={{ fontSize: 15 }}>{d.title}</b>
                     <div className="meta-line">
-                      {d.duration_seconds}s · {d.script ? `${d.script.trim().split(/\s+/).filter(Boolean).length} words` : '0 words'} · {d.status} · {d.language}
+                      {d.content_format || 'short'} · {d.aspect_ratio || '9:16'} · {d.duration_seconds}s ·{' '}
+                      {d.script ? `${d.script.trim().split(/\s+/).filter(Boolean).length} words` : '0 words'} · {d.status} · {d.language}
                     </div>
                   </div>
                   <span
@@ -4945,6 +5236,42 @@ function ReviewAndUploadSection({
                       <Download size={13} /> .srt
                     </button>
                   )}
+                  <button
+                    type="button"
+                    className="button secondary sm"
+                    disabled={busy}
+                    onClick={() => runQualityCheckForDraft(d.id)}
+                  >
+                    <ShieldCheck size={13} /> Quality Check
+                  </button>
+                  {d.status !== 'canceled' && d.status !== 'published' && (
+                    <button
+                      type="button"
+                      className="button secondary sm"
+                      disabled={busy}
+                      onClick={() =>
+                        act(
+                          () =>
+                            api('/workers/enqueue', {
+                              method: 'POST',
+                              body: JSON.stringify({
+                                channel_id: d.channel_id,
+                                content_id: d.id,
+                                job_type: 'render_local',
+                              }),
+                            }),
+                          'Queued for Windows RTX 3060 Worker',
+                        )
+                      }
+                    >
+                      <Cpu size={13} /> Render on PC Worker
+                    </button>
+                  )}
+                  {d.thumbnail_url && !thumbUrls[d.id] && (
+                    <button type="button" className="button secondary sm" onClick={() => loadThumbPreview(d)}>
+                      Thumbnail
+                    </button>
+                  )}
                   {d.status !== 'canceled' && d.status !== 'published' && (
                     <button
                       type="button"
@@ -4956,6 +5283,50 @@ function ReviewAndUploadSection({
                     </button>
                   )}
                 </div>
+
+                {(qualityReports[d.id] || (Array.isArray(d.quality_issues) && d.quality_issues.length > 0)) && (
+                  <div className="quality-box" style={{ marginTop: 10 }}>
+                    {(() => {
+                      const live = qualityReports[d.id];
+                      const issues = Array.isArray(live?.issues)
+                        ? live.issues
+                        : Array.isArray(d.quality_issues)
+                          ? d.quality_issues
+                          : [];
+                      const errors = live?.errors || issues.filter((i) => i.severity === 'error').map((i) => i.message);
+                      const warnings = live?.warnings || issues.filter((i) => i.severity === 'warning').map((i) => i.message);
+                      const passed = live ? Boolean(live.passed) : errors.length === 0 && Boolean(d.quality_checked);
+                      return (
+                        <>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                            <b style={{ fontSize: 12.5 }}>
+                              Quality Gate Status{typeof live?.score === 'number' ? ` · Score ${live.score}/100` : ''}
+                            </b>
+                            <span className={`status-text ${passed ? 'ok' : 'err'}`}>
+                              {passed ? 'Passed' : `Blocked (${errors.length} issue)`}
+                            </span>
+                          </div>
+                          {errors.length > 0 && (
+                            <div className="meta-line" style={{ color: 'var(--err-text)' }}>
+                              Errors: {errors.join(' · ')}
+                            </div>
+                          )}
+                          {warnings.length > 0 && (
+                            <div className="meta-line" style={{ color: 'var(--warn-text)' }}>
+                              Notes: {warnings.join(' · ')}
+                            </div>
+                          )}
+                        </>
+                      );
+                    })()}
+                  </div>
+                )}
+
+                {thumbUrls[d.id] && (
+                  <div style={{ marginTop: 10 }}>
+                    <img className="thumb-preview" src={thumbUrls[d.id]} alt={`${d.title} thumbnail`} />
+                  </div>
+                )}
 
                 {previewUrls[d.id] && (
                   <div className="video-preview-wrap">
@@ -4990,9 +5361,12 @@ function AccountSettingsPage({
   onLogout,
   act,
   busy,
+  setError,
+  showToast,
   syncStateRef,
   onResetCreations,
 }) {
+  const [settingsTab, setSettingsTab] = useState('settings'); // 'settings' | 'team'
   const [confirmAuto, setConfirmAuto] = useState(false);
   const [llmProvider, setLlmProvider] = useState(settings.llm_provider || 'gemini');
   const [ollamaUrl, setOllamaUrl] = useState(settings.ollama_url || '');
@@ -5001,6 +5375,13 @@ function AccountSettingsPage({
   const [ollamaStatusMsg, setOllamaStatusMsg] = useState('');
   const [ollamaStatusErr, setOllamaStatusErr] = useState('');
   const [testingOllama, setTestingOllama] = useState(false);
+
+  const [routingMode, setRoutingMode] = useState(settings.routing_mode || 'intelligent');
+  const [reportEmail, setReportEmail] = useState(settings.report_email || firebaseUser?.email || '');
+  const [dailyReportEnabled, setDailyReportEnabled] = useState(settings.daily_report_enabled !== false);
+  const [reportPreview, setReportPreview] = useState(null);
+  const [reportHistory, setReportHistory] = useState([]);
+  const [reportBusy, setReportBusy] = useState(false);
 
   const [resetChannelsToo, setResetChannelsToo] = useState(false);
   const [confirmResetStep, setConfirmResetStep] = useState(false);
@@ -5018,7 +5399,16 @@ function AccountSettingsPage({
     setLlmProvider(settings.llm_provider || 'gemini');
     setOllamaUrl(settings.ollama_url || '');
     setOllamaModel(settings.ollama_model || '');
-  }, [settings.llm_provider, settings.ollama_url, settings.ollama_model]);
+    if (settings.routing_mode) setRoutingMode(settings.routing_mode);
+    if (settings.report_email) setReportEmail(settings.report_email);
+    setDailyReportEnabled(settings.daily_report_enabled !== false);
+  }, [settings.llm_provider, settings.ollama_url, settings.ollama_model, settings.routing_mode, settings.report_email, settings.daily_report_enabled]);
+
+  useEffect(() => {
+    api('/reports/daily')
+      .then((res) => setReportHistory(Array.isArray(res?.reports) ? res.reports : []))
+      .catch(() => {});
+  }, []);
 
   async function runOllamaConnectionTest(targetUrl = ollamaUrl, targetModel = ollamaModel) {
     const cleanUrl = String(targetUrl || '').trim();
@@ -5164,12 +5554,33 @@ function AccountSettingsPage({
   }
 
   return (
-    <div className="two-col">
-      <div style={{ display: 'grid', gap: 16 }}>
-        <section className="panel">
-          <div className="panel-header">
-            <div>
-              <h2>Safety, Voiceover &amp; Automation</h2>
+    <div>
+      <div className="subtabs">
+        <button
+          type="button"
+          className={`subtab ${settingsTab === 'settings' ? 'active' : ''}`}
+          onClick={() => setSettingsTab('settings')}
+        >
+          Safety, AI Models &amp; 10 AM Reports
+        </button>
+        <button
+          type="button"
+          className={`subtab ${settingsTab === 'team' ? 'active' : ''}`}
+          onClick={() => setSettingsTab('team')}
+        >
+          Team RBAC &amp; Audit Logs
+        </button>
+      </div>
+
+      {settingsTab === 'team' ? (
+        <TeamRbacAndAuditPanel act={act} busy={busy} setError={setError} showToast={showToast} />
+      ) : (
+        <div className="two-col">
+          <div style={{ display: 'grid', gap: 16 }}>
+            <section className="panel">
+              <div className="panel-header">
+                <div>
+                  <h2>Safety, Voiceover &amp; Automation</h2>
               <p>Control when videos can upload live and pick your AI speaker voice.</p>
             </div>
           </div>
@@ -5639,7 +6050,143 @@ function AccountSettingsPage({
             </button>
           </div>
         </section>
+
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <h2>Daily 10:00 AM IST Email Reports</h2>
+              <p>Sends an automated channel digest every morning at 10:00 AM IST via Resend or SMTP with duplicate protection.</p>
+            </div>
+          </div>
+          <div className="form-grid" style={{ marginTop: 12 }}>
+            <label>
+              Report Recipient Email
+              <input
+                type="email"
+                value={reportEmail}
+                onChange={(e) => setReportEmail(e.target.value)}
+                placeholder="you@example.com"
+              />
+            </label>
+            <label>
+              AI Routing Mode
+              <select value={routingMode} onChange={(e) => setRoutingMode(e.target.value)}>
+                <option value="intelligent">Intelligent Hybrid (Gemini + Ollama)</option>
+                <option value="gemini_only">Cloud Gemini Priority</option>
+                <option value="ollama_only">Local Ollama Priority</option>
+              </select>
+            </label>
+          </div>
+          <label className="checkbox-row" style={{ marginBottom: 12 }}>
+            <input
+              type="checkbox"
+              checked={dailyReportEnabled}
+              onChange={(e) => setDailyReportEnabled(e.target.checked)}
+            />
+            <span>Enable scheduled 10:00 AM IST daily digest email</span>
+          </label>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="button primary sm"
+              disabled={busy}
+              onClick={() =>
+                act(
+                  () =>
+                    api('/settings', {
+                      method: 'PATCH',
+                      body: JSON.stringify({
+                        report_email: reportEmail.trim(),
+                        daily_report_enabled: dailyReportEnabled,
+                        routing_mode: routingMode,
+                      }),
+                    }),
+                  'Report & routing settings saved',
+                )
+              }
+            >
+              Save Report &amp; Routing
+            </button>
+            <button
+              type="button"
+              className="button secondary sm"
+              disabled={reportBusy}
+              onClick={async () => {
+                setReportBusy(true);
+                try {
+                  const digest = await api('/reports/daily/preview', { method: 'POST', body: JSON.stringify({}) });
+                  setReportPreview(digest);
+                } catch (err) {
+                  setError?.(err.message);
+                } finally {
+                  setReportBusy(false);
+                }
+              }}
+            >
+              Preview Today&apos;s Digest
+            </button>
+            <button
+              type="button"
+              className="button secondary sm"
+              disabled={reportBusy}
+              onClick={async () => {
+                setReportBusy(true);
+                try {
+                  const res = await api('/reports/daily/send', {
+                    method: 'POST',
+                    body: JSON.stringify({ recipient_email: reportEmail.trim(), force: true }),
+                  });
+                  showToast?.(res?.status === 'sent' ? 'Daily report email dispatched!' : `Report status: ${res?.status}`);
+                  const hist = await api('/reports/daily').catch(() => ({ reports: [] }));
+                  setReportHistory(hist.reports || []);
+                } catch (err) {
+                  setError?.(err.message);
+                } finally {
+                  setReportBusy(false);
+                }
+              }}
+            >
+              <Mail size={13} /> Send Now
+            </button>
+          </div>
+          {reportPreview && (
+            <div className="draft-detail-box" style={{ marginTop: 12 }}>
+              <b style={{ fontSize: 13 }}>
+                Digest Preview ({reportPreview.reportDate || reportPreview.report_date} IST) · Published:{' '}
+                {reportPreview.publishedCount ?? reportPreview.published_count ?? 0} · Ready:{' '}
+                {reportPreview.readyCount ?? reportPreview.rendered_count ?? 0} · Failed:{' '}
+                {reportPreview.failedJobsCount ?? reportPreview.failed_count ?? 0}
+              </b>
+              {reportPreview.subject && <div className="meta-line">{reportPreview.subject}</div>}
+              {reportPreview.textBody && (
+                <pre className="mono-snippet" style={{ maxHeight: 160 }}>
+                  {reportPreview.textBody}
+                </pre>
+              )}
+            </div>
+          )}
+          {reportHistory.length > 0 && (
+            <div className="checklist" style={{ marginTop: 12 }}>
+              {reportHistory.slice(0, 4).map((rp) => {
+                const statusVal = rp.delivery_status || rp.status || 'pending';
+                return (
+                  <div className="checklist-item" key={rp.id}>
+                    <span>
+                      <b>{rp.report_date}</b> → {rp.recipient_email}
+                      {rp.delivery_provider ? ` (${rp.delivery_provider})` : ''}
+                    </span>
+                    <span className={`status-text ${statusVal === 'sent' ? 'ok' : statusVal === 'failed' ? 'err' : 'info'}`}>
+                      {statusVal}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
       </div>
+    </div>
+      )}
     </div>
   );
 }
@@ -6046,6 +6593,7 @@ function CharacterStagePreview({ design = DEFAULT_CHARACTER_DESIGN, sampleLine =
 }
 
 function AiTrainingAndCharactersPage({ trainingData, settings, channels, act, busy, setError, showToast }) {
+  const [trainingTab, setTrainingTab] = useState('characters'); // 'characters' | 'rag' | 'dataset'
   const profiles = trainingData?.profiles || [];
   const presets = trainingData?.presets || [];
   const activeProfileId = trainingData?.active_training_profile_id ?? settings?.active_training_profile_id ?? null;
@@ -6201,6 +6749,35 @@ function AiTrainingAndCharactersPage({ trainingData, settings, channels, act, bu
 
   return (
     <div style={{ display: 'grid', gap: 18 }}>
+      <div className="subtabs" style={{ marginBottom: 0 }}>
+        <button
+          type="button"
+          className={`subtab ${trainingTab === 'characters' ? 'active' : ''}`}
+          onClick={() => setTrainingTab('characters')}
+        >
+          Animated Characters &amp; Persona
+        </button>
+        <button
+          type="button"
+          className={`subtab ${trainingTab === 'rag' ? 'active' : ''}`}
+          onClick={() => setTrainingTab('rag')}
+        >
+          RAG Knowledge Memory
+        </button>
+        <button
+          type="button"
+          className={`subtab ${trainingTab === 'dataset' ? 'active' : ''}`}
+          onClick={() => setTrainingTab('dataset')}
+        >
+          QLoRA JSONL Fine-Tuning
+        </button>
+      </div>
+
+      {trainingTab === 'rag' ? (
+        <RagKnowledgeMemoryPanel channels={channels} act={act} busy={busy} setError={setError} showToast={showToast} />
+      ) : trainingTab === 'dataset' ? (
+        <QloraDatasetPanel channels={channels} trainingProfiles={profiles} act={act} busy={busy} setError={setError} showToast={showToast} />
+      ) : (
       <div className="two-col">
         <div style={{ display: 'grid', gap: 16 }}>
           <form className="panel" onSubmit={runAutoDesign}>
@@ -6612,6 +7189,1131 @@ function AiTrainingAndCharactersPage({ trainingData, settings, channels, act, bu
           </div>
         </form>
       </div>
+      )}
+    </div>
+  );
+}
+
+/* ============================================================================
+   7. LONG-FORM 16:9, STORYTELLER SERIES, WORKERS, AI ROUTER, RAG & TEAM RBAC
+   ============================================================================ */
+
+function LongFormAndSeriesSection({
+  channels,
+  templates,
+  settings,
+  onOpenChannels,
+  onDraftCreated,
+  act,
+  busy,
+  showToast,
+}) {
+  const [channelId, setChannelId] = useState(channels[0]?.id ? String(channels[0].id) : '');
+  const [selectedTemplateId, setSelectedTemplateId] = useState('');
+  const [lfTopic, setLfTopic] = useState('');
+  const [lfDuration, setLfDuration] = useState(480);
+  const [lfLanguage, setLfLanguage] = useState('English');
+  const [lfAudience, setLfAudience] = useState('Curated YouTube subscribers');
+  const [lfTone, setLfTone] = useState('Insightful documentary');
+  const [lfAutoRender, setLfAutoRender] = useState(false);
+
+  const [episodes, setEpisodes] = useState([]);
+  const [seriesTitle, setSeriesTitle] = useState('');
+  const [seriesId, setSeriesId] = useState('');
+  const [premise, setPremise] = useState('');
+  const [epFormat, setEpFormat] = useState('long_form');
+  const [epDuration, setEpDuration] = useState(300);
+  const [epLanguage, setEpLanguage] = useState('Hinglish');
+  const [charName, setCharName] = useState('Aarav');
+  const [charRole, setCharRole] = useState('Lead Investigator');
+  const [charVoice, setCharVoice] = useState('Charon');
+
+  const [tplName, setTplName] = useState('');
+
+  useEffect(() => {
+    if (channels.length && !channelId) {
+      setChannelId(String(channels[0].id));
+    }
+  }, [channels, channelId]);
+
+  async function refreshEpisodes() {
+    if (!channelId) return;
+    const rows = await api(`/episodes?channel_id=${channelId}`).catch(() => []);
+    setEpisodes(Array.isArray(rows) ? rows : []);
+  }
+
+  useEffect(() => {
+    void refreshEpisodes();
+  }, [channelId]);
+
+  if (!channels.length) {
+    return (
+      <section className="panel">
+        <Empty
+          icon={Film}
+          title="Add a channel first"
+          body="Create a YouTube or Instagram channel before generating 16:9 Long-Form videos or Storyteller episodes."
+          actionLabel="Add Channel"
+          action={onOpenChannels}
+        />
+      </section>
+    );
+  }
+
+  function applyTemplate(tid) {
+    setSelectedTemplateId(tid);
+    const tpl = templates.find((t) => String(t.id) === tid);
+    if (!tpl) return;
+    if (tpl.content_format === 'long_video') {
+      setLfDuration(tpl.duration_seconds || 480);
+    } else if (tpl.content_format === 'storyteller') {
+      setEpDuration(tpl.duration_seconds || 300);
+    }
+    showToast?.(`Applied template: ${tpl.name} (${tpl.aspect_ratio})`);
+  }
+
+  async function submitLongForm(e) {
+    e.preventDefault();
+    const res = await act(async () => {
+      const created = await api('/long-form/generate', {
+        method: 'POST',
+        body: JSON.stringify({
+          channel_id: Number(channelId),
+          topic: lfTopic,
+          duration_seconds: Number(lfDuration),
+          language: lfLanguage,
+          audience: lfAudience,
+          tone: lfTone,
+        }),
+      });
+      if (lfAutoRender && created?.id) {
+        await api(`/content/${created.id}/render`, {
+          method: 'POST',
+          body: JSON.stringify({
+            include_narration: true,
+            format_mode: 'long_form',
+            aspect_ratio: '16:9',
+            tts_effect: settings?.tts_effect || 'narrative',
+            async: true,
+          }),
+        });
+      }
+      return created;
+    }, '16:9 Long-Form video generated!');
+    if (res?.id) {
+      setLfTopic('');
+      onDraftCreated?.();
+    }
+  }
+
+  async function submitEpisode(e) {
+    e.preventDefault();
+    const res = await act(async () => {
+      return api('/episodes/generate', {
+        method: 'POST',
+        body: JSON.stringify({
+          channel_id: Number(channelId),
+          series_id: seriesId || undefined,
+          series_title: seriesTitle,
+          premise,
+          language: epLanguage,
+          format_mode: epFormat,
+          aspect_ratio: epFormat === 'long_form' ? '16:9' : '9:16',
+          duration_seconds: Number(epDuration),
+          characters: charName.trim()
+            ? [{ name: charName.trim(), role: charRole.trim() || 'Host', voice_profile: charVoice, personality: 'Consistent series lead' }]
+            : undefined,
+        }),
+      });
+    }, 'Storyteller episode generated with continuity!');
+    if (res?.episode_id) {
+      setPremise('');
+      await refreshEpisodes();
+    }
+  }
+
+  const distinctSeries = Array.from(
+    new Map(episodes.map((ep) => [ep.series_id, { series_id: ep.series_id, series_title: ep.series_title }])).values(),
+  );
+
+  return (
+    <div style={{ display: 'grid', gap: 16 }}>
+      <section className="panel">
+        <div className="panel-header">
+          <div>
+            <h2>Reusable Video Templates &amp; Channel Selection</h2>
+            <p>Pick a preset 9:16 or 16:9 template or save your own duration &amp; presenter layout.</p>
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <select value={channelId} onChange={(e) => setChannelId(e.target.value)} style={{ width: 'auto', minWidth: 180 }}>
+              {channels.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name} ({c.platform})
+                </option>
+              ))}
+            </select>
+            <select value={selectedTemplateId} onChange={(e) => applyTemplate(e.target.value)} style={{ width: 'auto', minWidth: 200 }}>
+              <option value="">Choose template ({templates.length})…</option>
+              {templates.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.name} ({t.aspect_ratio} · {t.duration_seconds}s)
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 12 }}>
+          <input
+            value={tplName}
+            onChange={(e) => setTplName(e.target.value)}
+            placeholder="New template name (e.g. 12-Min Tech Deep Dive)"
+            style={{ flex: 1, minWidth: 220 }}
+          />
+          <button
+            type="button"
+            className="button secondary sm"
+            disabled={busy || tplName.trim().length < 2}
+            onClick={() =>
+              act(async () => {
+                const res = await api('/templates', {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    name: tplName.trim(),
+                    content_format: 'long_video',
+                    aspect_ratio: '16:9',
+                    duration_seconds: Number(lfDuration) || 480,
+                    subtitle_style: 'Minimal',
+                    presenter_mode: 'photo_first',
+                  }),
+                });
+                setTplName('');
+                return res;
+              }, 'Custom video template saved')
+            }
+          >
+            <Layers size={13} /> Save 16:9 Template
+          </button>
+        </div>
+      </section>
+
+      <div className="two-col">
+        <form className="panel" onSubmit={submitLongForm}>
+          <div className="panel-header">
+            <div>
+              <h2>Long-Form YouTube Video (16:9 · 5–40 Min)</h2>
+              <p>Generates full script chapters, RAG-grounded insights, subtitles, and 1920×1080 thumbnail + MP4.</p>
+            </div>
+          </div>
+          <div className="auth-form" style={{ marginTop: 12 }}>
+            <label>
+              Long-form video topic
+              <input
+                value={lfTopic}
+                onChange={(e) => setLfTopic(e.target.value)}
+                required
+                minLength={3}
+                placeholder="e.g. Complete Guide to Building Local AI Automations in 2026"
+              />
+            </label>
+            <div className="form-grid" style={{ margin: 0 }}>
+              <label>
+                Target duration (seconds · 180–2400)
+                <input
+                  type="number"
+                  min={180}
+                  max={2400}
+                  value={lfDuration}
+                  onChange={(e) => setLfDuration(e.target.value)}
+                />
+              </label>
+              <label>
+                Language
+                <select value={lfLanguage} onChange={(e) => setLfLanguage(e.target.value)}>
+                  {['English', 'Hinglish', 'Hindi', 'Spanish'].map((x) => (
+                    <option key={x}>{x}</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Target Audience
+                <input value={lfAudience} onChange={(e) => setLfAudience(e.target.value)} />
+              </label>
+              <label>
+                Tone
+                <input value={lfTone} onChange={(e) => setLfTone(e.target.value)} />
+              </label>
+            </div>
+            <label className="checkbox-row">
+              <input type="checkbox" checked={lfAutoRender} onChange={(e) => setLfAutoRender(e.target.checked)} />
+              <span>Start 16:9 MP4 &amp; thumbnail render immediately</span>
+            </label>
+            <button type="submit" className="button primary wide" disabled={busy || lfTopic.trim().length < 3}>
+              <Film size={15} /> Generate 16:9 Long-Form Draft
+            </button>
+          </div>
+        </form>
+
+        <form className="panel" onSubmit={submitEpisode}>
+          <div className="panel-header">
+            <div>
+              <h2>Episodic Storyteller Series</h2>
+              <p>Remembers previous episodes, recaps, recurring characters &amp; future arcs across English or Hinglish.</p>
+            </div>
+          </div>
+          <div className="auth-form" style={{ marginTop: 12 }}>
+            {distinctSeries.length > 0 && (
+              <label>
+                Continue Existing Series (optional)
+                <select
+                  value={seriesId}
+                  onChange={(e) => {
+                    setSeriesId(e.target.value);
+                    const found = distinctSeries.find((s) => s.series_id === e.target.value);
+                    if (found) setSeriesTitle(found.series_title);
+                  }}
+                >
+                  <option value="">Start a brand-new series…</option>
+                  {distinctSeries.map((s) => (
+                    <option key={s.series_id} value={s.series_id}>
+                      {s.series_title}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <div className="form-grid" style={{ margin: 0 }}>
+              <label>
+                Series Title
+                <input
+                  value={seriesTitle}
+                  onChange={(e) => setSeriesTitle(e.target.value)}
+                  required
+                  placeholder="e.g. Midnight Startup Files"
+                />
+              </label>
+              <label>
+                Format &amp; Aspect Ratio
+                <select value={epFormat} onChange={(e) => setEpFormat(e.target.value)}>
+                  <option value="long_form">16:9 Widescreen Episode</option>
+                  <option value="shorts">9:16 Vertical Mini-Episode</option>
+                </select>
+              </label>
+              <label>
+                Language
+                <select value={epLanguage} onChange={(e) => setEpLanguage(e.target.value)}>
+                  {['Hinglish', 'English', 'Hindi', 'Spanish'].map((x) => (
+                    <option key={x}>{x}</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Duration (seconds)
+                <input type="number" min={30} max={2400} value={epDuration} onChange={(e) => setEpDuration(e.target.value)} />
+              </label>
+              <label>
+                Lead Character
+                <input value={charName} onChange={(e) => setCharName(e.target.value)} />
+              </label>
+              <label>
+                Character Role &amp; Voice
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <input value={charRole} onChange={(e) => setCharRole(e.target.value)} style={{ flex: 1 }} />
+                  <select value={charVoice} onChange={(e) => setCharVoice(e.target.value)} style={{ width: 96 }}>
+                    {['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr'].map((v) => (
+                      <option key={v}>{v}</option>
+                    ))}
+                  </select>
+                </div>
+              </label>
+            </div>
+            <label>
+              Episode Plot / Premise
+              <textarea
+                rows={2}
+                value={premise}
+                onChange={(e) => setPremise(e.target.value)}
+                required
+                minLength={4}
+                placeholder="e.g. Episode 1 introduces a solo founder discovering a suspicious metric spike at 2 AM."
+              />
+            </label>
+            <button type="submit" className="button primary wide" disabled={busy || !seriesTitle.trim() || premise.trim().length < 4}>
+              <Sparkles size={15} /> Generate Next Episode with Continuity
+            </button>
+          </div>
+        </form>
+      </div>
+
+      {episodes.length > 0 && (
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <h2>Series Continuity Timeline ({episodes.length} episodes)</h2>
+              <p>Saved episode recaps, recurring characters, and planned hooks automatically inform subsequent episodes.</p>
+            </div>
+          </div>
+          <div className="checklist" style={{ marginTop: 12 }}>
+            {episodes.map((ep) => (
+              <div className="checklist-item" key={ep.id} style={{ flexDirection: 'column', alignItems: 'stretch', gap: 4 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <b>
+                    {ep.series_title} · Ep #{ep.episode_number}: {ep.title}
+                  </b>
+                  <span className="status-text info">{ep.status}</span>
+                </div>
+                <div className="meta-line">{ep.recap_summary}</div>
+                {ep.next_episode_hook && (
+                  <div className="meta-line">
+                    <b>Next Hook:</b> {ep.next_episode_hook}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}
+
+function WorkersAndAiRouterPage({ workers, settings, act, busy, setError, showToast }) {
+  const [deviceName, setDeviceName] = useState('Windows-RTX3060');
+  const [createdTokenInfo, setCreatedTokenInfo] = useState(null);
+  const [providersInfo, setProvidersInfo] = useState(null);
+  const [usageLedger, setUsageLedger] = useState([]);
+  const [routeTask, setRouteTask] = useState('script_rewriting');
+  const [routePrompt, setRoutePrompt] = useState('Rewrite a punchy 2-sentence YouTube Shorts hook on automated savings.');
+  const [routeResult, setRouteResult] = useState(null);
+  const [routeBusy, setRouteBusy] = useState(false);
+
+  async function refreshRouterData() {
+    try {
+      const [prov, ledg] = await Promise.all([
+        api('/models/providers'),
+        api('/usage/ledger'),
+      ]);
+      setProvidersInfo(prov);
+      setUsageLedger(Array.isArray(ledg?.entries) ? ledg.entries : []);
+    } catch (err) {
+      setError?.(err.message);
+    }
+  }
+
+  useEffect(() => {
+    void refreshRouterData();
+  }, [settings.llm_provider, settings.ollama_model, settings.routing_mode]);
+
+  async function issueWorkerToken(e) {
+    e.preventDefault();
+    const res = await act(
+      () =>
+        api('/workers/token', {
+          method: 'POST',
+          body: JSON.stringify({ device_name: deviceName.trim() || 'Windows-RTX3060' }),
+        }),
+      'Worker token issued! Copy it now — it is only displayed once.',
+    );
+    if (res?.worker_token) {
+      setCreatedTokenInfo(res);
+    }
+  }
+
+  async function runRouteTest(e) {
+    e.preventDefault();
+    setRouteBusy(true);
+    setRouteResult(null);
+    try {
+      const res = await api('/models/route-test', {
+        method: 'POST',
+        body: JSON.stringify({ task_kind: routeTask, prompt: routePrompt }),
+      });
+      setRouteResult(res);
+      await refreshRouterData();
+    } catch (err) {
+      setError?.(err.message);
+    } finally {
+      setRouteBusy(false);
+    }
+  }
+
+  const originUrl = typeof window !== 'undefined' ? window.location.origin : 'https://your-cloud-run-url';
+
+  return (
+    <div style={{ display: 'grid', gap: 18 }}>
+      <section className="panel">
+        <div className="panel-header">
+          <div>
+            <h2>Windows 11 Local AI Workers (Outbound HTTPS Polling)</h2>
+            <p>
+              Connects your PC (RTX 3060 · 16 GB RAM · Ollama · Whisper · FFmpeg) over outbound HTTPS without exposing
+              port 11434 or using Cloudflare Tunnel.
+            </p>
+          </div>
+        </div>
+
+        <form onSubmit={issueWorkerToken} style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginTop: 14 }}>
+          <input
+            value={deviceName}
+            onChange={(e) => setDeviceName(e.target.value)}
+            placeholder="Device label (e.g. Windows-RTX3060)"
+            style={{ flex: 1, minWidth: 220 }}
+          />
+          <button type="submit" className="button primary" disabled={busy}>
+            <Terminal size={14} /> Generate Worker Device Token
+          </button>
+        </form>
+
+        {createdTokenInfo?.worker_token && (
+          <div className="callout" style={{ marginTop: 14, flexDirection: 'column', alignItems: 'stretch', background: '#f0fdf4', borderColor: '#86efac', color: '#14532d' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+              <b>Save C:\AIChannelWorker\.env (shown once):</b>
+              <button
+                type="button"
+                className="button secondary sm"
+                onClick={() => {
+                  const envSnippet = `STUDIO_API_BASE=${originUrl}\nWORKER_TOKEN=${createdTokenInfo.worker_token}\nWORKER_DEVICE_ID=${createdTokenInfo.device_id}\nOLLAMA_HOST=http://127.0.0.1:11434\nOLLAMA_DEFAULT_MODEL=qwen3:8b\nOLLAMA_FALLBACK_MODEL=qwen3:4b`;
+                  navigator.clipboard?.writeText(envSnippet);
+                  showToast?.('Copied C:\\AIChannelWorker\\.env config!');
+                }}
+              >
+                <Copy size={13} /> Copy .env Config
+              </button>
+            </div>
+            <pre className="mono-snippet">{`STUDIO_API_BASE=${originUrl}
+WORKER_TOKEN=${createdTokenInfo.worker_token}
+WORKER_DEVICE_ID=${createdTokenInfo.device_id}
+OLLAMA_HOST=http://127.0.0.1:11434
+OLLAMA_DEFAULT_MODEL=qwen3:8b
+OLLAMA_FALLBACK_MODEL=qwen3:4b`}</pre>
+          </div>
+        )}
+
+        {workers.length > 0 ? (
+          <div className="worker-grid">
+            {workers.map((w) => {
+              const hw = w.hardware || {};
+              const ollamaList = Array.isArray(w.ollama_models) ? w.ollama_models : [];
+              return (
+                <article className="worker-card" key={w.id}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <Server size={16} />
+                      <b>{w.device_name}</b>
+                    </div>
+                    <span className={`status-text ${w.status === 'online' || w.status === 'busy' ? 'ok' : w.status === 'revoked' ? 'err' : 'warn'}`}>
+                      {w.status}
+                    </span>
+                  </div>
+                  <div className="meta-line" style={{ margin: 0 }}>
+                    GPU: {hw.gpu_name || 'Pending heartbeat'} {hw.vram_used_mb ? `(${hw.vram_used_mb}/${hw.vram_total_mb} MB)` : ''} · RAM:{' '}
+                    {hw.ram_percent != null ? `${hw.ram_percent}%` : '—'}
+                  </div>
+                  <div className="metric-row">
+                    <div>
+                      <small>Ollama Model</small>
+                      <b>{w.active_ollama_model || ollamaList[0] || '—'}</b>
+                    </div>
+                    <div>
+                      <small>Done / Failed</small>
+                      <b>
+                        {w.completed_jobs_count ?? w.completed_jobs ?? 0} / {w.failed_jobs_count ?? w.failed_jobs ?? 0}
+                      </b>
+                    </div>
+                    <div>
+                      <small>Active Job</small>
+                      <b>{w.active_job_id ? `#${w.active_job_id} (${w.render_progress ?? w.active_progress ?? 0}%)` : 'Idle'}</b>
+                    </div>
+                  </div>
+                  {ollamaList.length > 0 && (
+                    <div className="meta-line" style={{ margin: 0, fontSize: 12 }}>
+                      Models ready: {ollamaList.join(', ')}
+                    </div>
+                  )}
+                  <div className="meta-line" style={{ margin: 0, fontSize: 12 }}>
+                    Last heartbeat: {w.last_heartbeat_at ? new Date(w.last_heartbeat_at).toLocaleString() : 'Never connected'}
+                  </div>
+                  {w.last_error && (
+                    <div className="meta-line" style={{ margin: 0, fontSize: 12, color: 'var(--err-text)' }}>
+                      Last error: {w.last_error}
+                    </div>
+                  )}
+                  <div className="draft-actions">
+                    <button
+                      type="button"
+                      className="delete-link"
+                      disabled={busy}
+                      onClick={() => act(() => api(`/workers/${w.id}`, { method: 'DELETE' }), 'Worker device revoked')}
+                    >
+                      <Trash2 size={13} /> Revoke Device
+                    </button>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        ) : (
+          <div style={{ marginTop: 14 }}>
+            <Empty
+              icon={HardDrive}
+              title="No Windows local worker paired yet"
+              body="Generate a worker token above and run C:\AIChannelWorker\install-worker.bat on your Windows 11 RTX 3060 PC."
+            />
+          </div>
+        )}
+      </section>
+
+      <div className="two-col">
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <h2>AI Model Matrix &amp; Intelligent Routing</h2>
+              <p>Automatically routes research/planning to Gemini and local rewrites/RAG to Ollama with automatic fallback.</p>
+            </div>
+            <button type="button" className="button secondary sm" onClick={refreshRouterData}>
+              <RefreshCw size={13} /> Refresh
+            </button>
+          </div>
+          {providersInfo && (
+            <div className="checklist" style={{ marginTop: 12 }}>
+              <div className="checklist-item">
+                <span>Cloud AI (Gemini)</span>
+                <span className={`status-text ${providersInfo.gemini?.configured ? 'ok' : 'warn'}`}>
+                  {providersInfo.gemini?.configured ? providersInfo.gemini.active_model : 'API key missing'}
+                </span>
+              </div>
+              <div className="checklist-item">
+                <span>Local Ollama Pool</span>
+                <span className="status-text info">
+                  {providersInfo.ollama?.initial_models?.join(', ')} ({providersInfo.ollama?.online_workers || 0} worker online)
+                </span>
+              </div>
+              <div className="checklist-item">
+                <span>Active Routing Policy</span>
+                <select
+                  style={{ width: 'auto' }}
+                  value={settings.routing_mode || 'intelligent'}
+                  disabled={busy}
+                  onChange={(e) =>
+                    act(
+                      () => api('/settings', { method: 'PATCH', body: JSON.stringify({ routing_mode: e.target.value }) }),
+                      'AI routing mode updated',
+                    )
+                  }
+                >
+                  <option value="intelligent">Intelligent Hybrid (Recommended)</option>
+                  <option value="gemini_only">Cloud Gemini Priority</option>
+                  <option value="ollama_only">Local Ollama Priority</option>
+                </select>
+              </div>
+            </div>
+          )}
+
+          <form onSubmit={runRouteTest} className="auth-form" style={{ marginTop: 14 }}>
+            <label>
+              Test Task Type
+              <select value={routeTask} onChange={(e) => setRouteTask(e.target.value)}>
+                <option value="research">research → Gemini Cloud</option>
+                <option value="content_planning">content_planning → Gemini Cloud</option>
+                <option value="complex_scripts">complex_scripts → Gemini Cloud</option>
+                <option value="script_rewriting">script_rewriting → Local Ollama (w/ fallback)</option>
+                <option value="content_adaptation">content_adaptation → Local Ollama (w/ fallback)</option>
+                <option value="rag_retrieval">rag_retrieval → Local Ollama</option>
+              </select>
+            </label>
+            <label>
+              Test Prompt
+              <input value={routePrompt} onChange={(e) => setRoutePrompt(e.target.value)} />
+            </label>
+            <button type="submit" className="button secondary" disabled={routeBusy}>
+              {routeBusy ? <LoaderCircle size={14} className="spin" /> : <Activity size={14} />}
+              Test AI Routing &amp; Latency
+            </button>
+          </form>
+
+          {routeResult && (
+            <div className="draft-detail-box" style={{ marginTop: 12 }}>
+              <b style={{ fontSize: 12.5 }}>
+                Executed on {routeResult.provider}:{routeResult.model} in {routeResult.latencyMs} ms
+              </b>
+              <pre className="mono-snippet">{JSON.stringify(routeResult.data, null, 2)}</pre>
+            </div>
+          )}
+        </section>
+
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <h2>Usage &amp; Quota Ledger ({usageLedger.length})</h2>
+              <p>Tracks real model provider calls, response times, video seconds, and failures.</p>
+            </div>
+          </div>
+          {usageLedger.length > 0 ? (
+            <div className="checklist" style={{ marginTop: 12 }}>
+              {usageLedger.slice(0, 14).map((u) => (
+                <div className="checklist-item" key={u.id}>
+                  <span>
+                    <b>{u.provider}:{u.model}</b> · {u.operation} ({u.latency_ms} ms)
+                  </span>
+                  <span className={`status-text ${u.status === 'ok' ? 'ok' : 'err'}`}>{u.status}</span>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <Empty
+              icon={Activity}
+              title="No model calls recorded yet"
+              body="Run a Route Test or generate a script/long-form video to populate usage telemetry."
+            />
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}
+
+function RagKnowledgeMemoryPanel({ channels, act, busy, setError, showToast }) {
+  const [chunks, setChunks] = useState([]);
+  const [channelId, setChannelId] = useState('');
+  const [title, setTitle] = useState('');
+  const [sourceType, setSourceType] = useState('brand_note');
+  const [text, setText] = useState('');
+  const [query, setQuery] = useState('');
+  const [matches, setMatches] = useState([]);
+
+  async function refreshChunks() {
+    const res = await api(`/rag/chunks${channelId ? `?channel_id=${channelId}` : ''}`).catch(() => ({ chunks: [] }));
+    setChunks(Array.isArray(res?.chunks) ? res.chunks : []);
+  }
+
+  useEffect(() => {
+    void refreshChunks();
+  }, [channelId]);
+
+  async function ingest(e) {
+    e.preventDefault();
+    const res = await act(
+      () =>
+        api('/rag/ingest', {
+          method: 'POST',
+          body: JSON.stringify({
+            channel_id: channelId ? Number(channelId) : null,
+            title,
+            source_type: sourceType,
+            text,
+          }),
+        }),
+      'Knowledge indexed into RAG memory!',
+    );
+    if (res) {
+      setTitle('');
+      setText('');
+      await refreshChunks();
+    }
+  }
+
+  async function search(e) {
+    e.preventDefault();
+    try {
+      const res = await api('/rag/query', {
+        method: 'POST',
+        body: JSON.stringify({
+          channel_id: channelId ? Number(channelId) : null,
+          query,
+          limit: 5,
+        }),
+      });
+      setMatches(res?.matches || []);
+      showToast?.(`Found ${res?.matches?.length || 0} matching knowledge chunks`);
+    } catch (err) {
+      setError?.(err.message);
+    }
+  }
+
+  return (
+    <div className="two-col">
+      <form className="panel" onSubmit={ingest}>
+        <div className="panel-header">
+          <div>
+            <h2>Ingest Channel Knowledge (RAG)</h2>
+            <p>Store channel style guides, analytics takeaways, past winning hooks, and domain notes for script retrieval.</p>
+          </div>
+        </div>
+        <div className="auth-form" style={{ marginTop: 12 }}>
+          <div className="form-grid" style={{ margin: 0 }}>
+            <label>
+              Channel Scope
+              <select value={channelId} onChange={(e) => setChannelId(e.target.value)}>
+                <option value="">All Workspace Channels</option>
+                {channels.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Memory Category
+              <select value={sourceType} onChange={(e) => setSourceType(e.target.value)}>
+                <option value="brand_note">Brand &amp; Style Guide</option>
+                <option value="analytics_feedback">Analytics Learning</option>
+                <option value="topic_fact">Fact / Research Brief</option>
+                <option value="series_lore">Series Lore &amp; Continuity</option>
+              </select>
+            </label>
+          </div>
+          <label>
+            Knowledge Title
+            <input value={title} onChange={(e) => setTitle(e.target.value)} required placeholder="e.g. Winning Finance Hooks Q4" />
+          </label>
+          <label>
+            Content / Notes
+            <textarea rows={4} value={text} onChange={(e) => setText(e.target.value)} required minLength={10} placeholder="Paste channel learnings, banned phrases, or factual references…" />
+          </label>
+          <button type="submit" className="button primary wide" disabled={busy}>
+            <BookOpen size={14} /> Chunk &amp; Index Knowledge
+          </button>
+        </div>
+      </form>
+
+      <section className="panel">
+        <div className="panel-header">
+          <div>
+            <h2>Semantic Search &amp; Indexed Chunks ({chunks.length})</h2>
+            <p>Queries Ollama nomic-embed-text or lexical embeddings inside your isolated tenant scope.</p>
+          </div>
+        </div>
+        <form onSubmit={search} style={{ display: 'flex', gap: 8, marginTop: 12 }}>
+          <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search stored channel memory…" />
+          <button type="submit" className="button secondary sm">Search</button>
+        </form>
+        {matches.length > 0 && (
+          <div className="checklist" style={{ marginTop: 12 }}>
+            {matches.map((m) => (
+              <div className="checklist-item" key={m.id} style={{ flexDirection: 'column', alignItems: 'stretch' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <b>{m.title}</b>
+                  <span className="status-text ok">Score: {Number(m.score || 0).toFixed(3)}</span>
+                </div>
+                <div className="meta-line">{m.chunk_text}</div>
+              </div>
+            ))}
+          </div>
+        )}
+        <div className="checklist" style={{ marginTop: 12 }}>
+          {chunks.slice(0, 10).map((ck) => (
+            <div className="checklist-item" key={ck.id}>
+              <span>
+                <b>{ck.title}</b> · {ck.source_type} ({ck.embedding_model})
+              </span>
+              <button
+                type="button"
+                className="delete-link"
+                onClick={() =>
+                  act(async () => {
+                    await api(`/rag/chunks/${ck.id}`, { method: 'DELETE' });
+                    await refreshChunks();
+                  }, 'Chunk removed')
+                }
+              >
+                Delete
+              </button>
+            </div>
+          ))}
+        </div>
+      </section>
+    </div>
+  );
+}
+
+function QloraDatasetPanel({ channels, trainingProfiles, act, busy, setError, showToast }) {
+  const [examples, setExamples] = useState([]);
+  const [exportStats, setExportStats] = useState(null);
+  const [userPrompt, setUserPrompt] = useState('');
+  const [idealOutput, setIdealOutput] = useState('');
+  const [channelId, setChannelId] = useState('');
+  const [profileId, setProfileId] = useState('');
+  const [qualityScore, setQualityScore] = useState(90);
+
+  async function refreshDataset() {
+    try {
+      const [ex, ds] = await Promise.all([
+        api('/training/examples'),
+        api('/training/dataset/export'),
+      ]);
+      setExamples(Array.isArray(ex?.examples) ? ex.examples : []);
+      setExportStats(ds || null);
+    } catch (err) {
+      setError?.(err.message);
+    }
+  }
+
+  useEffect(() => {
+    void refreshDataset();
+  }, []);
+
+  async function addExample(e) {
+    e.preventDefault();
+    const res = await act(async () => {
+      const out = await api('/training/examples', {
+        method: 'POST',
+        body: JSON.stringify({
+          channel_id: channelId ? Number(channelId) : null,
+          training_profile_id: profileId ? Number(profileId) : null,
+          user_prompt: userPrompt,
+          ideal_output: idealOutput,
+          quality_score: Number(qualityScore) || 90,
+        }),
+      });
+      setUserPrompt('');
+      setIdealOutput('');
+      return out;
+    }, 'Training example added!');
+    if (res) await refreshDataset();
+  }
+
+  async function downloadJsonl() {
+    try {
+      const token = await getFreshIdToken(false);
+      const resp = await fetch('/api/training/dataset/export?download=1', {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!resp.ok) throw new Error('Could not export JSONL dataset');
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'channel-training-dataset.jsonl';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast?.('Downloaded channel-training-dataset.jsonl');
+    } catch (err) {
+      setError?.(err.message);
+    }
+  }
+
+  return (
+    <div className="two-col">
+      <form className="panel" onSubmit={addExample}>
+        <div className="panel-header">
+          <div>
+            <h2>Curate High-Performing Training Examples</h2>
+            <p>Add approved prompt → script pairs for export into local QLoRA fine-tuning (qwen3:8b / qwen3:4b).</p>
+          </div>
+        </div>
+        <div className="auth-form" style={{ marginTop: 12 }}>
+          <div className="form-grid" style={{ margin: 0 }}>
+            <label>
+              Channel (optional)
+              <select value={channelId} onChange={(e) => setChannelId(e.target.value)}>
+                <option value="">All Channels</option>
+                {channels.map((c) => (
+                  <option key={c.id} value={c.id}>{c.name}</option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Training Profile (optional)
+              <select value={profileId} onChange={(e) => setProfileId(e.target.value)}>
+                <option value="">Any Profile</option>
+                {trainingProfiles.map((tp) => (
+                  <option key={tp.id} value={tp.id}>{tp.name}</option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <label>
+            Prompt / Video Brief
+            <input value={userPrompt} onChange={(e) => setUserPrompt(e.target.value)} required placeholder="Write a Hinglish AI productivity short..." />
+          </label>
+          <label>
+            Ideal Approved Script Output
+            <textarea rows={4} value={idealOutput} onChange={(e) => setIdealOutput(e.target.value)} required minLength={15} placeholder="Ideal hook, explanation, and CTA..." />
+          </label>
+          <label>
+            Quality Score (1–100)
+            <input type="number" min={1} max={100} value={qualityScore} onChange={(e) => setQualityScore(e.target.value)} />
+          </label>
+          <button type="submit" className="button primary wide" disabled={busy}>
+            <Plus size={14} /> Add Approved Example
+          </button>
+        </div>
+      </form>
+
+      <section className="panel">
+        <div className="panel-header">
+          <div>
+            <h2>Export QLoRA Dataset ({exportStats?.recordsCount ?? exportStats?.count ?? 0} deduplicated rows)</h2>
+            <p>Ready for RTX 3060 12 GB training via training/qlora_train.py + Ollama Modelfile registration.</p>
+          </div>
+          <button type="button" className="button primary sm" onClick={downloadJsonl}>
+            <Download size={13} /> Download .jsonl
+          </button>
+        </div>
+        <div className="draft-detail-box" style={{ marginTop: 12 }}>
+          <b style={{ fontSize: 12.5 }}>Run on your Windows RTX 3060 PC:</b>
+          <pre className="mono-snippet">{`python training/qlora_train.py --dataset channel-training-dataset.jsonl --base-model unsloth/Qwen2.5-7B-Instruct-bnb-4bit --output-dir ./lora_out`}</pre>
+        </div>
+        <div className="checklist" style={{ marginTop: 12 }}>
+          {examples.slice(0, 8).map((ex) => (
+            <div className="checklist-item" key={ex.id}>
+              <span>{ex.user_prompt?.slice(0, 80)}</span>
+              <span className="status-text ok">Score {ex.quality_score}</span>
+            </div>
+          ))}
+          {examples.length === 0 && <div className="meta-line">No manual examples yet — export also merges approved high-scoring video drafts automatically.</div>}
+        </div>
+      </section>
+    </div>
+  );
+}
+
+function TeamRbacAndAuditPanel({ act, busy, setError, showToast }) {
+  const [tenantData, setTenantData] = useState(null);
+  const [members, setMembers] = useState([]);
+  const [auditLogs, setAuditLogs] = useState([]);
+  const [inviteEmail, setInviteEmail] = useState('');
+  const [inviteRole, setInviteRole] = useState('Channel Manager');
+  const [dailyLimit, setDailyLimit] = useState(10);
+
+  async function refreshTeam() {
+    try {
+      const [ten, mem, aud] = await Promise.all([
+        api('/tenant'),
+        api('/tenant/members'),
+        api('/audit-logs'),
+      ]);
+      setTenantData(ten);
+      setMembers(Array.isArray(mem?.members) ? mem.members : []);
+      setAuditLogs(Array.isArray(aud) ? aud : []);
+      if (ten?.tenant?.daily_publish_limit) setDailyLimit(ten.tenant.daily_publish_limit);
+    } catch (err) {
+      setError?.(err.message);
+    }
+  }
+
+  useEffect(() => {
+    void refreshTeam();
+  }, []);
+
+  async function inviteMember(e) {
+    e.preventDefault();
+    const res = await act(
+      () =>
+        api('/tenant/members', {
+          method: 'POST',
+          body: JSON.stringify({ email: inviteEmail.trim(), role: inviteRole }),
+        }),
+      'Team member permissions updated',
+    );
+    if (res) {
+      setInviteEmail('');
+      await refreshTeam();
+    }
+  }
+
+  return (
+    <div className="two-col">
+      <div style={{ display: 'grid', gap: 16 }}>
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <h2>Tenant &amp; Role-Based Access ({tenantData?.context?.role || 'Viewer'})</h2>
+              <p>Strict tenant isolation across 7 roles: Super Admin, Tenant Admin, Channel Manager, Editor, Creator, Viewer, Worker.</p>
+            </div>
+          </div>
+          {tenantData?.tenant && (
+            <div style={{ display: 'flex', gap: 10, alignItems: 'flex-end', flexWrap: 'wrap', marginTop: 12 }}>
+              <label style={{ flex: 1, minWidth: 160 }}>
+                Daily Tenant Publish Cap
+                <input type="number" min={1} max={50} value={dailyLimit} onChange={(e) => setDailyLimit(e.target.value)} />
+              </label>
+              <button
+                type="button"
+                className="button secondary sm"
+                disabled={busy}
+                onClick={() =>
+                  act(
+                    () => api('/tenant', { method: 'PATCH', body: JSON.stringify({ daily_publish_limit: Number(dailyLimit) }) }),
+                    'Tenant daily publish cap updated',
+                  )
+                }
+              >
+                Save Cap
+              </button>
+            </div>
+          )}
+
+          <form onSubmit={inviteMember} className="auth-form" style={{ marginTop: 14 }}>
+            <div className="form-grid" style={{ margin: 0 }}>
+              <label>
+                Member Email
+                <input type="email" value={inviteEmail} onChange={(e) => setInviteEmail(e.target.value)} required placeholder="editor@studio.com" />
+              </label>
+              <label>
+                RBAC Role
+                <select value={inviteRole} onChange={(e) => setInviteRole(e.target.value)}>
+                  {(tenantData?.available_roles || ['Super Admin', 'Tenant Admin', 'Channel Manager', 'Editor', 'Creator', 'Viewer', 'Worker']).map((r) => (
+                    <option key={r} value={r}>{r}</option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <button type="submit" className="button primary sm" disabled={busy}>
+              <Users size={13} /> Grant / Update Role
+            </button>
+          </form>
+
+          <div className="checklist" style={{ marginTop: 14 }}>
+            {members.map((m) => (
+              <div className="checklist-item" key={m.uid}>
+                <span>
+                  <b>{m.email}</b> · {m.role}
+                </span>
+                <button
+                  type="button"
+                  className="delete-link"
+                  disabled={busy}
+                  onClick={() =>
+                    act(async () => {
+                      await api(`/tenant/members/${encodeURIComponent(m.uid)}`, { method: 'DELETE' });
+                      await refreshTeam();
+                    }, 'Member removed')
+                  }
+                >
+                  Remove
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
+      </div>
+
+      <section className="panel">
+        <div className="panel-header">
+          <div>
+            <h2>Security &amp; Action Audit Logs ({auditLogs.length})</h2>
+            <p>Immutable tenant log tracking role changes, worker pairing, safety stops, and publishes.</p>
+          </div>
+          <button type="button" className="button secondary sm" onClick={() => { void refreshTeam(); showToast?.('Audit logs refreshed'); }}>
+            <RefreshCw size={13} /> Refresh
+          </button>
+        </div>
+        <div className="checklist" style={{ marginTop: 12 }}>
+          {auditLogs.slice(0, 15).map((log) => (
+            <div className="checklist-item" key={log.id} style={{ flexDirection: 'column', alignItems: 'stretch', gap: 2 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <b>{log.action}</b>
+                <span className="status-text info">{log.actor_role}</span>
+              </div>
+              <div className="meta-line" style={{ margin: 0, fontSize: 12 }}>
+                {log.resource_type}:{log.resource_id} · {log.created_at ? new Date(log.created_at).toLocaleString() : ''}
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
     </div>
   );
 }

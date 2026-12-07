@@ -117,10 +117,10 @@ export const config = {
   googleClientSecret: process.env.GOOGLE_CLIENT_SECRET || '',
   googleRedirectUri: process.env.GOOGLE_REDIRECT_URI || '',
   // Meta / Instagram OAuth
-  metaApiVersion: process.env.META_API_VERSION || 'v22.0',
-  metaAppId: process.env.META_APP_ID || '',
-  metaAppSecret: process.env.META_APP_SECRET || '',
-  metaRedirectUri: process.env.META_REDIRECT_URI || '',
+  metaApiVersion: (process.env.META_API_VERSION || 'v22.0').trim(),
+  metaAppId: (process.env.META_APP_ID || '').trim().replace(/^["']|["']$/g, ''),
+  metaAppSecret: (process.env.META_APP_SECRET || '').trim().replace(/^["']|["']$/g, ''),
+  metaRedirectUri: (process.env.META_REDIRECT_URI || '').trim().replace(/^["']|["']$/g, ''),
   // Default Free Bucket (Firebase default bucket from firebase-applet-config.json) or Optional S3/R2
   mediaStorageProvider: defaultStorageProvider,
   defaultBucket: (firebaseConfig.storageBucket || '').trim(),
@@ -134,6 +134,20 @@ export const config = {
     3600,
     Math.max(60, Number(process.env.MEDIA_SIGNED_URL_TTL_SECONDS || 900) || 900),
   ),
+  // Daily Email Reporting (10:00 AM IST)
+  smtpHost: (process.env.SMTP_HOST || '').trim(),
+  smtpPort: Math.max(1, Number(process.env.SMTP_PORT || 587) || 587),
+  smtpSecure: process.env.SMTP_SECURE === 'true',
+  smtpUser: (process.env.SMTP_USER || '').trim(),
+  smtpPass: process.env.SMTP_PASS || '',
+  smtpFrom: (process.env.SMTP_FROM || '').trim(),
+  resendApiKey: (process.env.RESEND_API_KEY || '').trim(),
+  reportRecipientEmail: (process.env.REPORT_RECIPIENT_EMAIL || '').trim().toLowerCase(),
+  // Local Worker & Transcription Settings
+  workerLeaseSeconds: Math.min(900, Math.max(30, Number(process.env.WORKER_LEASE_SECONDS || 120) || 120)),
+  whisperCmd: (process.env.WHISPER_CMD || '').trim(),
+  whisperModel: (process.env.WHISPER_MODEL || 'base').trim(),
+  geminiTranscribeModel: (process.env.GEMINI_TRANSCRIBE_MODEL || 'gemini-2.5-flash').trim(),
 };
 
 export function getAllowedCorsOrigins(): string[] {
@@ -175,6 +189,8 @@ export function redactSecrets(input: unknown): string {
     config.s3SecretAccessKey,
     config.s3AccessKeyId,
     config.elevenLabsApiKey,
+    config.smtpPass,
+    config.resendApiKey,
   ].filter((v) => v && v.length >= 6);
 
   for (const val of sensitiveValues) {
@@ -182,7 +198,7 @@ export function redactSecrets(input: unknown): string {
   }
   text = text
     .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED]')
-    .replace(/(access_token|refresh_token|client_secret|api_key|token_ciphertext)=([^\s&"']+)/gi, '$1=[REDACTED]')
+    .replace(/(access_token|refresh_token|client_secret|api_key|token_ciphertext|lease_token)=([^\s&"']+)/gi, '$1=[REDACTED]')
     .replace(/(AIza[0-9A-Za-z\-_]{20,}|ya29\.[0-9A-Za-z\-_]+)/g, '[REDACTED_TOKEN]');
   return text;
 }

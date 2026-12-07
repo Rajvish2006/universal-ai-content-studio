@@ -10,6 +10,7 @@ import { addOwnerLog, nowIso } from '../db.ts';
 import { resolveSafePath } from '../security.ts';
 import {
   generateSynchronizedSceneVisuals,
+  generateVideoThumbnailPng,
   type RenderedSceneVisual,
   type SceneTimingSegment,
 } from './visuals.ts';
@@ -557,6 +558,86 @@ export async function transcribeAudioBuffer(
   return { text: transcript, model };
 }
 
+export async function transcribeAudioToSrt(params: {
+  audioPath: string;
+  language?: string;
+  durationSeconds?: number;
+  fallbackScript?: string;
+}): Promise<{ srt: string; engine: 'whisper_cli' | 'gemini_transcribe' | 'aligned_script' }> {
+  const srtOutPath = `${params.audioPath}.whisper.srt`;
+  if (fs.existsSync(params.audioPath) && config.whisperCmd) {
+    try {
+      await execFileAsync(
+        config.whisperCmd,
+        [
+          params.audioPath,
+          '--model',
+          config.whisperModel || 'base',
+          '--output_format',
+          'srt',
+          '--output_dir',
+          path.dirname(params.audioPath),
+        ],
+        { timeout: 120000 },
+      );
+      const produced = path.join(
+        path.dirname(params.audioPath),
+        `${path.basename(params.audioPath, path.extname(params.audioPath))}.srt`,
+      );
+      if (fs.existsSync(produced)) {
+        const content = fs.readFileSync(produced, 'utf8');
+        fs.rmSync(produced, { force: true });
+        if (content.trim()) return { srt: content, engine: 'whisper_cli' };
+      }
+    } catch {
+      // Fall through cleanly to Gemini transcription or timed script alignment
+    }
+  }
+  if (fs.existsSync(srtOutPath)) {
+    fs.rmSync(srtOutPath, { force: true });
+  }
+
+  if (fs.existsSync(params.audioPath) && config.geminiApiKey) {
+    try {
+      const audioBuf = fs.readFileSync(params.audioPath);
+      if (audioBuf.length > 0 && audioBuf.length < 15_000_000) {
+        const ext = path.extname(params.audioPath).toLowerCase();
+        const mimeType = ext === '.mp3' ? 'audio/mpeg' : ext === '.ogg' ? 'audio/ogg' : 'audio/wav';
+        const ai = new GoogleGenAI({
+          apiKey: config.geminiApiKey,
+          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+        });
+        const res = await ai.models.generateContent({
+          model: config.geminiTranscribeModel || 'gemini-3.5-transcribe',
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: `Transcribe the spoken narration cleanly in ${params.language || 'English'} as standard SRT subtitles with accurate timestamps.`,
+                },
+                { inlineData: { data: audioBuf.toString('base64'), mimeType } },
+              ],
+            },
+          ],
+        });
+        const txt = (res.text || '').trim();
+        if (txt.includes('-->')) {
+          return { srt: txt.endsWith('\n') ? txt : `${txt}\n`, engine: 'gemini_transcribe' };
+        }
+      }
+    } catch {
+      // Fall back cleanly to aligned script segments
+    }
+  }
+
+  const srt = buildSrtSubtitles({
+    duration: Math.max(5, params.durationSeconds || 35),
+    scriptText: params.fallbackScript || 'Video breakdown.',
+  });
+  return { srt, engine: 'aligned_script' };
+}
+
 function formatAssTime(totalSeconds: number): string {
   const s = Math.max(0, totalSeconds);
   const h = Math.floor(s / 3600);
@@ -828,20 +909,26 @@ export function buildStoryboardAss(params: {
   suggestedScenes?: SuggestedRenderScene[];
   subtitleStyle?: string;
   segments?: SceneTimingSegment[];
+  playResX?: number;
+  playResY?: number;
 }): string {
+  const playResX = params.playResX || 1080;
+  const playResY = params.playResY || 1920;
   const styleChoice = (params.subtitleStyle || 'Bold').toLowerCase();
+  const marginV = playResX > playResY ? 96 : 220;
+  const fontSize = playResX > playResY ? 42 : 46;
   // Clean outline + soft shadow typography (no clunky oversized opaque boxes or garish colors)
   const sceneStyle =
     styleChoice === 'minimal'
-      ? 'Style: Scene,Noto Sans,42,&H00F8FAFC,&H000000FF,&H000F172A,&H50000000,0,0,0,0,100,100,0,0,1,3,1,2,80,80,210,1'
+      ? `Style: Scene,Noto Sans,${fontSize - 4},&H00F8FAFC,&H000000FF,&H000F172A,&H50000000,0,0,0,0,100,100,0,0,1,3,1,2,80,80,${marginV - 10},1`
       : styleChoice === 'high contrast'
-        ? 'Style: Scene,Noto Sans,48,&H00FFFFFF,&H000000FF,&H00000000,&H90000000,-1,0,0,0,100,100,0,0,1,5,3,2,80,80,220,1'
-        : 'Style: Scene,Noto Sans,46,&H00FFFFFF,&H000000FF,&H000F172A,&H64000000,-1,0,0,0,100,100,0,0,1,4,2,2,80,80,220,1';
+        ? `Style: Scene,Noto Sans,${fontSize + 2},&H00FFFFFF,&H000000FF,&H00000000,&H90000000,-1,0,0,0,100,100,0,0,1,5,3,2,80,80,${marginV},1`
+        : `Style: Scene,Noto Sans,${fontSize},&H00FFFFFF,&H000000FF,&H000F172A,&H64000000,-1,0,0,0,100,100,0,0,1,4,2,2,80,80,${marginV},1`;
 
   const header = `[Script Info]
 ScriptType: v4.00+
-PlayResX: 1080
-PlayResY: 1920
+PlayResX: ${playResX}
+PlayResY: ${playResY}
 WrapStyle: 0
 
 [V4+ Styles]
@@ -931,23 +1018,24 @@ export function resolveCampaignMotionPreset(campaignStyle?: string): CampaignMot
   };
 }
 
-function buildSceneZoompanFilter(sceneIndex: number, zoomStep: number): string {
+function buildSceneZoompanFilter(sceneIndex: number, zoomStep: number, width = 1080, height = 1920): string {
   const rate = zoomStep.toFixed(4);
+  const size = `${width}x${height}`;
   const mode = sceneIndex % 4;
   if (mode === 0) {
     // Smooth push-in toward center
-    return `zoompan=z='min(1.14,1+${rate}*it)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=24,fps=24,format=yuv420p,setsar=1,settb=1/24`;
+    return `zoompan=z='min(1.14,1+${rate}*it)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=${size}:fps=24,fps=24,format=yuv420p,setsar=1,settb=1/24`;
   }
   if (mode === 1) {
     // Smooth pull-back + horizontal pan
-    return `zoompan=z='max(1.01,1.14-${rate}*it)':d=1:x='(iw-iw/zoom)*min(1,max(0,0.2+0.12*it))':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=24,fps=24,format=yuv420p,setsar=1,settb=1/24`;
+    return `zoompan=z='max(1.01,1.14-${rate}*it)':d=1:x='(iw-iw/zoom)*min(1,max(0,0.2+0.12*it))':y='ih/2-(ih/zoom/2)':s=${size}:fps=24,fps=24,format=yuv420p,setsar=1,settb=1/24`;
   }
   if (mode === 2) {
     // Gentle vertical upward tilt at 1.09x
-    return `zoompan=z='1.09':d=1:x='iw/2-(iw/zoom/2)':y='(ih-ih/zoom)*max(0.1,min(0.9,0.85-0.14*it))':s=1080x1920:fps=24,fps=24,format=yuv420p,setsar=1,settb=1/24`;
+    return `zoompan=z='1.09':d=1:x='iw/2-(iw/zoom/2)':y='(ih-ih/zoom)*max(0.1,min(0.9,0.85-0.14*it))':s=${size}:fps=24,fps=24,format=yuv420p,setsar=1,settb=1/24`;
   }
   // Gentle horizontal sweep left -> right
-  return `zoompan=z='min(1.12,1.04+0.015*it)':d=1:x='(iw-iw/zoom)*min(0.9,max(0.1,0.85-0.14*it))':y='(ih-ih/zoom)*0.42':s=1080x1920:fps=24,fps=24,format=yuv420p,setsar=1,settb=1/24`;
+  return `zoompan=z='min(1.12,1.04+0.015*it)':d=1:x='(iw-iw/zoom)*min(0.9,max(0.1,0.85-0.14*it))':y='(ih-ih/zoom)*0.42':s=${size}:fps=24,fps=24,format=yuv420p,setsar=1,settb=1/24`;
 }
 
 export async function runPersistentRenderJob(
@@ -959,6 +1047,9 @@ export async function runPersistentRenderJob(
     contentId: number;
     assetPath?: string | null;
     durationSeconds: number;
+    formatMode?: 'shorts' | 'long_form' | 'storyteller';
+    aspectRatio?: '9:16' | '16:9';
+    thumbnailTitle?: string;
     includeNarration?: boolean;
     pregeneratedNarrationPath?: string;
     ttsProvider?: string;
@@ -980,6 +1071,8 @@ export async function runPersistentRenderJob(
 ): Promise<{
   outputPath: string;
   subtitlePath: string;
+  thumbnailPath: string;
+  aspectRatio: '9:16' | '16:9';
   encoder: string;
   mode: 'user_footage' | 'ai_synthesized';
   narrationIncluded: boolean;
@@ -1003,11 +1096,19 @@ export async function runPersistentRenderJob(
     resolvedInput = safe;
   }
 
+  const formatMode = params.formatMode || 'shorts';
+  const aspectRatio: '9:16' | '16:9' =
+    params.aspectRatio === '16:9' || formatMode === 'long_form' ? '16:9' : '9:16';
+  const outWidth = aspectRatio === '16:9' ? 1920 : 1080;
+  const outHeight = aspectRatio === '16:9' ? 1080 : 1920;
+  const maxRenderSeconds = formatMode === 'long_form' || formatMode === 'storyteller' ? 2400 : 180;
+
   const outputPath = getOwnerExportPath(params.ownerUid, params.channelId, params.contentId);
   const subtitlePath = outputPath.replace(/\.mp4$/, '.srt');
+  const thumbnailPath = outputPath.replace(/\.mp4$/, '.thumb.png');
   const assPath = outputPath.replace(/\.mp4$/, '.ass');
   const sceneWorkDir = path.join(path.dirname(outputPath), `scenes-${params.contentId}-${params.jobId}`);
-  const baseDuration = Math.min(180, Math.max(5, Number(params.durationSeconds) || 35));
+  const baseDuration = Math.min(maxRenderSeconds, Math.max(5, Number(params.durationSeconds) || 35));
   const burnSubtitles = (params.subtitleStyle || 'Bold').trim().toLowerCase() !== 'none';
 
   const appendJobLog = (line: string, progress?: number) => {
@@ -1072,7 +1173,7 @@ export async function runPersistentRenderJob(
 
   // Ensure video covers full spoken narration so speech is never truncated
   const duration = audioDuration && audioDuration > 0
-    ? Math.min(180, Math.max(baseDuration, Math.ceil(audioDuration + 0.6)))
+    ? Math.min(maxRenderSeconds, Math.max(baseDuration, Math.ceil(audioDuration + 0.6)))
     : baseDuration;
 
   const captionSyncDuration = audioDuration && audioDuration > 0
@@ -1094,9 +1195,23 @@ export async function runPersistentRenderJob(
 
   const motionPreset = resolveCampaignMotionPreset(params.campaignStyle);
 
+  // Render crisp branded custom PNG thumbnail (for YouTube thumbnails/set)
+  try {
+    generateVideoThumbnailPng({
+      outputPath: thumbnailPath,
+      title: params.thumbnailTitle || params.title || params.topic || 'Featured Video',
+      kicker: formatMode === 'long_form' ? 'FULL BREAKDOWN' : formatMode === 'storyteller' ? 'SERIES EPISODE' : motionPreset.label,
+      campaignStyle: params.campaignStyle,
+      design: params.characterDesign,
+      aspectRatio,
+    });
+  } catch {
+    // Non-fatal thumbnail error should never block MP4 render
+  }
+
   let sceneVisuals: RenderedSceneVisual[] = [];
   if (!resolvedInput) {
-    appendJobLog(`Sourcing & compositing ${visualSegments.length} ${motionPreset.label} scene(s) (presenter=${params.presenterMode || 'auto'})...`, 25);
+    appendJobLog(`Sourcing & compositing ${visualSegments.length} ${motionPreset.label} scene(s) (${outWidth}x${outHeight}, presenter=${params.presenterMode || 'auto'})...`, 25);
     sceneVisuals = await generateSynchronizedSceneVisuals({
       workDir: sceneWorkDir,
       topic: params.topic || params.title || 'Short-form creator topic',
@@ -1105,6 +1220,8 @@ export async function runPersistentRenderJob(
       presenterMode: params.presenterMode,
       characterDesign: params.characterDesign,
       segments: visualSegments,
+      width: outWidth,
+      height: outHeight,
       fetchFn: params.fetchFn,
       enableExternalPhotoSearch: params.enableExternalPhotoSearch,
       onSceneProgress: (done, total, src) => {
@@ -1136,6 +1253,8 @@ export async function runPersistentRenderJob(
         suggestedScenes: params.suggestedScenes,
         subtitleStyle: params.subtitleStyle,
         segments,
+        playResX: outWidth,
+        playResY: outHeight,
       }),
       'utf8',
     );
@@ -1147,7 +1266,7 @@ export async function runPersistentRenderJob(
   const runFfmpeg = (encoder: 'h264_nvenc' | 'libx264'): Promise<void> =>
     new Promise((resolve, reject) => {
       const subtitleFilter = burnSubtitles ? `ass=${safeAssFilterPath},` : '';
-      const progressDrawbox = `drawbox=x=0:y=1904:w=iw*(t/${duration}):h=16:color=${motionPreset.accentHex}@0.95:t=fill`;
+      const progressDrawbox = `drawbox=x=0:y=${outHeight - 16}:w=iw*(t/${duration}):h=16:color=${motionPreset.accentHex}@0.95:t=fill`;
 
       const inputArgs: string[] = [];
       const filterParts: string[] = [];
@@ -1157,7 +1276,7 @@ export async function runPersistentRenderJob(
         inputArgs.push('-stream_loop', '-1', '-i', resolvedInput);
         audioInputIndex = 1;
         filterParts.push(
-          `[0:v]scale=1080:1920:force_original_aspect_ratio=increase:flags=bilinear,crop=1080:1920,fps=24,eq=brightness=-0.06:contrast=1.06[basev]`,
+          `[0:v]scale=${outWidth}:${outHeight}:force_original_aspect_ratio=increase:flags=bilinear,crop=${outWidth}:${outHeight},fps=24,eq=brightness=-0.06:contrast=1.06[basev]`,
         );
       } else {
         const minSegDur = sceneVisuals.reduce((min, sv, idx) => {
@@ -1188,11 +1307,11 @@ export async function runPersistentRenderJob(
             fs.writeFileSync(concatPath, `${lines.join('\n')}\n`, 'utf8');
             inputArgs.push('-stream_loop', '-1', '-f', 'concat', '-safe', '0', '-i', concatPath);
             filterParts.push(
-              `[${idx}:v]trim=duration=${inputDur.toFixed(3)},setpts=PTS-STARTPTS,scale=1080:1920,fps=24,format=yuv420p,setsar=1,settb=1/24[v${idx}]`,
+              `[${idx}:v]trim=duration=${inputDur.toFixed(3)},setpts=PTS-STARTPTS,scale=${outWidth}:${outHeight},fps=24,format=yuv420p,setsar=1,settb=1/24[v${idx}]`,
             );
           } else {
             inputArgs.push('-loop', '1', '-framerate', '24', '-t', inputDur.toFixed(3), '-i', sv.imagePath);
-            filterParts.push(`[${idx}:v]${buildSceneZoompanFilter(idx, motionPreset.zoomStep)}[v${idx}]`);
+            filterParts.push(`[${idx}:v]${buildSceneZoompanFilter(idx, motionPreset.zoomStep, outWidth, outHeight)}[v${idx}]`);
           }
         });
         audioInputIndex = sceneVisuals.length;
@@ -1405,7 +1524,7 @@ export async function runPersistentRenderJob(
 
   let usedEncoder: 'h264_nvenc' | 'libx264' = toolchain.nvencAvailable ? 'h264_nvenc' : 'libx264';
   appendJobLog(
-    `Encoding 1080x1920 vertical video (${renderMode}, ${sceneVisuals.length || 1} visual(s), voice=${narrationPath ? 'ON' : 'OFF'}, ${usedEncoder})...`,
+    `Encoding ${outWidth}x${outHeight} ${aspectRatio} video (${renderMode}, ${sceneVisuals.length || 1} visual(s), voice=${narrationPath ? 'ON' : 'OFF'}, ${usedEncoder})...`,
     35,
   );
 
@@ -1437,19 +1556,21 @@ export async function runPersistentRenderJob(
   }
 
   appendJobLog(
-    `Render complete (${renderMode}, ${sceneVisuals.length || 1} synced scene(s), voice=${Boolean(narrationPath)}, ${usedEncoder}).`,
+    `Render complete (${renderMode}, ${aspectRatio}, ${sceneVisuals.length || 1} synced scene(s), voice=${Boolean(narrationPath)}, ${usedEncoder}).`,
     100,
   );
   addOwnerLog(
     db,
     params.ownerUid,
     'renderer',
-    `Rendered content #${params.contentId} (${renderMode}, ${sceneVisuals.length || 1} scene visuals, voice=${Boolean(narrationPath)}, ${usedEncoder}).`,
+    `Rendered content #${params.contentId} (${renderMode}, ${aspectRatio}, ${sceneVisuals.length || 1} scene visuals, voice=${Boolean(narrationPath)}, ${usedEncoder}).`,
     params.channelId,
   );
   return {
     outputPath,
     subtitlePath,
+    thumbnailPath,
+    aspectRatio,
     encoder: usedEncoder,
     mode: renderMode,
     narrationIncluded: Boolean(narrationPath),

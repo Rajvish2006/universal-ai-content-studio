@@ -5,11 +5,12 @@ import { getAuth } from 'firebase-admin/auth';
 import type Database from 'better-sqlite3';
 import { config, firebaseConfig } from './config.ts';
 import { nowIso } from './db.ts';
+import { resolveTenantContext, type TenantContext, type TenantRbacRole } from './services/tenant.ts';
 
 export const BOOTSTRAPPED_ADMIN_EMAIL = 'vraj56630@gmail.com';
 export const STUDIO_ADMIN_UID = 'studio_admin';
 export type UserRole = 'admin' | 'creator' | 'viewer' | 'user';
-export type AuthType = 'firebase' | 'admin_password' | 'client_password';
+export type AuthType = 'firebase' | 'admin_password' | 'client_password' | 'worker_token';
 
 export interface VerifiedFirebaseUser {
   uid: string;
@@ -21,11 +22,25 @@ export interface VerifiedFirebaseUser {
   authProvider?: string;
 }
 
+export interface AuthenticatedWorker {
+  deviceId: string;
+  tenantId: string;
+  ownerUid: string;
+  workerUid: string;
+  deviceName: string;
+}
+
 export interface AuthedRequest extends Request {
   authUser?: VerifiedFirebaseUser;
+  tenantContext?: TenantContext;
+  workerAuth?: AuthenticatedWorker;
 }
 
 export type TokenVerifier = (idToken: string) => Promise<VerifiedFirebaseUser>;
+
+export function hashWorkerToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
 
 export function hashPassword(password: string): string {
   if (typeof password !== 'string' || password.length < 8) {
@@ -169,6 +184,117 @@ export function requireAdminMiddleware(db: Database.Database) {
   };
 }
 
+export function requireTenantRoleMiddleware(minimum: TenantRbacRole) {
+  const weights: Record<TenantRbacRole, number> = {
+    'Super Admin': 100,
+    'Tenant Admin': 80,
+    'Channel Manager': 60,
+    Editor: 50,
+    Creator: 40,
+    Viewer: 10,
+    Worker: 20,
+  };
+  return function requireTenantRole(req: AuthedRequest, res: Response, next: NextFunction) {
+    const ctx = req.tenantContext;
+    if (!ctx) {
+      return res.status(401).json({ detail: 'Tenant context is not initialized.' });
+    }
+    if (ctx.role === 'Worker' && minimum !== 'Worker') {
+      return res.status(403).json({ detail: 'Worker identities may only access /v1/worker endpoints.' });
+    }
+    if ((weights[ctx.role] || 0) < (weights[minimum] || 0)) {
+      return res.status(403).json({ detail: `Role "${ctx.role}" does not have "${minimum}" permission.` });
+    }
+    return next();
+  };
+}
+
+export function createWorkerAuthMiddleware(
+  db: Database.Database,
+  verifyToken: TokenVerifier = defaultFirebaseTokenVerifier,
+) {
+  return async function requireWorkerAuth(req: AuthedRequest, res: Response, next: NextFunction) {
+    const token = extractBearerToken(req);
+    if (!token) {
+      return res.status(401).json({ detail: 'Worker Bearer token is required.' });
+    }
+
+    // Mode 1: Dedicated Worker Device Token (wkt_<deviceId>.<secret>)
+    if (token.startsWith('wkt_')) {
+      const tokenHash = hashWorkerToken(token);
+      const device = db
+        .prepare("SELECT id, tenant_id, owner_uid, worker_uid, device_name, status FROM worker_devices WHERE token_hash = ? LIMIT 1")
+        .get(tokenHash) as
+        | { id: string; tenant_id: string; owner_uid: string; worker_uid: string; device_name: string; status: string }
+        | undefined;
+      if (!device || device.status === 'revoked') {
+        return res.status(401).json({ detail: 'Worker device token invalid or revoked.' });
+      }
+      req.workerAuth = {
+        deviceId: device.id,
+        tenantId: device.tenant_id,
+        ownerUid: device.owner_uid,
+        workerUid: device.worker_uid || `worker:${device.id}`,
+        deviceName: device.device_name,
+      };
+      return next();
+    }
+
+    // Mode 2: Dedicated Firebase Worker ID Token (email/password or custom Firebase Auth worker identity)
+    try {
+      const user = await verifyToken(token);
+      const requestedDeviceId = String(req.headers['x-worker-device-id'] || req.body?.worker_id || '').trim();
+      const device = requestedDeviceId
+        ? (db
+            .prepare(
+              `SELECT id, tenant_id, owner_uid, worker_uid, device_name, status
+               FROM worker_devices
+               WHERE id = ? AND (worker_uid = ? OR owner_uid = ?)
+               LIMIT 1`,
+            )
+            .get(requestedDeviceId, user.uid, user.uid) as
+            | { id: string; tenant_id: string; owner_uid: string; worker_uid: string; device_name: string; status: string }
+            | undefined)
+        : (db
+            .prepare(
+              `SELECT id, tenant_id, owner_uid, worker_uid, device_name, status
+               FROM worker_devices
+               WHERE (worker_uid = ? OR owner_uid = ?) AND status != 'revoked'
+               ORDER BY created_at DESC LIMIT 1`,
+            )
+            .get(user.uid, user.uid) as
+            | { id: string; tenant_id: string; owner_uid: string; worker_uid: string; device_name: string; status: string }
+            | undefined);
+
+      if (!device || device.status === 'revoked') {
+        return res.status(403).json({
+          detail: 'Authenticated Firebase identity is not linked to an active worker device. Register the Windows worker first.',
+        });
+      }
+
+      // Verify RBAC role allows worker execution
+      const member = db
+        .prepare('SELECT role, active FROM tenant_members WHERE tenant_id = ? AND uid = ? LIMIT 1')
+        .get(device.tenant_id, user.uid) as { role: string; active: number } | undefined;
+      if (member && member.active !== 1) {
+        return res.status(403).json({ detail: 'Worker membership is suspended in this tenant.' });
+      }
+
+      req.authUser = user;
+      req.workerAuth = {
+        deviceId: device.id,
+        tenantId: device.tenant_id,
+        ownerUid: device.owner_uid,
+        workerUid: user.uid,
+        deviceName: device.device_name,
+      };
+      return next();
+    } catch {
+      return res.status(401).json({ detail: 'Worker Firebase token expired or invalid.' });
+    }
+  };
+}
+
 export function createAuthMiddleware(
   db: Database.Database,
   verifyToken: TokenVerifier = defaultFirebaseTokenVerifier,
@@ -177,6 +303,25 @@ export function createAuthMiddleware(
     const token = extractBearerToken(req);
     if (!token) {
       return res.status(401).json({ detail: 'Authorization Bearer token is required' });
+    }
+
+    const requestedTenantId =
+      typeof req.headers['x-tenant-id'] === 'string'
+        ? req.headers['x-tenant-id'].trim()
+        : typeof req.query?.tenant_id === 'string'
+          ? req.query.tenant_id.trim()
+          : undefined;
+
+    // 0. Worker device tokens may never access human /api/* routes
+    if (token.startsWith('wkt_')) {
+      const tokenHash = hashWorkerToken(token);
+      const device = db
+        .prepare("SELECT id, status FROM worker_devices WHERE token_hash = ? LIMIT 1")
+        .get(tokenHash) as { id: string; status: string } | undefined;
+      if (device && device.status !== 'revoked') {
+        return res.status(403).json({ detail: 'Worker identities may only access /v1/worker endpoints.' });
+      }
+      return res.status(401).json({ detail: 'Worker device token invalid or revoked.' });
     }
 
     // 1. Server-signed Admin or Client Password session token
@@ -212,6 +357,7 @@ export function createAuthMiddleware(
             role: 'admin',
             authType: 'admin_password',
           };
+          req.tenantContext = resolveTenantContext(db, req.authUser, requestedTenantId);
           return next();
         }
 
@@ -247,6 +393,10 @@ export function createAuthMiddleware(
             role: userRow.role || 'user',
             authType: 'client_password',
           };
+          req.tenantContext = resolveTenantContext(db, req.authUser, requestedTenantId);
+          if (req.tenantContext.role === 'Worker') {
+            return res.status(403).json({ detail: 'Worker identities may only call /v1/worker endpoints.' });
+          }
           return next();
         }
 
@@ -271,7 +421,8 @@ export function createAuthMiddleware(
       const isBootstrapAdmin =
         user.emailVerified &&
         (emailLower === BOOTSTRAPPED_ADMIN_EMAIL || (Boolean(config.adminEmail) && emailLower === config.adminEmail));
-      const resolvedRole: UserRole = existing?.role === 'admin' || isBootstrapAdmin ? 'admin' : existing?.role || 'user';
+      const resolvedRole: UserRole =
+        existing?.role === 'admin' || isBootstrapAdmin ? 'admin' : existing?.role || user.role || 'user';
 
       const now = nowIso();
       const resolvedAuthProvider = String(user.authProvider || 'firebase').slice(0, 60);
@@ -310,6 +461,10 @@ export function createAuthMiddleware(
         authType: 'firebase',
         authProvider: resolvedAuthProvider,
       };
+      req.tenantContext = resolveTenantContext(db, req.authUser, requestedTenantId);
+      if (req.tenantContext.role === 'Worker') {
+        return res.status(403).json({ detail: 'Worker identities may only call /v1/worker endpoints.' });
+      }
       return next();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Invalid Firebase ID token';

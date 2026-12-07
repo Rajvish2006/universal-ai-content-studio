@@ -1,10 +1,12 @@
 import type Database from 'better-sqlite3';
 import { config } from '../config.ts';
-import { addOwnerLog, getOrInitUserSettings, nowIso } from '../db.ts';
-import { generateDraftWithProviderFallback } from './llm.ts';
+import { addOwnerLog, getOrInitUserSettings, nowIso, recordUsageEntry } from '../db.ts';
+import { generateDraftWithProviderFallback, generateLongFormVideoDraft } from './llm.ts';
 import { runPersistentRenderJob } from './media.ts';
 import { publishToInstagramReel, publishToYouTube, createDeterministicIdempotencyKey } from './publishing.ts';
 import { buildTrainedPromptBlock, resolveEffectiveTrainingProfile } from './training.ts';
+import { runContentQualityGate } from './qualityGate.ts';
+import { reclaimExpiredWorkerLeases } from './workerQueue.ts';
 
 let workerPaused = false;
 let workerActive = false;
@@ -15,6 +17,13 @@ export function isSchedulerPaused(): boolean {
 
 export function setSchedulerPaused(paused: boolean): void {
   workerPaused = paused;
+}
+
+function normalizeRenderFormatMode(raw?: string | null): 'shorts' | 'long_form' | 'storyteller' {
+  const v = String(raw || '').trim().toLowerCase();
+  if (v === 'long_video' || v === 'long_form') return 'long_form';
+  if (v === 'storyteller') return 'storyteller';
+  return 'shorts';
 }
 
 export function isWithinChannelPublishWindow(channel: {
@@ -85,7 +94,17 @@ export function recoverInterruptedJobs(db: Database.Database): number {
      WHERE status = 'running'`,
   ).run(now);
 
-  return running.length + restored.changes;
+  const requeuedSchemaBugJobs = db
+    .prepare(
+      `UPDATE publishing_jobs
+       SET status = 'pending', error = NULL, next_retry_at = NULL, stage = 'queued_render', updated_at = ?
+       WHERE status IN ('pending', 'failed')
+         AND job_type IN ('generate', 'render')
+         AND (error LIKE '%no such column: format_mode%' OR error LIKE '%no such column: target_executor%')`,
+    )
+    .run(now);
+
+  return running.length + restored.changes + requeuedSchemaBugJobs.changes;
 }
 
 export async function processNextPendingJob(db: Database.Database, chainNext = true): Promise<boolean> {
@@ -93,11 +112,13 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
   workerActive = true;
 
   try {
+    reclaimExpiredWorkerLeases(db);
     const now = nowIso();
     const candidates = db
       .prepare(
         `SELECT * FROM publishing_jobs
          WHERE status IN ('pending', 'scheduled')
+           AND COALESCE(stage, '') != 'awaiting_local_worker'
            AND (scheduled_at IS NULL OR scheduled_at <= ?)
            AND (next_retry_at IS NULL OR next_retry_at <= ?)
          ORDER BY
@@ -142,6 +163,9 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
       automation_mode: string;
       agent_auto_approve?: number;
       training_profile_id?: number | null;
+      content_format?: string;
+      execution_preference?: string;
+      default_privacy_status?: string;
     };
 
     const isJobRunnable = (
@@ -152,6 +176,13 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
         .get(cand.channel_id, cand.owner_uid) as ChannelSchedulerRow | undefined;
       if (!ch) return { ok: false, missingChannel: true };
 
+      const userSettings = getOrInitUserSettings(db, cand.owner_uid) as ReturnType<typeof getOrInitUserSettings> & {
+        emergency_stop?: number;
+      };
+      if (userSettings.emergency_stop === 1) {
+        return { ok: false };
+      }
+
       if (cand.job_type.startsWith('publish_')) {
         const oauthAcc = db
           .prepare('SELECT connected FROM platform_accounts WHERE channel_id = ? AND owner_uid = ?')
@@ -159,7 +190,6 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
         if (!oauthAcc?.connected) {
           return { ok: false, oauthRequired: true };
         }
-        const userSettings = getOrInitUserSettings(db, cand.owner_uid);
         if (!userSettings.automation_enabled || userSettings.simulation_mode) {
           return { ok: false };
         }
@@ -276,36 +306,60 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
             ? trainingProfile.ollama_custom_model
             : userSettings.ollama_model;
 
-        const generated = await generateDraftWithProviderFallback({
-          input: {
-            platform: channel.platform,
-            niche: niche?.name || 'General',
-            topic: project.topic,
-            language: project.language,
-            audience: brief.audience || channel.audience,
-            durationSeconds: project.duration_seconds || channel.duration_seconds,
-            tone: project.tone || channel.tone,
-            style: brief.content_kind || channel.content_kind || channel.style,
-            cta: brief.cta,
-            angle: brief.angle,
-            trainedSystemContext: trainedContext || undefined,
-            sourceMaterial: trend
-              ? {
-                  title: trend.source_title,
-                  url: trend.source_url,
-                  publisher: trend.publisher,
-                  publishedAt: trend.published_at,
-                  summary: trend.summary,
-                  verified: Boolean(trend.verified),
-                }
-              : null,
-          },
-          primaryProvider: providerName,
-          geminiModel: fallbackGeminiModel,
-          ollamaUrl: userSettings.ollama_url,
-          ollamaModel: effectiveOllamaModel,
-          modelOverride: project.model_id || (providerName === 'gemini' ? fallbackGeminiModel : effectiveOllamaModel || undefined),
-          freeTierOnly: Boolean(userSettings.free_tier_only),
+        const projectFormatMode = normalizeRenderFormatMode(
+          (project as { content_format?: string }).content_format || channel.content_format,
+        );
+        const draftInput = {
+          platform: channel.platform,
+          formatMode: projectFormatMode,
+          niche: niche?.name || 'General',
+          topic: project.topic,
+          language: project.language,
+          audience: brief.audience || channel.audience,
+          durationSeconds: project.duration_seconds || channel.duration_seconds,
+          tone: project.tone || channel.tone,
+          style: brief.content_kind || channel.content_kind || channel.style,
+          cta: brief.cta,
+          angle: brief.angle,
+          trainedSystemContext: trainedContext || undefined,
+          sourceMaterial: trend
+            ? {
+                title: trend.source_title,
+                url: trend.source_url,
+                publisher: trend.publisher,
+                publishedAt: trend.published_at,
+                summary: trend.summary,
+                verified: Boolean(trend.verified),
+              }
+            : null,
+        };
+
+        const generated =
+          projectFormatMode === 'long_form'
+            ? await generateLongFormVideoDraft({
+                input: draftInput,
+                primaryProvider: providerName,
+                geminiModel: fallbackGeminiModel,
+                ollamaUrl: userSettings.ollama_url,
+                ollamaModel: effectiveOllamaModel,
+                freeTierOnly: Boolean(userSettings.free_tier_only),
+              })
+            : await generateDraftWithProviderFallback({
+                input: draftInput,
+                primaryProvider: providerName,
+                geminiModel: fallbackGeminiModel,
+                ollamaUrl: userSettings.ollama_url,
+                ollamaModel: effectiveOllamaModel,
+                modelOverride: project.model_id || (providerName === 'gemini' ? fallbackGeminiModel : effectiveOllamaModel || undefined),
+                freeTierOnly: Boolean(userSettings.free_tier_only),
+              });
+
+        recordUsageEntry(db, {
+          ownerUid: job.owner_uid,
+          provider: generated.provider,
+          model: generated.model,
+          operation: `generate_${projectFormatMode}`,
+          units: Math.max(100, generated.script.length),
         });
 
         const ts = nowIso();
@@ -345,7 +399,7 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
           job.owner_uid,
         );
 
-        db.prepare("UPDATE publishing_jobs SET status = 'ready', stage = ?, progress = 100, updated_at = ? WHERE id = ?").run(
+        db.prepare("UPDATE publishing_jobs SET status = 'ready', stage = ?, progress = 100, error = NULL, next_retry_at = NULL, updated_at = ? WHERE id = ?").run(
           shouldAutoApprove ? 'auto_approved' : 'review_required',
           ts,
           job.id,
@@ -372,7 +426,7 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
 
         const project = db
           .prepare(
-            'SELECT title, hook, topic, tone, duration_seconds, script, scenes_json, production_brief_json, include_narration, subtitle_style, auto_publish, approval_status, scheduled_publish_at, staged_video_url, status, training_profile_id, presenter_mode FROM content_projects WHERE id = ? AND owner_uid = ?',
+            'SELECT title, hook, topic, tone, duration_seconds, script, scenes_json, production_brief_json, include_narration, subtitle_style, auto_publish, approval_status, scheduled_publish_at, staged_video_url, status, training_profile_id, presenter_mode, content_format, aspect_ratio FROM content_projects WHERE id = ? AND owner_uid = ?',
           )
           .get(job.content_id, job.owner_uid) as
           | {
@@ -393,6 +447,8 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
               status: string;
               training_profile_id?: number | null;
               presenter_mode?: string;
+              content_format?: string;
+              aspect_ratio?: string;
             }
           | undefined;
         if (!project) throw new Error('Content project not found for rendering.');
@@ -400,6 +456,28 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
           db.prepare("UPDATE publishing_jobs SET status = 'canceled', stage = 'canceled', updated_at = ? WHERE id = ?").run(nowIso(), job.id);
           return true;
         }
+
+        // If channel explicitly routes renders to local Windows worker AND a worker device is registered, keep queued for worker lease!
+        if (channel.execution_preference === 'local_worker') {
+          const workerCount = (
+            db
+              .prepare("SELECT COUNT(*) as c FROM worker_devices WHERE owner_uid = ? AND status != 'revoked'")
+              .get(job.owner_uid) as { c: number }
+          ).c;
+          if (workerCount > 0) {
+            db.prepare(
+              "UPDATE publishing_jobs SET status = 'pending', execution_target = 'local_worker', stage = 'awaiting_local_worker', error = NULL, updated_at = ? WHERE id = ?",
+            ).run(nowIso(), job.id);
+            db.prepare("UPDATE content_projects SET status = 'queued', updated_at = ? WHERE id = ? AND owner_uid = ?").run(
+              nowIso(),
+              job.content_id,
+              job.owner_uid,
+            );
+            addOwnerLog(db, job.owner_uid, 'scheduler', `Queued render job #${job.id} for Windows local worker.`, channel.id);
+            return true;
+          }
+        }
+
         db.prepare("UPDATE content_projects SET status = 'rendering', updated_at = ? WHERE id = ? AND owner_uid = ?").run(
           nowIso(),
           job.content_id,
@@ -435,13 +513,22 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
           // keep channel default
         }
 
-        const { outputPath, subtitlePath, encoder } = await runPersistentRenderJob(db, {
+        const effectiveFormatMode = normalizeRenderFormatMode(project.content_format || channel.content_format);
+        const effectiveAspectRatio = ((project.aspect_ratio === '16:9' || project.aspect_ratio === '9:16'
+          ? project.aspect_ratio
+          : effectiveFormatMode === 'long_form'
+            ? '16:9'
+            : '9:16') as '9:16' | '16:9');
+
+        const { outputPath, subtitlePath, thumbnailPath, encoder } = await runPersistentRenderJob(db, {
           jobId: job.id,
           ownerUid: job.owner_uid,
           channelId: channel.id,
           contentId: job.content_id,
           assetPath: asset?.path || null,
           durationSeconds: project.duration_seconds || channel.duration_seconds,
+          formatMode: effectiveFormatMode,
+          aspectRatio: effectiveAspectRatio,
           includeNarration: Boolean(project.include_narration),
           ttsProvider: userSettings.tts_provider,
           ttsVoice: userSettings.tts_voice,
@@ -460,12 +547,14 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
 
         const ts = nowIso();
         db.prepare(
-          "UPDATE content_projects SET rendered_path = ?, subtitle_path = ?, render_encoder = ?, status = 'ready', updated_at = ? WHERE id = ?",
-        ).run(outputPath, subtitlePath, encoder, ts, job.content_id);
-        db.prepare("UPDATE publishing_jobs SET status = 'ready', stage = 'rendered', progress = 100, updated_at = ? WHERE id = ?").run(
+          "UPDATE content_projects SET rendered_path = ?, subtitle_path = ?, thumbnail_path = ?, aspect_ratio = ?, render_encoder = ?, status = 'ready', updated_at = ? WHERE id = ?",
+        ).run(outputPath, subtitlePath, thumbnailPath, effectiveAspectRatio, encoder, ts, job.content_id);
+        db.prepare("UPDATE publishing_jobs SET status = 'ready', stage = 'rendered', progress = 100, error = NULL, next_retry_at = NULL, updated_at = ? WHERE id = ?").run(
           ts,
           job.id,
         );
+
+        await runContentQualityGate(db, job.owner_uid, job.content_id, { persist: true, notifyOnFail: true });
 
         const oauthAccount = db
           .prepare('SELECT connected FROM platform_accounts WHERE channel_id = ? AND owner_uid = ?')
@@ -505,10 +594,17 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
           }
         }
       } else if (job.job_type === 'publish_youtube' && job.content_id) {
+        const configuredPrivacy = (['public', 'unlisted', 'private'].includes(String(channel.default_privacy_status))
+          ? String(channel.default_privacy_status)
+          : channel.automation_mode === 'auto' && channel.agent_auto_approve === 1
+            ? 'public'
+            : 'private') as 'public' | 'unlisted' | 'private';
+
         await publishToYouTube(db, job.owner_uid, job.content_id, {
           confirmLive: true,
-          privacyStatus: 'private',
+          privacyStatus: configuredPrivacy,
           uploadSubtitles: true,
+          uploadThumbnail: true,
         });
         db.prepare("UPDATE publishing_jobs SET status = 'published', stage = 'published', progress = 100, updated_at = ? WHERE id = ?").run(
           nowIso(),
@@ -550,6 +646,7 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
         .prepare(
           `SELECT 1 FROM publishing_jobs
            WHERE status IN ('pending', 'scheduled')
+             AND COALESCE(stage, '') != 'awaiting_local_worker'
              AND job_type IN ('generate', 'render')
              AND (scheduled_at IS NULL OR scheduled_at <= ?)
              AND (next_retry_at IS NULL OR next_retry_at <= ?)
