@@ -57,6 +57,7 @@ export function timingSafeEqualStr(a: string, b: string): boolean {
 
 export interface OAuthStatePayload {
   platform: 'youtube' | 'instagram';
+  authMethod?: 'instagram' | 'facebook';
   channelId: number;
   ownerUid: string;
   nonce: string;

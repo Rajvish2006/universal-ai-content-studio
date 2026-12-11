@@ -3,6 +3,7 @@ FFmpeg GPU/CPU video render engine + RTX 3060 / system RAM hardware telemetry.
 """
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -165,8 +166,9 @@ class RenderEngine:
                 .replace(":", "\\:")
                 .replace("'", "\\'")
             )
+            font_name = "Arial" if os.name == "nt" else "DejaVu Sans"
             vf_parts.append(
-                f"subtitles='{escaped_srt}':force_style='FontName=Arial,FontSize=15,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=3,Outline=1,Alignment=2,MarginV=70'"
+                f"subtitles='{escaped_srt}':force_style='FontName={font_name},FontSize=15,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=3,Outline=1,Alignment=2,MarginV=70'"
             )
 
         cmd = [

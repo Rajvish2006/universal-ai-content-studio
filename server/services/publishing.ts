@@ -69,10 +69,11 @@ async function reconcileRecentInstagramPost(
   igUserId: string,
   accessToken: string,
   expectedCaptionPrefix: string,
+  graphHost: 'graph.instagram.com' | 'graph.facebook.com' = 'graph.instagram.com',
 ): Promise<{ mediaId: string; permalink: string } | null> {
   try {
     const res = await fetchFn(
-      `https://graph.instagram.com/${config.metaApiVersion}/${encodeURIComponent(
+      `https://${graphHost}/${config.metaApiVersion}/${encodeURIComponent(
         igUserId,
       )}/media?fields=id,caption,permalink,timestamp&limit=5&access_token=${encodeURIComponent(accessToken)}`,
     );
@@ -616,10 +617,10 @@ export async function publishToInstagramReel(
     | { connected: number; account_type: string; granted_scopes: string }
     | undefined;
   if (!account || !account.connected) {
-    throw Object.assign(new Error('Connect an eligible Instagram professional account via OAuth first.'), { status: 409 });
+    throw Object.assign(new Error('Connect an Instagram account (Meta OAuth, Facebook Page, Webhook Bridge, or Server Token) first.'), { status: 409 });
   }
-  if (account.account_type && !['BUSINESS', 'MEDIA_CREATOR'].includes(account.account_type)) {
-    throw Object.assign(new Error('Instagram Reel publishing requires a Business or Creator professional account.'), {
+  if (account.account_type && !['BUSINESS', 'MEDIA_CREATOR', 'FACEBOOK_GRAPH_IG', 'WEBHOOK_BRIDGE'].includes(account.account_type)) {
+    throw Object.assign(new Error('Instagram Reel publishing requires a Business, Creator, Facebook-linked IG, or Webhook Bridge connection.'), {
       status: 403,
     });
   }
@@ -684,12 +685,14 @@ export async function publishToInstagramReel(
     }
   }
 
-  if (
-    !account.granted_scopes.includes('instagram_business_content_publish') &&
-    !account.granted_scopes.includes('instagram_business_content_publishing')
-  ) {
+  const hasIgPublishScope =
+    account.granted_scopes.includes('instagram_business_content_publish') ||
+    account.granted_scopes.includes('instagram_business_content_publishing') ||
+    account.granted_scopes.includes('instagram_content_publish') ||
+    (account.account_type === 'WEBHOOK_BRIDGE' && account.granted_scopes.includes('webhook_publish'));
+  if (!hasIgPublishScope) {
     throw Object.assign(
-      new Error('Missing approved instagram_business_content_publish scope. Reconnect account or check Meta App Review.'),
+      new Error('Missing approved Instagram publish permission (instagram_business_content_publish / instagram_content_publish / webhook_publish). Reconnect account.'),
       { status: 403 },
     );
   }
@@ -709,7 +712,7 @@ export async function publishToInstagramReel(
     }
   }
 
-  const { accessToken, accountId: igUserId } = await ensureValidAccessToken(db, ownerUid, channel.id);
+  const { accessToken, accountId: igUserId, accountType, graphHost, webhookUrl } = await ensureValidAccessToken(db, ownerUid, channel.id);
   const now = nowIso();
   const idempotencyKey = `ig:${ownerUid}:${channel.id}:${project.id}`;
   const existingJob = db
@@ -783,9 +786,93 @@ export async function publishToInstagramReel(
         videoUrl = signed.signedUrl;
       }
 
-      appendJobEvent(db, jobId, ownerUid, 'Creating Meta Instagram Reel container...', 40);
+      if (accountType === 'WEBHOOK_BRIDGE' && webhookUrl) {
+        appendJobEvent(db, jobId, ownerUid, 'Dispatching Reel payload to configured Instagram Webhook Bridge...', 60);
+        const hashtagsArr = (JSON.parse(project.hashtags_json || '[]') as string[]).slice(0, 20);
+        const whRes = await fetchFn(webhookUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Idempotency-Key': idempotencyKey,
+          },
+          body: JSON.stringify({
+            event: 'instagram.reel.publish',
+            channel_id: channel.id,
+            content_id: project.id,
+            title: project.title,
+            caption,
+            hashtags: hashtagsArr,
+            video_url: videoUrl,
+            share_to_feed: options.shareToFeed ?? true,
+            aspect_ratio: '9:16',
+            idempotency_key: idempotencyKey,
+            timestamp: nowIso(),
+          }),
+        });
+        if (!whRes.ok) {
+          const errText = redactSecrets(await whRes.text().catch(() => ''));
+          throw new Error(`Webhook bridge returned HTTP ${whRes.status}: ${errText.slice(0, 200)}`);
+        }
+        const whJson = (await whRes.json().catch(() => ({}))) as {
+          id?: string;
+          media_id?: string;
+          post_id?: string;
+          permalink?: string;
+          url?: string;
+        };
+        const bridgeId = String(whJson.media_id || whJson.post_id || whJson.id || `webhook_${jobId}_${project.id}`);
+        const bridgeUrl = String(whJson.permalink || whJson.url || '');
+        const doneAt = nowIso();
+        db.prepare(
+          `UPDATE publishing_jobs SET status = 'published', stage = 'completed', progress = 100, platform_post_id = ?, platform_url = ?, updated_at = ? WHERE id = ?`,
+        ).run(bridgeId, bridgeUrl, doneAt, jobId);
+        db.prepare(
+          "UPDATE content_projects SET status = ?, caption_text = COALESCE(NULLIF(?, ''), caption_text), updated_at = ? WHERE id = ?",
+        ).run('published', caption, doneAt, project.id);
+        db.prepare(
+          `INSERT INTO published_posts (owner_uid, channel_id, content_id, platform, platform_post_id, platform_url, privacy_status, published_at)
+           VALUES (?, ?, ?, 'instagram', ?, ?, 'public', ?)`,
+        ).run(ownerUid, channel.id, project.id, bridgeId, bridgeUrl, doneAt);
+
+        appendJobEvent(db, jobId, ownerUid, `Published Instagram Reel via Webhook Bridge (${bridgeId})`, 100);
+        addOwnerLog(db, ownerUid, 'publisher', `Instagram Reel dispatched via Webhook Bridge: ${bridgeId}`, channel.id);
+        recordUsageEntry(db, {
+          ownerUid,
+          provider: 'instagram',
+          model: 'webhook_bridge',
+          operation: 'publish_instagram',
+          units: 1,
+        });
+        recordAuditLog(db, {
+          ownerUid,
+          action: 'publish.instagram_webhook',
+          resourceType: 'content_project',
+          resourceId: project.id,
+          details: { mediaId: bridgeId, permalink: bridgeUrl },
+        });
+        createNotification(db, {
+          ownerUid,
+          severity: 'info',
+          category: 'publishing',
+          title: 'Dispatched Instagram Reel via Webhook',
+          message: `${project.title} -> ${bridgeUrl || bridgeId}`,
+          channelId: channel.id,
+          contentId: project.id,
+        });
+        return {
+          status: 'published',
+          uploaded: true,
+          via: 'webhook_bridge',
+          media_id: bridgeId,
+          permalink: bridgeUrl,
+          subtitles_burned_in: (project.subtitle_style || 'Bold').toLowerCase() !== 'none',
+          job_id: jobId,
+        };
+      }
+
+      appendJobEvent(db, jobId, ownerUid, `Creating Meta Instagram Reel container (${graphHost})...`, 40);
       const createRes = await fetchFn(
-        `https://graph.instagram.com/${config.metaApiVersion}/${encodeURIComponent(igUserId)}/media`,
+        `https://${graphHost}/${config.metaApiVersion}/${encodeURIComponent(igUserId)}/media`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -815,7 +902,7 @@ export async function publishToInstagramReel(
     let containerStatus = 'IN_PROGRESS';
     for (let poll = 0; poll < 15; poll++) {
       const statusRes = await fetchFn(
-        `https://graph.instagram.com/${config.metaApiVersion}/${encodeURIComponent(
+        `https://${graphHost}/${config.metaApiVersion}/${encodeURIComponent(
           containerId,
         )}?fields=status_code,status&access_token=${encodeURIComponent(accessToken)}`,
       );
@@ -841,7 +928,7 @@ export async function publishToInstagramReel(
 
     appendJobEvent(db, jobId, ownerUid, 'Publishing Instagram Reel container...', 85);
     const pubRes = await fetchFn(
-      `https://graph.instagram.com/${config.metaApiVersion}/${encodeURIComponent(igUserId)}/media_publish`,
+      `https://${graphHost}/${config.metaApiVersion}/${encodeURIComponent(igUserId)}/media_publish`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -859,7 +946,7 @@ export async function publishToInstagramReel(
     let permalink = '';
     try {
       const linkRes = await fetchFn(
-        `https://graph.instagram.com/${config.metaApiVersion}/${encodeURIComponent(pubJson.id)}?fields=permalink&access_token=${encodeURIComponent(
+        `https://${graphHost}/${config.metaApiVersion}/${encodeURIComponent(pubJson.id)}?fields=permalink&access_token=${encodeURIComponent(
           accessToken,
         )}`,
       );
@@ -920,7 +1007,10 @@ export async function publishToInstagramReel(
     };
   } catch (err) {
     const captionPrefix = (options.caption || project.caption_text || project.title || '').trim();
-    const reconciled = await reconcileRecentInstagramPost(fetchFn, igUserId, accessToken, captionPrefix);
+    const reconciled =
+      accountType === 'WEBHOOK_BRIDGE'
+        ? null
+        : await reconcileRecentInstagramPost(fetchFn, igUserId, accessToken, captionPrefix, graphHost);
     if (reconciled) {
       const doneAt = nowIso();
       db.prepare(

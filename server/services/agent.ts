@@ -17,6 +17,7 @@ import { createDeterministicIdempotencyKey, publishToInstagramReel, publishToYou
 import { fetchChannelAnalytics } from './analytics.ts';
 import { cancelRenderJobProcess, synthesizeShortVoiceReply } from './media.ts';
 import { buildTrainedPromptBlock, resolveEffectiveTrainingProfile } from './training.ts';
+import { getChannelLocalDayStartIso } from './timezone.ts';
 
 export interface AgentStepRecord {
   step: number;
@@ -405,27 +406,7 @@ function buildAnalyticsGuidance(
 }
 
 function getChannelTodayStartIso(timezone: string): string {
-  try {
-    const now = new Date();
-    const parts = new Intl.DateTimeFormat('en-CA', {
-      timeZone: timezone || 'UTC',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).formatToParts(now);
-    const y = Number(parts.find((p) => p.type === 'year')?.value || now.getUTCFullYear());
-    const m = Number(parts.find((p) => p.type === 'month')?.value || now.getUTCMonth() + 1);
-    const d = Number(parts.find((p) => p.type === 'day')?.value || now.getUTCDate());
-    const utcMidnightGuess = Date.UTC(y, m - 1, d, 0, 0, 0);
-    // Estimate offset cleanly for common timezones using local representation diff
-    const tzDate = new Date(now.toLocaleString('en-US', { timeZone: timezone || 'UTC' }));
-    const offsetMs = tzDate.getTime() - now.getTime();
-    return new Date(utcMidnightGuess - offsetMs).toISOString();
-  } catch {
-    const d = new Date();
-    d.setUTCHours(0, 0, 0, 0);
-    return d.toISOString();
-  }
+  return getChannelLocalDayStartIso(timezone || 'UTC');
 }
 
 export interface ChannelPlanQuotaStatus {
@@ -604,7 +585,9 @@ function createAgentToolset(
           tts_provider: userSettings.tts_provider,
           drafts_summary: {
             total: drafts.length,
-            drafts_needing_render: drafts.filter((d) => !d.rendered_path && d.status === 'draft').map((d) => d.id),
+            drafts_needing_render: drafts
+              .filter((d) => !d.rendered_path && !d.staged_video_url && (d.status === 'draft' || d.status === 'ready'))
+              .map((d) => d.id),
             ready_to_schedule: drafts
               .filter((d) => (d.rendered_path || d.staged_video_url) && d.approval_status === 'approved' && d.status !== 'published')
               .map((d) => d.id),
@@ -1088,7 +1071,7 @@ function createAgentToolset(
                 db
                   .prepare(
                     `SELECT id FROM content_projects
-                     WHERE channel_id = ? AND owner_uid = ? AND status = 'draft' AND rendered_path IS NULL AND approval_status != 'rejected'
+                     WHERE channel_id = ? AND owner_uid = ? AND status IN ('draft', 'ready') AND rendered_path IS NULL AND staged_video_url IS NULL AND approval_status != 'rejected'
                      ORDER BY created_at DESC LIMIT ?`,
                   )
                   .all(channel.id, ownerUid, planQuota.dailyLimit) as Array<{ id: number }>
@@ -1098,7 +1081,9 @@ function createAgentToolset(
         const ts = nowIso();
         for (const cid of targetIds) {
           const exists = db
-            .prepare("SELECT id, status FROM content_projects WHERE id = ? AND channel_id = ? AND owner_uid = ? AND status IN ('draft', 'failed')")
+            .prepare(
+              "SELECT id, status FROM content_projects WHERE id = ? AND channel_id = ? AND owner_uid = ? AND status IN ('draft', 'ready', 'failed') AND rendered_path IS NULL AND staged_video_url IS NULL",
+            )
             .get(cid, channel.id, ownerUid) as { id: number; status: string } | undefined;
           if (!exists) continue;
           const hasPendingRender = db
@@ -1727,7 +1712,7 @@ export async function runChannelAutomationAgent(
       db
         .prepare(
           `SELECT cp.id FROM content_projects cp
-           WHERE cp.owner_uid = ? AND cp.channel_id = ? AND cp.status = 'draft' AND cp.rendered_path IS NULL AND cp.approval_status != 'rejected'
+           WHERE cp.owner_uid = ? AND cp.channel_id = ? AND cp.status IN ('draft', 'ready') AND cp.rendered_path IS NULL AND cp.staged_video_url IS NULL AND cp.approval_status != 'rejected'
              AND NOT EXISTS (
                SELECT 1 FROM publishing_jobs pj
                WHERE pj.content_id = cp.id AND pj.job_type = 'render' AND pj.status IN ('pending', 'running')
@@ -1890,6 +1875,20 @@ export async function runChannelAutomationAgent(
   }
 }
 
+function throwIfChatAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw Object.assign(new Error('Generation stopped by user.'), { name: 'AbortError', status: 499 });
+  }
+}
+
+export interface AgentStreamEvent {
+  type: 'status' | 'step' | 'text_delta' | 'done' | 'aborted' | 'error';
+  message?: string;
+  tool?: string;
+  delta?: string;
+  payload?: AgentChatResult;
+}
+
 export async function converseWithChannelAgent(
   db: Database.Database,
   ownerUid: string,
@@ -1901,12 +1900,15 @@ export async function converseWithChannelAgent(
     allowAutoApprove?: boolean;
     ttsVoice?: string;
     fetchFn?: typeof fetch;
+    signal?: AbortSignal;
+    onEvent?: (ev: AgentStreamEvent) => void;
   },
 ): Promise<AgentChatResult> {
-  const cleanMessage = String(params.message || '').trim().slice(0, 2000);
+  const cleanMessage = String(params.message || '').trim().slice(0, 4000);
   if (!cleanMessage) {
     throw Object.assign(new Error('Message cannot be empty.'), { status: 422 });
   }
+  throwIfChatAborted(params.signal);
 
   const channel = db
     .prepare('SELECT * FROM channels WHERE id = ? AND owner_uid = ?')
@@ -1950,6 +1952,7 @@ export async function converseWithChannelAgent(
     created_at: userAt,
   };
 
+  params.onEvent?.({ type: 'status', message: 'Auditing channel state...' });
   const steps: AgentStepRecord[] = [];
   const { executeTool, actions, getLatestAnalyticsSnapshot } = createAgentToolset(db, ownerUid, channel, userSettings, {
     allowAutoApproveOverride: params.allowAutoApprove ?? Boolean(channel.agent_auto_approve),
@@ -1959,6 +1962,7 @@ export async function converseWithChannelAgent(
     fetchFn: params.fetchFn,
   });
 
+  throwIfChatAborted(params.signal);
   // Always capture fresh state snapshot for accurate conversational grounding
   const snapshot = await executeTool('audit_channel_state', {});
   steps.push({
@@ -2026,6 +2030,8 @@ export async function converseWithChannelAgent(
       let mutatedInAttempt = false;
       try {
         for (let turn = 0; turn < 6; turn++) {
+          throwIfChatAborted(params.signal);
+          params.onEvent?.({ type: 'status', message: turn === 0 ? `Thinking with ${candidateModel}...` : `Processing step ${turn + 1}...` });
           let response;
           try {
             response = await ai.models.generateContent({
@@ -2036,6 +2042,7 @@ export async function converseWithChannelAgent(
                 tools: useMixedTools
                   ? [{ googleSearch: {} }, { functionDeclarations: CHANNEL_AGENT_DECLARATIONS }]
                   : [{ functionDeclarations: CHANNEL_AGENT_DECLARATIONS }],
+                ...(params.signal ? { abortSignal: params.signal } : {}),
                 ...(isHydrogen
                   ? {
                       thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
@@ -2045,6 +2052,7 @@ export async function converseWithChannelAgent(
               },
             });
           } catch (firstErr) {
+            throwIfChatAborted(params.signal);
             if (useMixedTools) {
               useMixedTools = false;
               response = await ai.models.generateContent({
@@ -2053,6 +2061,7 @@ export async function converseWithChannelAgent(
                 config: {
                   systemInstruction,
                   tools: [{ functionDeclarations: CHANNEL_AGENT_DECLARATIONS }],
+                  ...(params.signal ? { abortSignal: params.signal } : {}),
                   ...(isHydrogen ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } } : {}),
                 },
               });
@@ -2060,6 +2069,7 @@ export async function converseWithChannelAgent(
               throw firstErr;
             }
           }
+          throwIfChatAborted(params.signal);
 
           const candidateContent = response.candidates?.[0]?.content;
           if (candidateContent) {
@@ -2076,7 +2086,9 @@ export async function converseWithChannelAgent(
 
           const functionResponseParts = [];
           for (const call of fnCalls) {
+            throwIfChatAborted(params.signal);
             const toolName = String(call.name || '');
+            params.onEvent?.({ type: 'step', tool: toolName, message: `Running ${toolName.replace(/_/g, ' ')}...` });
             if (toolName === 'audit_channel_state') {
               functionResponseParts.push({
                 functionResponse: {
@@ -2115,6 +2127,9 @@ export async function converseWithChannelAgent(
           model: candidateModel,
         };
       } catch (err) {
+        if (params.signal?.aborted || (err as { name?: string })?.name === 'AbortError') {
+          throw Object.assign(new Error('Generation stopped by user.'), { name: 'AbortError', status: 499 });
+        }
         lastErr = err;
         const msg = err instanceof Error ? err.message : String(err);
         if (/401|403|API_KEY_INVALID|invalid api key/i.test(msg)) {
@@ -2129,6 +2144,8 @@ export async function converseWithChannelAgent(
   };
 
   const runOllamaChat = async (ollamaBaseUrl: string, ollamaModelId: string): Promise<{ text: string; model: string }> => {
+    throwIfChatAborted(params.signal);
+    params.onEvent?.({ type: 'status', message: `Thinking with ${ollamaModelId}...` });
     const historyTranscript = priorRows
       .map((m) => `${m.role === 'user' ? 'Creator' : 'Manager'}: ${m.text}`)
       .join('\n');
@@ -2148,13 +2165,17 @@ export async function converseWithChannelAgent(
       'Respond only with a valid JSON object containing reply and actions.',
       plannerPrompt,
       ollamaModelId,
+      params.signal,
     );
+    throwIfChatAborted(params.signal);
 
     const planned = Array.isArray(parsed.actions)
       ? (parsed.actions as Array<{ tool?: string; args?: Record<string, unknown> }>).slice(0, 6)
       : [];
     for (const act of planned) {
+      throwIfChatAborted(params.signal);
       if (!act?.tool || act.tool === 'audit_channel_state') continue;
+      params.onEvent?.({ type: 'step', tool: act.tool, message: `Running ${act.tool.replace(/_/g, ' ')}...` });
       const toolResult = await executeTool(act.tool, act.args || {});
       steps.push({
         step: steps.length + 1,
@@ -2179,6 +2200,7 @@ export async function converseWithChannelAgent(
       finalChatProvider = 'gemini';
       finalChatModel = res.model;
     } catch (gemErr) {
+      throwIfChatAborted(params.signal);
       if (hasChatMutated() || (gemErr as { mutatedBeforeFailure?: boolean })?.mutatedBeforeFailure) {
         throw gemErr;
       }
@@ -2198,6 +2220,7 @@ export async function converseWithChannelAgent(
       finalChatProvider = 'ollama';
       finalChatModel = res.model;
     } catch (ollamaErr) {
+      throwIfChatAborted(params.signal);
       if (hasChatMutated()) {
         throw ollamaErr;
       }
@@ -2207,6 +2230,17 @@ export async function converseWithChannelAgent(
       replyText = res.text;
       finalChatProvider = 'gemini';
       finalChatModel = res.model;
+    }
+  }
+
+  throwIfChatAborted(params.signal);
+
+  if (params.onEvent && replyText) {
+    // Emit smooth chunked text deltas so clients see progressive response updates and can stop mid-stream
+    const words = replyText.split(/(\s+)/);
+    for (let i = 0; i < words.length; i += 6) {
+      throwIfChatAborted(params.signal);
+      params.onEvent({ type: 'text_delta', delta: words.slice(i, i + 6).join('') });
     }
   }
 
@@ -2245,6 +2279,7 @@ export async function converseWithChannelAgent(
 
   let voiceAudio: { base64Audio: string; mimeType: 'audio/wav' } | null = null;
   if (params.speakReply) {
+    throwIfChatAborted(params.signal);
     voiceAudio = await synthesizeShortVoiceReply(
       replyText,
       params.ttsVoice || userSettings.tts_voice,
@@ -2327,7 +2362,7 @@ export async function runDueChannelAgents(db: Database.Database): Promise<number
         db
           .prepare(
             `SELECT COUNT(*) as c FROM content_projects cp
-             WHERE cp.channel_id = ? AND cp.owner_uid = ? AND cp.status = 'draft' AND cp.rendered_path IS NULL AND cp.approval_status != 'rejected'
+             WHERE cp.channel_id = ? AND cp.owner_uid = ? AND cp.status IN ('draft', 'ready') AND cp.rendered_path IS NULL AND cp.staged_video_url IS NULL AND cp.approval_status != 'rejected'
                AND NOT EXISTS (
                  SELECT 1 FROM publishing_jobs pj
                  WHERE pj.content_id = cp.id AND pj.job_type = 'render' AND pj.status IN ('pending', 'running')

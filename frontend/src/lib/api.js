@@ -77,3 +77,73 @@ export async function fetchAuthenticatedBlobUrl(apiPath) {
   const blob = await res.blob();
   return URL.createObjectURL(blob);
 }
+
+export async function streamApi(path, options = {}, onEvent) {
+  const headers = {
+    'Content-Type': 'application/json',
+    ...(options.headers || {}),
+  };
+  const token = await getFreshIdToken(false);
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  let res = await fetch(BASE + path, { ...options, headers });
+  if (res.status === 401 && !customSessionToken && auth.currentUser) {
+    try {
+      const refreshedToken = await getFreshIdToken(true);
+      if (refreshedToken) {
+        headers.Authorization = `Bearer ${refreshedToken}`;
+        res = await fetch(BASE + path, { ...options, headers });
+      }
+    } catch {
+      // ignore
+    }
+  }
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.detail || `Stream request failed (${res.status})`);
+  }
+
+  const reader = res.body?.getReader();
+  if (!reader) return null;
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let finalPayload = null;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let nlIdx;
+    while ((nlIdx = buffer.indexOf('\n')) !== -1) {
+      const line = buffer.slice(0, nlIdx).trim();
+      buffer = buffer.slice(nlIdx + 1);
+      if (!line) continue;
+      let parsed = null;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (parsed?.type === 'done' && parsed.payload) {
+        finalPayload = parsed.payload;
+      }
+      if (parsed?.type === 'error') {
+        throw new Error(parsed.detail || 'Stream error');
+      }
+      onEvent?.(parsed);
+    }
+  }
+  if (buffer.trim()) {
+    try {
+      const parsed = JSON.parse(buffer.trim());
+      if (parsed?.type === 'done' && parsed.payload) finalPayload = parsed.payload;
+      if (parsed?.type === 'error') throw new Error(parsed.detail || 'Stream error');
+      onEvent?.(parsed);
+    } catch (e) {
+      if (e instanceof Error && e.message && !e.message.includes('JSON')) throw e;
+    }
+  }
+  return finalPayload;
+}

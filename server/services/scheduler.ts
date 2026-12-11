@@ -7,6 +7,7 @@ import { publishToInstagramReel, publishToYouTube, createDeterministicIdempotenc
 import { buildTrainedPromptBlock, resolveEffectiveTrainingProfile } from './training.ts';
 import { runContentQualityGate } from './qualityGate.ts';
 import { reclaimExpiredWorkerLeases } from './workerQueue.ts';
+import { getChannelLocalDayStartIso, getLocalDatePartsInTimezone, parseHHMM } from './timezone.ts';
 
 let workerPaused = false;
 let workerActive = false;
@@ -30,21 +31,25 @@ export function isWithinChannelPublishWindow(channel: {
   timezone: string;
   publish_window_start: string;
   publish_window_end: string;
+  schedule_timer_time?: string;
 }, nowDate: Date = new Date()): boolean {
   try {
-    const fmt = new Intl.DateTimeFormat('en-GB', {
-      timeZone: channel.timezone || 'UTC',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    });
-    const hhmm = fmt.format(nowDate);
+    const localParts = getLocalDatePartsInTimezone(nowDate, channel.timezone || 'UTC');
+    const hhmm = localParts.hhmm;
     const start = channel.publish_window_start || '00:00';
     const end = channel.publish_window_end || '23:59';
-    if (start <= end) {
-      return hhmm >= start && hhmm <= end;
+    const withinWindow = start <= end ? hhmm >= start && hhmm <= end : hhmm >= start || hhmm <= end;
+    if (!withinWindow) return false;
+    const timer = String(channel.schedule_timer_time || '').trim();
+    if (timer && /^\d{2}:\d{2}$/.test(timer)) {
+      const target = parseHHMM(timer, 0, 0);
+      const curMin = localParts.hour * 60 + localParts.minute;
+      const targetMin = target.hours * 60 + target.minutes;
+      if (start <= end && targetMin >= parseHHMM(start, 0, 0).hours * 60 + parseHHMM(start, 0, 0).minutes && targetMin <= parseHHMM(end, 23, 59).hours * 60 + parseHHMM(end, 23, 59).minutes) {
+        return curMin >= targetMin;
+      }
     }
-    return hhmm >= start || hhmm <= end;
+    return true;
   } catch {
     return true;
   }
@@ -89,6 +94,16 @@ export function recoverInterruptedJobs(db: Database.Database): number {
     )
     .run(now);
 
+  const orphanedReadyReset = db
+    .prepare(
+      `UPDATE content_projects
+       SET status = 'draft', updated_at = ?
+       WHERE status = 'ready'
+         AND rendered_path IS NULL
+         AND staged_video_url IS NULL`,
+    )
+    .run(now);
+
   db.prepare(
     `UPDATE agent_runs SET status = 'failed', error = 'Interrupted by server restart', completed_at = ?
      WHERE status = 'running'`,
@@ -104,7 +119,7 @@ export function recoverInterruptedJobs(db: Database.Database): number {
     )
     .run(now);
 
-  return running.length + restored.changes + requeuedSchemaBugJobs.changes;
+  return running.length + restored.changes + orphanedReadyReset.changes + requeuedSchemaBugJobs.changes;
 }
 
 export async function processNextPendingJob(db: Database.Database, chainNext = true): Promise<boolean> {
@@ -159,6 +174,7 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
       timezone: string;
       publish_window_start: string;
       publish_window_end: string;
+      schedule_timer_time?: string;
       posts_per_day: number;
       automation_mode: string;
       agent_auto_approve?: number;
@@ -196,13 +212,13 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
         if (!isWithinChannelPublishWindow(ch)) {
           return { ok: false };
         }
-        const todayPrefix = now.slice(0, 10);
+        const localDayStartIso = getChannelLocalDayStartIso(ch.timezone || 'UTC');
         const countToday = (
           db
             .prepare(
-              "SELECT COUNT(*) as cnt FROM published_posts WHERE owner_uid = ? AND channel_id = ? AND published_at LIKE ?",
+              'SELECT COUNT(*) as cnt FROM published_posts WHERE owner_uid = ? AND channel_id = ? AND published_at >= ?',
             )
-            .get(cand.owner_uid, ch.id, `${todayPrefix}%`) as { cnt: number }
+            .get(cand.owner_uid, ch.id, localDayStartIso) as { cnt: number }
         ).cnt;
         if (countToday >= ch.posts_per_day) {
           return { ok: false };
@@ -368,10 +384,15 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
         const nextApproval = shouldAutoApprove ? 'approved' : 'pending_review';
         const nextAutoPublish = project.auto_publish === 1 || channel.automation_mode === 'auto' ? 1 : 0;
 
+        const chaptersJson =
+          'chapters' in generated && Array.isArray((generated as { chapters?: unknown[] }).chapters)
+            ? JSON.stringify((generated as { chapters?: unknown[] }).chapters)
+            : '[]';
+
         db.prepare(
           `UPDATE content_projects
            SET title = ?, hook = ?, script = ?, description = ?, hashtags_json = ?,
-               scenes_json = ?, claims_to_check_json = ?, source_urls_json = ?,
+               scenes_json = ?, chapters_json = ?, claims_to_check_json = ?, source_urls_json = ?,
                sourced_facts_json = ?, creative_suggestions_json = ?,
                provider_name = ?, model_id = ?, status = 'draft',
                approval_status = ?, approved_at = CASE WHEN ? = 'approved' THEN COALESCE(approved_at, ?) ELSE approved_at END,
@@ -384,6 +405,7 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
           generated.description,
           JSON.stringify(generated.hashtags),
           JSON.stringify(generated.suggested_scenes),
+          chaptersJson,
           JSON.stringify(generated.claims_to_check),
           JSON.stringify(generated.cited_source_urls),
           JSON.stringify(generated.sourced_facts),

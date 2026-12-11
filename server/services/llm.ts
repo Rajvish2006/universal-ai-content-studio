@@ -25,6 +25,28 @@ export interface DraftGenerationInput {
   } | null;
 }
 
+export const VALID_SCENE_EMOTIONS = [
+  'confident',
+  'excited',
+  'curious',
+  'serious',
+  'surprised',
+  'warm',
+  'urgent',
+] as const;
+export type SceneEmotion = (typeof VALID_SCENE_EMOTIONS)[number];
+
+export const VALID_CHARACTER_ACTIONS = [
+  'explaining',
+  'pointing_board',
+  'thinking',
+  'celebrating',
+  'warning_hand',
+  'presenting_data',
+  'thumbs_up',
+] as const;
+export type CharacterAction = (typeof VALID_CHARACTER_ACTIONS)[number];
+
 export interface SuggestedScene {
   timestamp_range: string;
   visual_cue: string;
@@ -35,6 +57,9 @@ export interface SuggestedScene {
   key_term?: string;
   term_explanation?: string;
   relevant_example?: string;
+  emotion?: SceneEmotion;
+  action?: CharacterAction;
+  voice_style?: string;
 }
 
 export interface SourcedFact {
@@ -204,6 +229,9 @@ function buildDraftPrompt(input: DraftGenerationInput): string {
     '    * "key_term": crisp 2-5 word term, rule, or concept highlighted in this scene (e.g. "Compound Interest", "30-Day Rule", "Edge Caching")',
     '    * "term_explanation": plain-English 1-sentence explanation (8-18 words, no markdown) of what that term means or why it matters',
     '    * "relevant_example": concrete relatable real-world example with specific numbers, everyday scenario, or before/after contrast (8-20 words, no markdown)',
+    '    * "emotion": vocal & facial mood for this scene — one of: "confident", "excited", "curious", "serious", "surprised", "warm", "urgent"',
+    '    * "action": dynamic presenter pose — one of: "explaining", "pointing_board", "thinking", "celebrating", "warning_hand", "presenting_data", "thumbs_up"',
+    '    * "voice_style": short TTS vocal delivery direction matching the scene emotion (e.g. "Enthusiastic high-energy hook", "Calm analytical documentary pace", "Urgent warning tone")',
     '- "sourced_facts": ONLY facts directly grounded in the provided source material with its exact source_url (empty array if no source material).',
     '- "creative_suggestions": Provide 3 to 5 specific visual, pacing, caption emphasis, or retention suggestions tailored to this exact topic.',
     '- "claims_to_check": List concrete stats, dates, figures, or factual claims the creator should verify before uploading.',
@@ -295,6 +323,48 @@ function isExplanatoryConceptScene(narrationLine: string, visualCue: string): bo
   );
 }
 
+function inferSceneEmotionAndAction(
+  narrationLine: string,
+  visualCue: string,
+  idx: number,
+  totalScenes: number,
+): { emotion: SceneEmotion; action: CharacterAction; voice_style: string } {
+  const combined = `${narrationLine} ${visualCue}`.toLowerCase();
+  if (/\b(mistake|avoid|warning|never|danger|risk|stop|alert|costly|lose|trap)\b/.test(combined)) {
+    return { emotion: 'urgent', action: 'warning_hand', voice_style: 'Alert, urgent warning delivery' };
+  }
+  if (/\b(why|how|question|wonder|secret|curious|what if)\b|\?/.test(combined)) {
+    return { emotion: 'curious', action: 'thinking', voice_style: 'Inquisitive, thoughtful storytelling tone' };
+  }
+  if (/\b(shocking|unbelievable|surprise|wow|actually|truth is|crazy|dramatic)\b/.test(combined)) {
+    return { emotion: 'surprised', action: 'pointing_board', voice_style: 'Expressive, surprised revelation' };
+  }
+  if (idx === 0 || /\b(win|breakthrough|amazing|fast|skyrocket|boost|grow)\b/.test(combined)) {
+    return { emotion: 'excited', action: idx === 0 ? 'pointing_board' : 'celebrating', voice_style: 'Energetic, engaging opening pace' };
+  }
+  if (idx === totalScenes - 1 || /\b(subscribe|follow|comment|share|try this|thank|summary|recap)\b/.test(combined)) {
+    return { emotion: 'warm', action: 'thumbs_up', voice_style: 'Warm, encouraging closing tone' };
+  }
+  if (/\b(percent|number|data|stat|step \d|formula|rule|chart|compare)\b|%|\$\d+/.test(combined)) {
+    return { emotion: 'serious', action: 'presenting_data', voice_style: 'Clear, authoritative analytical delivery' };
+  }
+  return {
+    emotion: idx % 2 === 0 ? 'confident' : 'warm',
+    action: idx % 2 === 0 ? 'explaining' : 'pointing_board',
+    voice_style: 'Clear, expressive conversational presenter',
+  };
+}
+
+function normalizeSceneEmotion(raw: unknown, fallback: SceneEmotion): SceneEmotion {
+  const clean = String(raw || '').trim().toLowerCase() as SceneEmotion;
+  return VALID_SCENE_EMOTIONS.includes(clean) ? clean : fallback;
+}
+
+function normalizeCharacterAction(raw: unknown, fallback: CharacterAction): CharacterAction {
+  const clean = String(raw || '').trim().toLowerCase() as CharacterAction;
+  return VALID_CHARACTER_ACTIONS.includes(clean) ? clean : fallback;
+}
+
 export function validateStructuredDraftPayload(
   raw: unknown,
   provider: 'gemini' | 'ollama',
@@ -302,6 +372,7 @@ export function validateStructuredDraftPayload(
   allowedSourceUrl?: string,
   targetDurationSeconds = 35,
   topicContext = '',
+  formatMode: 'shorts' | 'long_form' | 'storyteller' = targetDurationSeconds > 180 ? 'long_form' : 'shorts',
 ): StructuredDraftOutput {
   if (!raw || typeof raw !== 'object') {
     throw new ProviderError('Model returned malformed non-object JSON output.', 502, 'MALFORMED_OUTPUT', true);
@@ -321,7 +392,10 @@ export function validateStructuredDraftPayload(
     );
   }
 
-  const durationSec = Math.min(180, Math.max(10, Number(targetDurationSeconds) || 35));
+  const isExtendedFormat = formatMode === 'long_form' || formatMode === 'storyteller' || targetDurationSeconds > 180;
+  const maxDur = isExtendedFormat ? 2400 : 180;
+  const maxScenes = isExtendedFormat ? 24 : 12;
+  const durationSec = Math.min(maxDur, Math.max(10, Number(targetDurationSeconds) || (isExtendedFormat ? 480 : 35)));
   const anchorTopic = (topicContext || title).trim();
 
   const hashtags = Array.isArray(obj.hashtags)
@@ -331,52 +405,65 @@ export function validateStructuredDraftPayload(
         .map((x) => (x.startsWith('#') ? x.trim() : `#${x.trim()}`))
     : [];
 
-  let suggested_scenes: SuggestedScene[] = Array.isArray(obj.suggested_scenes)
+  const rawSceneObjs = Array.isArray(obj.suggested_scenes)
     ? obj.suggested_scenes
         .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
-        .slice(0, 12)
-        .map((s) => {
-          const visual_cue = stripMarkdownAndStageFormatting(String(s.visual_cue || '')).slice(0, 300);
-          const narration_line = stripMarkdownAndStageFormatting(String(s.narration_line || '')).slice(0, 500);
-          const rawQuery = typeof s.image_search_query === 'string' ? s.image_search_query.trim().slice(0, 120) : undefined;
-          const rawMode = String(s.visual_mode || '').trim().toLowerCase();
-          const key_term =
-            typeof s.key_term === 'string' && s.key_term.trim()
-              ? stripMarkdownAndStageFormatting(s.key_term).slice(0, 60)
-              : undefined;
-          const term_explanation =
-            typeof s.term_explanation === 'string' && s.term_explanation.trim()
-              ? stripMarkdownAndStageFormatting(s.term_explanation).slice(0, 180)
-              : undefined;
-          const relevant_example =
-            typeof s.relevant_example === 'string' && s.relevant_example.trim()
-              ? stripMarkdownAndStageFormatting(s.relevant_example).slice(0, 200)
-              : undefined;
-          const visual_mode: 'photo' | 'character' | undefined =
-            rawMode === 'character'
-              ? 'character'
-              : rawMode === 'photo'
-                ? 'photo'
-                : key_term || relevant_example || isExplanatoryConceptScene(narration_line, visual_cue)
-                  ? 'character'
-                  : undefined;
-          return {
-            timestamp_range: String(s.timestamp_range || '').slice(0, 40),
-            visual_cue,
-            narration_line,
-            image_search_query: sanitizeSceneSearchQuery(rawQuery, visual_cue, narration_line, anchorTopic),
-            visual_motif: typeof s.visual_motif === 'string' ? s.visual_motif.trim().slice(0, 60) : undefined,
-            visual_mode,
-            key_term,
-            term_explanation,
-            relevant_example,
-          };
-        })
+        .slice(0, maxScenes)
     : [];
+
+  let suggested_scenes: SuggestedScene[] = rawSceneObjs.map((s, idx) => {
+    const visual_cue = stripMarkdownAndStageFormatting(String(s.visual_cue || '')).slice(0, 320);
+    const narration_line = stripMarkdownAndStageFormatting(String(s.narration_line || '')).slice(0, 1200);
+    const rawQuery = typeof s.image_search_query === 'string' ? s.image_search_query.trim().slice(0, 120) : undefined;
+    const rawMode = String(s.visual_mode || '').trim().toLowerCase();
+    const key_term =
+      typeof s.key_term === 'string' && s.key_term.trim()
+        ? stripMarkdownAndStageFormatting(s.key_term).slice(0, 60)
+        : undefined;
+    const term_explanation =
+      typeof s.term_explanation === 'string' && s.term_explanation.trim()
+        ? stripMarkdownAndStageFormatting(s.term_explanation).slice(0, 180)
+        : undefined;
+    const relevant_example =
+      typeof s.relevant_example === 'string' && s.relevant_example.trim()
+        ? stripMarkdownAndStageFormatting(s.relevant_example).slice(0, 200)
+        : undefined;
+    const visual_mode: 'photo' | 'character' | undefined =
+      rawMode === 'character'
+        ? 'character'
+        : rawMode === 'photo'
+          ? 'photo'
+          : key_term || relevant_example || isExplanatoryConceptScene(narration_line, visual_cue)
+            ? 'character'
+            : undefined;
+    const inferredMood = inferSceneEmotionAndAction(narration_line, visual_cue, idx, Math.max(1, rawSceneObjs.length));
+    const emotion = normalizeSceneEmotion(s.emotion, inferredMood.emotion);
+    const action = normalizeCharacterAction(s.action, inferredMood.action);
+    const voice_style =
+      typeof s.voice_style === 'string' && s.voice_style.trim()
+        ? stripMarkdownAndStageFormatting(s.voice_style).slice(0, 80)
+        : inferredMood.voice_style;
+    return {
+      timestamp_range: String(s.timestamp_range || '').slice(0, 40),
+      visual_cue,
+      narration_line,
+      image_search_query: sanitizeSceneSearchQuery(rawQuery, visual_cue, narration_line, anchorTopic),
+      visual_motif: typeof s.visual_motif === 'string' ? s.visual_motif.trim().slice(0, 60) : undefined,
+      visual_mode,
+      key_term,
+      term_explanation,
+      relevant_example,
+      emotion,
+      action,
+      voice_style,
+    };
+  });
 
   // Synthesize sequential scenes if model omitted suggested_scenes completely
   if (suggested_scenes.length === 0 && script) {
-    const defaultCount = Math.min(6, Math.max(4, Math.round(durationSec / 8)));
+    const defaultCount = isExtendedFormat
+      ? Math.min(18, Math.max(8, Math.round(durationSec / 45)))
+      : Math.min(6, Math.max(4, Math.round(durationSec / 8)));
     const lines = splitScriptIntoSceneLines([hook, script].filter(Boolean).join(' '), defaultCount).filter(Boolean);
     suggested_scenes = lines.map((line, idx) => {
       const startSec = Math.round((idx * durationSec) / lines.length);
@@ -386,14 +473,18 @@ export function validateStructuredDraftPayload(
           ? `Close-up photo introducing ${anchorTopic.slice(0, 60)}`
           : `Character breaking down ${anchorTopic.slice(0, 45)} with a practical example`;
       const isConcept = idx === lines.length - 1 || isExplanatoryConceptScene(line, cue);
+      const mood = inferSceneEmotionAndAction(line, cue, idx, lines.length);
       return {
         timestamp_range: `${startSec}-${endSec}s`,
         visual_cue: cue,
-        narration_line: line.slice(0, 500),
+        narration_line: line.slice(0, 1200),
         image_search_query: sanitizeSceneSearchQuery(undefined, cue, line, anchorTopic),
         visual_mode: isConcept ? 'character' : 'photo',
         key_term: anchorTopic.slice(0, 48),
         term_explanation: line.slice(0, 150),
+        emotion: mood.emotion,
+        action: mood.action,
+        voice_style: mood.voice_style,
       };
     });
   }
@@ -471,7 +562,7 @@ export function validateStructuredDraftPayload(
   return {
     title: title.slice(0, 200),
     hook: hook.slice(0, 500),
-    script: script.slice(0, 8000),
+    script: script.slice(0, 36000),
     description: description.slice(0, 4000),
     hashtags,
     suggested_scenes,
@@ -566,6 +657,9 @@ export class GeminiProvider implements LLMProvider {
     promptText: string,
     input: DraftGenerationInput,
   ): Promise<StructuredDraftOutput> {
+    const isLongFormat =
+      input.formatMode === 'long_form' || input.formatMode === 'storyteller' || (Number(input.durationSeconds) || 0) > 180;
+    const requestTimeoutMs = isLongFormat ? 95000 : 45000;
     const maxAttempts = 2;
     let lastError: ProviderError | null = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -576,7 +670,7 @@ export class GeminiProvider implements LLMProvider {
             contents: promptText,
             config: {
               systemInstruction:
-                'You are an expert short-form video writer, researcher, and visual director. Stay strictly faithful to the requested topic, write clean plain-spoken scripts without markdown symbols or stage brackets, include concrete real-world examples and clear term explanations, and only mark visual_mode="photo" when a real photograph fits naturally (use visual_mode="character" with key_term, term_explanation, and relevant_example for concept/rule/example explanations). Output strict JSON only.',
+                'You are an expert video writer, researcher, and visual director. Stay strictly faithful to the requested topic, write clean plain-spoken scripts without markdown symbols or stage brackets, include concrete real-world examples and clear term explanations, assign per-scene emotion/action/voice_style for character animation & vocal delivery, and only mark visual_mode="photo" when a real photograph fits naturally (use visual_mode="character" with key_term, term_explanation, and relevant_example for concept/rule/example explanations). Output strict JSON only.',
               responseMimeType: 'application/json',
               responseSchema: {
                 type: Type.OBJECT,
@@ -600,6 +694,9 @@ export class GeminiProvider implements LLMProvider {
                         key_term: { type: Type.STRING },
                         term_explanation: { type: Type.STRING },
                         relevant_example: { type: Type.STRING },
+                        emotion: { type: Type.STRING },
+                        action: { type: Type.STRING },
+                        voice_style: { type: Type.STRING },
                       },
                       required: ['timestamp_range', 'visual_cue', 'narration_line', 'image_search_query'],
                     },
@@ -634,7 +731,7 @@ export class GeminiProvider implements LLMProvider {
               },
             },
           }),
-          35000,
+          requestTimeoutMs,
           `Gemini request timed out using model "${targetModel}".`,
         );
 
@@ -655,6 +752,7 @@ export class GeminiProvider implements LLMProvider {
           input.sourceMaterial?.url,
           input.durationSeconds,
           input.topic,
+          input.formatMode,
         );
       } catch (err) {
         const classified = err instanceof ProviderError ? err : this.classifyGeminiError(err, targetModel);
@@ -731,22 +829,27 @@ export class GeminiProvider implements LLMProvider {
       throw lastError || new ProviderError('Gemini draft generation failed across available models.', 502, 'PROVIDER_ERROR', false);
     }
 
-    const durationSec = Math.min(180, Math.max(10, Number(input.durationSeconds) || 35));
-    const targetWords = Math.max(70, Math.round(durationSec * 2.6));
+    const isLongFormat =
+      input.formatMode === 'long_form' || input.formatMode === 'storyteller' || (Number(input.durationSeconds) || 0) > 180;
+    const maxAllowed = isLongFormat ? 2400 : 180;
+    const durationSec = Math.min(maxAllowed, Math.max(10, Number(input.durationSeconds) || (isLongFormat ? 420 : 35)));
+    const targetWords = Math.min(3800, Math.max(70, Math.round(durationSec * 2.3)));
     const currentWords = countWords(baseDraft.script);
+    const minScenesRequired = isLongFormat ? Math.min(10, Math.max(6, Math.round(durationSec / 60))) : 4;
+    const targetScenesCount = isLongFormat ? Math.min(18, Math.max(8, Math.round(durationSec / 40))) : Math.min(7, Math.max(4, Math.round(durationSec / 7)));
     const needsExpansion =
-      currentWords < Math.max(55, Math.round(targetWords * 0.72)) ||
-      baseDraft.suggested_scenes.length < 4 ||
+      currentWords < Math.max(55, Math.round(targetWords * 0.65)) ||
+      baseDraft.suggested_scenes.length < minScenesRequired ||
       baseDraft.description.length < 120 ||
       baseDraft.hashtags.length < 4;
 
     if (needsExpansion) {
       try {
         const expandPrompt = [
-          `Expand and enrich this short-form video JSON draft so it stays strictly on topic ("${input.topic}") and is full-length for a ${durationSec}-second video (~${targetWords} spoken words).`,
+          `Expand and enrich this ${isLongFormat ? 'long-form' : 'short-form'} video JSON draft so it stays strictly on topic ("${input.topic}") and is full-length for a ${durationSec}-second video (~${targetWords} spoken words).`,
           'Rules:',
-          `- Expand "script" to ${Math.round(targetWords * 0.85)}-${Math.round(targetWords * 1.25)} natural spoken words covering: strong hook, why it matters, 3 specific concrete facts/examples/steps about "${input.topic}", and clear CTA.`,
-          `- Provide ${Math.min(7, Math.max(4, Math.round(durationSec / 7)))} sequential "suggested_scenes" spanning 0-${durationSec}s (e.g. 0-7s, 7-14s, ...), with full spoken sentences in "narration_line" (14-28 words each), specific real-world "visual_cue", and concrete 2-4 word English "image_search_query" photo terms.`,
+          `- Expand "script" to ${Math.round(targetWords * 0.8)}-${Math.round(targetWords * 1.2)} natural spoken words covering: strong hook, why it matters, deep structured facts/examples/steps about "${input.topic}", and clear CTA.`,
+          `- Provide ${targetScenesCount} sequential "suggested_scenes" spanning 0-${durationSec}s, with full spoken sentences in "narration_line", per-scene "emotion", "action", "voice_style", specific real-world "visual_cue", and concrete 2-4 word English "image_search_query" photo terms.`,
           '- Write a detailed 3-4 sentence "description" (>= 160 characters), 5-8 relevant "hashtags", 3-5 practical "creative_suggestions", and concrete "claims_to_check".',
           `Preserve exact source URLs only: ${JSON.stringify(baseDraft.cited_source_urls)}`,
           '',
@@ -1103,14 +1206,21 @@ export class OllamaProvider implements LLMProvider {
     baseUrl: string,
     endpoint: '/api/generate' | '/api/chat',
     body: Record<string, unknown>,
+    options?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<{ ok: boolean; status: number; errorDetail: string; text: string }> {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 120000);
+    const timeoutMs = Math.max(15000, Math.min(300000, Number(options?.timeoutMs) || 180000));
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    const onExternalAbort = () => ctrl.abort();
+    if (options?.signal) {
+      if (options.signal.aborted) ctrl.abort();
+      else options.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
     const payload = {
       ...body,
       options: {
         temperature: 0.7,
-        num_predict: 2200,
+        num_predict: 4096,
         ...((body.options as Record<string, unknown> | undefined) || {}),
       },
     };
@@ -1142,6 +1252,9 @@ export class OllamaProvider implements LLMProvider {
       return { ok: true, status: res.status, errorDetail: '', text: String(content) };
     } finally {
       clearTimeout(timer);
+      if (options?.signal) {
+        options.signal.removeEventListener('abort', onExternalAbort);
+      }
     }
   }
 
@@ -1149,29 +1262,40 @@ export class OllamaProvider implements LLMProvider {
     systemText: string,
     promptText: string,
     modelOverride?: string,
+    signal?: AbortSignal,
   ): Promise<{ data: Record<string, unknown>; model: string }> {
     const baseUrl = this.getValidatedBaseUrl();
     const requestedModel = (modelOverride || this.defaultModel || 'llama3.2').trim();
     const modelId = await this.resolveAvailableModel(baseUrl, requestedModel);
 
-    let attempt = await this.callOllamaCompletion(baseUrl, '/api/chat', {
-      model: modelId,
-      messages: [
-        { role: 'system', content: systemText },
-        { role: 'user', content: promptText },
-      ],
-      format: 'json',
-      stream: false,
-    });
-    if (!attempt.ok && [400, 404, 422].includes(attempt.status)) {
-      attempt = await this.callOllamaCompletion(baseUrl, '/api/chat', {
+    let attempt = await this.callOllamaCompletion(
+      baseUrl,
+      '/api/chat',
+      {
         model: modelId,
         messages: [
           { role: 'system', content: systemText },
           { role: 'user', content: promptText },
         ],
+        format: 'json',
         stream: false,
-      });
+      },
+      { timeoutMs: 180000, signal },
+    );
+    if (!attempt.ok && [400, 404, 422].includes(attempt.status)) {
+      attempt = await this.callOllamaCompletion(
+        baseUrl,
+        '/api/chat',
+        {
+          model: modelId,
+          messages: [
+            { role: 'system', content: systemText },
+            { role: 'user', content: promptText },
+          ],
+          stream: false,
+        },
+        { timeoutMs: 180000, signal },
+      );
     }
     if (!attempt.ok) {
       throw formatOllamaHttpError(attempt.status, attempt.errorDetail, baseUrl);
@@ -1269,25 +1393,31 @@ export class OllamaProvider implements LLMProvider {
         input.sourceMaterial?.url,
         input.durationSeconds,
         input.topic,
+        input.formatMode,
       );
 
       // If a local model returned a thin script or too few scenes/details, run one quick enrichment pass
-      const durationSec = Math.min(180, Math.max(10, Number(input.durationSeconds) || 35));
-      const targetWords = Math.max(70, Math.round(durationSec * 2.6));
+      const isLongFormat =
+        input.formatMode === 'long_form' || input.formatMode === 'storyteller' || (Number(input.durationSeconds) || 0) > 180;
+      const maxAllowed = isLongFormat ? 2400 : 180;
+      const durationSec = Math.min(maxAllowed, Math.max(10, Number(input.durationSeconds) || (isLongFormat ? 420 : 35)));
+      const targetWords = Math.min(3600, Math.max(70, Math.round(durationSec * 2.3)));
       const currentWords = countWords(baseDraft.script);
+      const minScenesRequired = isLongFormat ? Math.min(10, Math.max(6, Math.round(durationSec / 60))) : 4;
+      const targetScenesCount = isLongFormat ? Math.min(18, Math.max(8, Math.round(durationSec / 40))) : Math.min(7, Math.max(4, Math.round(durationSec / 7)));
       const needsExpansion =
-        currentWords < Math.max(55, Math.round(targetWords * 0.72)) ||
-        baseDraft.suggested_scenes.length < 4 ||
+        currentWords < Math.max(55, Math.round(targetWords * 0.65)) ||
+        baseDraft.suggested_scenes.length < minScenesRequired ||
         baseDraft.description.length < 120 ||
         baseDraft.hashtags.length < 4;
 
       if (needsExpansion) {
         try {
           const expandPrompt = [
-            `Expand and enrich this short-form video JSON draft so it stays strictly on topic ("${input.topic}") and is full-length for a ${durationSec}-second video (~${targetWords} spoken words).`,
+            `Expand and enrich this ${isLongFormat ? 'long-form' : 'short-form'} video JSON draft so it stays strictly on topic ("${input.topic}") and is full-length for a ${durationSec}-second video (~${targetWords} spoken words).`,
             'Rules:',
-            `- Expand "script" to ${Math.round(targetWords * 0.85)}-${Math.round(targetWords * 1.25)} natural spoken words covering: strong hook, context, 3 concrete facts/examples/steps about "${input.topic}", and clear CTA.`,
-            `- Provide ${Math.min(7, Math.max(4, Math.round(durationSec / 7)))} sequential "suggested_scenes" spanning 0-${durationSec}s (e.g. 0-7s, 7-14s, ...), with full spoken sentences in "narration_line" (14-28 words each, NOT short headings) and concrete 2-4 word English "image_search_query" photo terms.`,
+            `- Expand "script" to ${Math.round(targetWords * 0.8)}-${Math.round(targetWords * 1.2)} natural spoken words covering: strong hook, context, deep concrete facts/examples/steps about "${input.topic}", and clear CTA.`,
+            `- Provide ${targetScenesCount} sequential "suggested_scenes" spanning 0-${durationSec}s with full spoken sentences in "narration_line", per-scene "emotion", "action", "voice_style", and concrete 2-4 word English "image_search_query" photo terms.`,
             '- Write a detailed 3-4 sentence "description" (>= 160 characters), 5-8 "hashtags", 3-5 practical "creative_suggestions", and concrete "claims_to_check".',
             `Preserve exact source URLs only: ${JSON.stringify(baseDraft.cited_source_urls)}`,
             '',
@@ -1304,6 +1434,7 @@ export class OllamaProvider implements LLMProvider {
               input.sourceMaterial?.url,
               input.durationSeconds,
               input.topic,
+              input.formatMode,
             );
             return {
               ...enriched,
@@ -1429,10 +1560,10 @@ export function scoreScriptCandidate(
   },
 ): ScriptScoreResult {
   const reasons: string[] = [];
-  const durationSec = Math.min(180, Math.max(10, Number(context.durationSeconds) || 35));
-  const targetWords = Math.max(60, Math.round(durationSec * 2.5));
-  const minWords = Math.max(40, Math.round(targetWords * 0.7));
-  const maxWords = Math.round(targetWords * 1.45);
+  const durationSec = Math.min(2400, Math.max(10, Number(context.durationSeconds) || 35));
+  const targetWords = Math.min(3800, Math.max(60, Math.round(durationSec * 2.3)));
+  const minWords = Math.max(40, Math.round(targetWords * 0.65));
+  const maxWords = Math.round(targetWords * 1.5);
 
   const planText = `${context.topic} ${context.niche || ''} ${context.contentKind || ''} ${context.contentBrief || ''}`.toLowerCase();
   const planKeywords = Array.from(
@@ -1629,10 +1760,13 @@ export async function routeAiJsonTask(params: {
   ollamaModel?: string;
   allowCloudFallback?: boolean;
   freeTierOnly?: boolean;
+  timeoutMs?: number;
+  signal?: AbortSignal;
 }): Promise<RoutedAiJsonResult> {
   const preferGemini = GEMINI_PREFERRED_TASKS.has(params.taskKind);
   const primary: 'gemini' | 'ollama' = preferGemini ? 'gemini' : 'ollama';
   const secondary: 'gemini' | 'ollama' = primary === 'gemini' ? 'ollama' : 'gemini';
+  const effectiveTimeoutMs = Math.max(15000, Math.min(240000, Number(params.timeoutMs) || 120000));
 
   const runOnGemini = async (): Promise<RoutedAiJsonResult> => {
     if (!config.geminiApiKey) {
@@ -1648,13 +1782,23 @@ export async function routeAiJsonTask(params: {
     );
     let lastErr: unknown = null;
     for (const modelId of chain) {
+      if (params.signal?.aborted) {
+        throw Object.assign(new Error('Generation stopped by user.'), { name: 'AbortError', status: 499 });
+      }
       const started = Date.now();
       try {
-        const res = await ai.models.generateContent({
-          model: modelId,
-          contents: `${params.systemText}\n\n${params.promptText}\n\nReturn ONLY a valid JSON object.`,
-          config: { responseMimeType: 'application/json' },
-        });
+        const res = await withTimeout(
+          ai.models.generateContent({
+            model: modelId,
+            contents: `${params.systemText}\n\n${params.promptText}\n\nReturn ONLY a valid JSON object.`,
+            config: {
+              responseMimeType: 'application/json',
+              ...(params.signal ? { abortSignal: params.signal } : {}),
+            },
+          }),
+          effectiveTimeoutMs,
+          `Gemini task timed out using model "${modelId}".`,
+        );
         const parsed = extractJsonFromModelText(res.text || '');
         if (!parsed || typeof parsed !== 'object') {
           throw new ProviderError('Gemini returned non-object JSON.', 502, 'MALFORMED_OUTPUT', true);
@@ -1666,6 +1810,9 @@ export async function routeAiJsonTask(params: {
           latencyMs: Math.max(1, Date.now() - started),
         };
       } catch (err) {
+        if (params.signal?.aborted || (err as { name?: string })?.name === 'AbortError') {
+          throw err;
+        }
         lastErr = err;
       }
     }
@@ -1677,7 +1824,7 @@ export async function routeAiJsonTask(params: {
     const model = (params.ollamaModel || config.ollamaModel || 'qwen3:8b').trim();
     const provider = new OllamaProvider(url, model);
     const started = Date.now();
-    const res = await provider.generateJson(params.systemText, params.promptText, model);
+    const res = await provider.generateJson(params.systemText, params.promptText, model, params.signal);
     return {
       data: res.data,
       provider: 'ollama',
@@ -1689,6 +1836,9 @@ export async function routeAiJsonTask(params: {
   try {
     return primary === 'gemini' ? await runOnGemini() : await runOnOllama();
   } catch (primaryErr) {
+    if (params.signal?.aborted || (primaryErr as { name?: string })?.name === 'AbortError') {
+      throw primaryErr;
+    }
     if (secondary === 'gemini' && params.allowCloudFallback === false) {
       throw primaryErr;
     }
@@ -1741,6 +1891,7 @@ export async function generateLongFormVideoDraft(params: {
     params.input.sourceMaterial?.url,
     durationSec,
     params.input.topic,
+    'long_form',
   );
   const rawChapters = Array.isArray(routed.data.chapters) ? routed.data.chapters : [];
   const chapters: LongFormChapter[] =

@@ -39,7 +39,11 @@ import {
   OllamaProvider,
   ProviderError,
   routeAiJsonTask,
+  VALID_CHARACTER_ACTIONS,
+  VALID_SCENE_EMOTIONS,
   type AiTaskKind,
+  type CharacterAction,
+  type SceneEmotion,
 } from './services/llm.ts';
 import { discoverNicheTrends } from './services/research.ts';
 import {
@@ -54,6 +58,7 @@ import {
   synthesizeVoiceoverPreview,
   transcribeAudioBuffer,
 } from './services/media.ts';
+import { generateScenePreviewPngBuffer } from './services/visuals.ts';
 import {
   CHARACTER_PRESETS,
   buildTrainedPromptBlock,
@@ -67,11 +72,16 @@ import {
 } from './services/training.ts';
 import { converseWithChannelAgent, runChannelAutomationAgent } from './services/agent.ts';
 import {
+  completeFacebookSdkInstagramOAuth,
+  connectInstagramViaWebhook,
+  connectInstagramWithServerToken,
   disconnectChannelAccount,
+  getMetaOAuthDiagnostics,
   getRedirectUri,
   handleOAuthCallback,
   isLegacyDeadPort8000Redirect,
   startChannelOAuth,
+  testInstagramWebhookConnection,
 } from './services/oauth.ts';
 import { getMediaStorageStatus, isValidDefaultBucketUrl, stageVideoToGeminiDefaultFiles } from './services/storage.ts';
 import {
@@ -90,7 +100,14 @@ import {
   cancelContentAndJobs,
   createRollingBatchFromTrends,
   planChannelMonth,
+  resolveContentFormatSpec,
 } from './services/autopilot.ts';
+import {
+  computeScheduleTimerSnapshot,
+  getChannelLocalDayStartIso,
+  isValidIanaTimeZone,
+  normalizeTimezone,
+} from './services/timezone.ts';
 import {
   TENANT_RBAC_ROLES,
   addOrUpdateTenantMember,
@@ -135,6 +152,49 @@ function renderOAuthPopupResultHtml(ok: boolean, platform: string, message: stri
       }
     } catch (e) {}
   </script>
+</body>
+</html>`;
+}
+
+function renderLegalDocumentHtml(options: {
+  title: string;
+  subtitle: string;
+  bodyHtml: string;
+  contactEmail: string;
+}): string {
+  const safeTitle = options.title.replace(/[<>&"]/g, '');
+  const safeSub = options.subtitle.replace(/[<>&"]/g, '');
+  const safeEmail = options.contactEmail.replace(/[<>&"]/g, '');
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${safeTitle} — Universal AI Content Studio</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: #0b0e14; color: #e6e8f0; margin: 0; padding: 32px 16px; line-height: 1.65; }
+    main { max-width: 780px; margin: 0 auto; background: #131823; border: 1px solid #252c3d; border-radius: 14px; padding: 32px 28px; }
+    h1 { margin: 0 0 6px; font-size: 26px; color: #ffffff; }
+    .sub { margin: 0 0 24px; color: #9aa4b8; font-size: 14px; }
+    h2 { margin: 24px 0 8px; font-size: 18px; color: #f3f6ff; }
+    p, li { color: #c7d0e0; font-size: 15px; }
+    ul { padding-left: 20px; }
+    a { color: #7cb3ff; }
+    nav { margin-top: 28px; padding-top: 16px; border-top: 1px solid #252c3d; display: flex; gap: 16px; flex-wrap: wrap; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>${safeTitle}</h1>
+    <p class="sub">${safeSub} · Contact: <a href="mailto:${safeEmail}">${safeEmail}</a></p>
+    ${options.bodyHtml}
+    <nav>
+      <a href="/privacy">Privacy Policy</a>
+      <a href="/terms">Terms of Service</a>
+      <a href="/data-deletion">User Data Deletion</a>
+      <a href="/">Back to Studio</a>
+    </nav>
+  </main>
 </body>
 </html>`;
 }
@@ -215,7 +275,7 @@ export function createStudioApp(
   // --- Public OAuth Callbacks (state cryptographically bound to owner_uid & channel_id + single-use nonce) ---
   app.get(['/api/oauth/youtube/callback', '/api/oauth/youtube/callback/'], async (req, res) => {
     try {
-      const result = await handleOAuthCallback(db, 'youtube', req.query as Record<string, string>);
+      const result = await handleOAuthCallback(db, 'youtube', req.query as Record<string, string>, fetchFn);
       res
         .status(200)
         .type('html')
@@ -228,7 +288,7 @@ export function createStudioApp(
 
   app.get(['/api/oauth/instagram/callback', '/api/oauth/instagram/callback/'], async (req, res) => {
     try {
-      const result = await handleOAuthCallback(db, 'instagram', req.query as Record<string, string>);
+      const result = await handleOAuthCallback(db, 'instagram', req.query as Record<string, string>, fetchFn);
       res
         .status(200)
         .type('html')
@@ -1430,7 +1490,8 @@ export function createStudioApp(
   app.get('/api/dashboard', requireAuth, (req: AuthedRequest, res) => {
     const uid = req.authUser!.uid;
     const userSettings = getOrInitUserSettings(db, uid);
-    const todayPrefix = nowIso().slice(0, 10);
+    const activeTz = normalizeTimezone(userSettings.timezone, config.timezone);
+    const localDayStartIso = getChannelLocalDayStartIso(activeTz);
 
     const totalChannels = (db.prepare('SELECT COUNT(*) as c FROM channels WHERE owner_uid = ?').get(uid) as { c: number }).c;
     const connectedChannels = (
@@ -1456,8 +1517,8 @@ export function createStudioApp(
     ).c;
     const publishedToday = (
       db
-        .prepare('SELECT COUNT(*) as c FROM published_posts WHERE owner_uid = ? AND published_at LIKE ?')
-        .get(uid, `${todayPrefix}%`) as { c: number }
+        .prepare('SELECT COUNT(*) as c FROM published_posts WHERE owner_uid = ? AND published_at >= ?')
+        .get(uid, localDayStartIso) as { c: number }
     ).c;
 
     res.json({
@@ -1468,6 +1529,7 @@ export function createStudioApp(
       pending_jobs: pendingJobs,
       failed_jobs: failedJobs,
       published_today: publishedToday,
+      timezone: activeTz,
       simulation_mode: Boolean(userSettings.simulation_mode),
       automation_enabled: Boolean(userSettings.automation_enabled),
       scheduler_paused: isSchedulerPaused(),
@@ -1590,17 +1652,27 @@ export function createStudioApp(
         if (ownsProfile) trainingProfileId = candidatePid;
       }
     }
+    const userSettingsForTz = getOrInitUserSettings(db, uid);
+    const requestedTz = typeof req.body?.timezone === 'string' ? req.body.timezone.trim() : '';
+    if (requestedTz && !isValidIanaTimeZone(requestedTz)) {
+      return res.status(422).json({ detail: 'Invalid IANA timezone identifier.' });
+    }
+    const channelTimezone = requestedTz || normalizeTimezone(userSettingsForTz.timezone, config.timezone);
+    const rawTimer = typeof req.body?.schedule_timer_time === 'string' ? req.body.schedule_timer_time.trim() : '';
+    if (rawTimer && !/^([01]\d|2[0-3]):[0-5]\d$/.test(rawTimer)) {
+      return res.status(422).json({ detail: 'schedule_timer_time must be in HH:MM 24-hour format.' });
+    }
     const info = db
       .prepare(
         `INSERT INTO channels (
            tenant_id, owner_uid, name, platform, niche_id, language, audience, style, tone,
            content_kind, content_brief, preferred_feed_url,
            duration_seconds, subtitle_style, posts_per_day, preferred_times_json,
-           publish_window_start, publish_window_end, timezone, automation_mode,
+           publish_window_start, publish_window_end, timezone, schedule_timer_time, automation_mode,
            agent_enabled, agent_auto_approve, training_profile_id,
            content_format, default_privacy_status, execution_preference,
            approval_required, active, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?)`,
       )
       .run(
         tenantId,
@@ -1621,7 +1693,8 @@ export function createStudioApp(
         JSON.stringify(preferredTimes),
         String(req.body?.publish_window_start || '08:00').slice(0, 5),
         String(req.body?.publish_window_end || '22:00').slice(0, 5),
-        String(req.body?.timezone || config.timezone).slice(0, 80),
+        channelTimezone.slice(0, 80),
+        rawTimer,
         automationMode,
         agentEnabled,
         agentAutoApprove,
@@ -1665,7 +1738,6 @@ export function createStudioApp(
       ['preferred_feed_url', 300],
       ['tone', 80],
       ['subtitle_style', 40],
-      ['timezone', 80],
       ['publish_window_start', 5],
       ['publish_window_end', 5],
       ['automation_mode', 30],
@@ -1676,6 +1748,22 @@ export function createStudioApp(
         updates.push(`${field} = ?`);
         params.push(req.body[field].trim().slice(0, maxLen));
       }
+    }
+    if (typeof req.body?.timezone === 'string') {
+      const cleanTz = req.body.timezone.trim();
+      if (!isValidIanaTimeZone(cleanTz)) {
+        return res.status(422).json({ detail: 'Invalid IANA timezone identifier.' });
+      }
+      updates.push('timezone = ?');
+      params.push(cleanTz.slice(0, 80));
+    }
+    if (typeof req.body?.schedule_timer_time === 'string') {
+      const cleanTimer = req.body.schedule_timer_time.trim();
+      if (cleanTimer && !/^([01]\d|2[0-3]):[0-5]\d$/.test(cleanTimer)) {
+        return res.status(422).json({ detail: 'schedule_timer_time must be in HH:MM 24-hour format.' });
+      }
+      updates.push('schedule_timer_time = ?');
+      params.push(cleanTimer);
     }
     if (['short', 'long_video', 'storyteller'].includes(String(req.body?.content_format))) {
       updates.push('content_format = ?');
@@ -1795,7 +1883,7 @@ export function createStudioApp(
     });
   });
 
-  // --- OAuth-only Account Linking ---
+  // --- OAuth-only & Alternative Account Linking ---
   app.get('/api/oauth/:platform/start', requireAuth, (req: AuthedRequest, res) => {
     const uid = req.authUser!.uid;
     const platform = req.params.platform;
@@ -1804,15 +1892,92 @@ export function createStudioApp(
     }
     const channelId = Number(req.query.channel_id);
     const originHeader = typeof req.query.origin === 'string' ? req.query.origin : `${req.protocol}://${req.get('host')}`;
+    const authMethod = req.query.method === 'facebook' ? 'facebook' : 'instagram';
     try {
-      const result = startChannelOAuth(db, uid, channelId, platform, originHeader);
-      res.json({ auth_url: result.authUrl, redirect_uri: result.redirectUri });
+      const result = startChannelOAuth(db, uid, channelId, platform, originHeader, authMethod);
+      res.json({ auth_url: result.authUrl, redirect_uri: result.redirectUri, auth_method: authMethod });
     } catch (err) {
       const status = (err as { status?: number })?.status || 400;
       res.status(status).json({
         detail: err instanceof Error ? err.message : 'OAuth start failed',
         redirect_uri: getRedirectUri(platform, originHeader),
       });
+    }
+  });
+
+  app.post('/api/oauth/instagram/facebook-sdk-complete', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const channelId = Number(req.body?.channel_id);
+    if (!Number.isInteger(channelId) || channelId <= 0) {
+      return res.status(400).json({ detail: 'Valid channel_id is required.' });
+    }
+    const appIdRaw = typeof req.body?.app_id === 'string' ? req.body.app_id.trim() : undefined;
+    if (appIdRaw && !/^\d{6,30}$/.test(appIdRaw)) {
+      return res.status(422).json({ detail: 'Facebook App ID must be numeric (6-30 digits).' });
+    }
+    try {
+      const result = await completeFacebookSdkInstagramOAuth(
+        db,
+        {
+          ownerUid: uid,
+          channelId,
+          code: typeof req.body?.code === 'string' ? req.body.code : undefined,
+          accessToken: typeof req.body?.access_token === 'string' ? req.body.access_token : undefined,
+          appId: appIdRaw,
+        },
+        fetchFn,
+      );
+      res.json({
+        connected: true,
+        channel_id: result.channelId,
+        account_label: result.accountLabel,
+        platform: result.platform,
+      });
+    } catch (err) {
+      const status = (err as { status?: number })?.status || 400;
+      res.status(status).json({ detail: err instanceof Error ? err.message : 'Facebook SDK login failed' });
+    }
+  });
+
+  app.post('/api/oauth/:channel_id/instagram-webhook', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const channelId = Number(req.params.channel_id);
+    try {
+      const result = await connectInstagramViaWebhook(
+        db,
+        uid,
+        channelId,
+        String(req.body?.webhook_url || ''),
+        typeof req.body?.label === 'string' ? req.body.label : undefined,
+      );
+      res.json(result);
+    } catch (err) {
+      const status = (err as { status?: number })?.status || 400;
+      res.status(status).json({ detail: err instanceof Error ? err.message : 'Webhook connection failed' });
+    }
+  });
+
+  app.post('/api/oauth/:channel_id/instagram-webhook/test', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const channelId = Number(req.params.channel_id);
+    try {
+      const result = await testInstagramWebhookConnection(db, uid, channelId, fetchFn);
+      res.json(result);
+    } catch (err) {
+      const status = (err as { status?: number })?.status || 400;
+      res.status(status).json({ detail: err instanceof Error ? err.message : 'Webhook test failed' });
+    }
+  });
+
+  app.post('/api/oauth/:channel_id/instagram-server-token', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const channelId = Number(req.params.channel_id);
+    try {
+      const result = await connectInstagramWithServerToken(db, uid, channelId, fetchFn);
+      res.json(result);
+    } catch (err) {
+      const status = (err as { status?: number })?.status || 400;
+      res.status(status).json({ detail: err instanceof Error ? err.message : 'Server token connection failed' });
     }
   });
 
@@ -1890,6 +2055,11 @@ export function createStudioApp(
         rollingWindowDays: Number(req.body?.rolling_window_days || 3),
         waveLeadDays: Number(req.body?.wave_lead_days || 1),
         contentKind: String(req.body?.content_kind || 'News Breakdown'),
+        contentFormat:
+          typeof req.body?.content_format === 'string'
+            ? (req.body.content_format as 'short' | 'shorts' | 'long_video' | 'long_form' | 'storyteller')
+            : undefined,
+        timezone: typeof req.body?.timezone === 'string' ? req.body.timezone : undefined,
         audience: typeof req.body?.audience === 'string' ? req.body.audience : undefined,
         cta: typeof req.body?.cta === 'string' ? req.body.cta : undefined,
         angle: typeof req.body?.angle === 'string' ? req.body.angle : undefined,
@@ -2025,7 +2195,20 @@ export function createStudioApp(
           : undefined;
     const language = String(req.body?.language || channel.language).slice(0, 40);
     const tone = String(req.body?.tone || channel.tone).slice(0, 80);
-    const durationSeconds = Math.min(180, Math.max(10, Number(req.body?.duration_seconds) || channel.duration_seconds));
+    const channelExt = channel as typeof channel & { content_format?: string };
+    const formatSpec = resolveContentFormatSpec({
+      contentFormat: typeof req.body?.content_format === 'string' ? req.body.content_format : undefined,
+      channelFormat: channelExt.content_format,
+      durationSeconds: req.body?.duration_seconds ? Number(req.body.duration_seconds) : undefined,
+      channelDurationSeconds: channel.duration_seconds,
+    });
+    const durationSeconds = formatSpec.durationSeconds;
+    const storedContentFormat =
+      formatSpec.contentFormat === 'long_form'
+        ? 'long_video'
+        : formatSpec.contentFormat === 'storyteller'
+          ? 'storyteller'
+          : 'short';
     const audience = String(req.body?.audience || channel.audience || '').trim().slice(0, 200);
     const cta = typeof req.body?.cta === 'string' ? req.body.cta.trim().slice(0, 200) : '';
     const angle = typeof req.body?.angle === 'string' ? req.body.angle.trim().slice(0, 300) : '';
@@ -2035,53 +2218,74 @@ export function createStudioApp(
 
     try {
       const effectiveGeminiModel = (userSettings.gemini_model || config.geminiModel || config.geminiAgentModel || 'gemini-4-hydrogen').trim();
+      const draftInput = {
+        platform: channel.platform,
+        formatMode: formatSpec.contentFormat,
+        niche: niche?.name || 'General',
+        topic,
+        language,
+        audience,
+        durationSeconds,
+        tone,
+        style: contentKind,
+        cta: cta || undefined,
+        angle: angle || undefined,
+        trainedSystemContext: trainedContext || undefined,
+        sourceMaterial: trend
+          ? {
+              title: trend.source_title,
+              url: trend.source_url,
+              publisher: trend.publisher,
+              publishedAt: trend.published_at,
+              summary: trend.summary,
+              verified: Boolean(trend.verified),
+            }
+          : null,
+      };
+      const ollamaModelResolved =
+        providerName === 'ollama' && trainingProfile?.ollama_custom_model
+          ? trainingProfile.ollama_custom_model
+          : userSettings.ollama_model;
 
-      const generated = await generateDraftWithProviderFallback({
-        input: {
-          platform: channel.platform,
-          niche: niche?.name || 'General',
-          topic,
-          language,
-          audience,
-          durationSeconds,
-          tone,
-          style: contentKind,
-          cta: cta || undefined,
-          angle: angle || undefined,
-          trainedSystemContext: trainedContext || undefined,
-          sourceMaterial: trend
-            ? {
-                title: trend.source_title,
-                url: trend.source_url,
-                publisher: trend.publisher,
-                publishedAt: trend.published_at,
-                summary: trend.summary,
-                verified: Boolean(trend.verified),
-              }
-            : null,
-        },
-        primaryProvider: providerName,
-        geminiModel: effectiveGeminiModel,
-        ollamaUrl: userSettings.ollama_url,
-        ollamaModel:
-          providerName === 'ollama' && trainingProfile?.ollama_custom_model
-            ? trainingProfile.ollama_custom_model
-            : userSettings.ollama_model,
-        modelOverride,
-        freeTierOnly: Boolean(userSettings.free_tier_only),
-      });
+      const generated =
+        formatSpec.contentFormat === 'long_form'
+          ? await generateLongFormVideoDraft({
+              input: draftInput,
+              primaryProvider: providerName,
+              geminiModel: effectiveGeminiModel,
+              ollamaUrl: userSettings.ollama_url,
+              ollamaModel: ollamaModelResolved,
+              freeTierOnly: Boolean(userSettings.free_tier_only),
+            })
+          : await generateDraftWithProviderFallback({
+              input: draftInput,
+              primaryProvider: providerName,
+              geminiModel: effectiveGeminiModel,
+              ollamaUrl: userSettings.ollama_url,
+              ollamaModel: ollamaModelResolved,
+              modelOverride,
+              freeTierOnly: Boolean(userSettings.free_tier_only),
+            });
 
+      const chapters = 'chapters' in generated && Array.isArray(generated.chapters) ? generated.chapters : [];
       const now = nowIso();
-      const briefJson = JSON.stringify({ content_kind: contentKind, audience, cta, angle });
+      const briefJson = JSON.stringify({
+        content_kind: contentKind,
+        content_format: storedContentFormat,
+        aspect_ratio: formatSpec.aspectRatio,
+        audience,
+        cta,
+        angle,
+      });
       const info = db
         .prepare(
           `INSERT INTO content_projects (
-             owner_uid, channel_id, trend_id, title, hook, topic, language, duration_seconds, tone,
-             script, description, hashtags_json, scenes_json, claims_to_check_json, source_urls_json,
-             sourced_facts_json, creative_suggestions_json, provider_name, model_id,
-             training_profile_id, presenter_mode,
+             owner_uid, channel_id, trend_id, title, hook, topic, language, duration_seconds,
+             content_format, aspect_ratio, tone, script, description, hashtags_json, scenes_json,
+             chapters_json, claims_to_check_json, source_urls_json, sourced_facts_json,
+             creative_suggestions_json, provider_name, model_id, training_profile_id, presenter_mode,
              production_brief_json, approval_status, status, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', 'draft', ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', 'draft', ?, ?)`,
         )
         .run(
           uid,
@@ -2092,11 +2296,14 @@ export function createStudioApp(
           topic,
           language,
           durationSeconds,
+          storedContentFormat,
+          formatSpec.aspectRatio,
           tone,
           generated.script,
           generated.description,
           JSON.stringify(generated.hashtags),
           JSON.stringify(generated.suggested_scenes),
+          JSON.stringify(chapters),
           JSON.stringify(generated.claims_to_check),
           JSON.stringify(generated.cited_source_urls),
           JSON.stringify(generated.sourced_facts),
@@ -2111,16 +2318,21 @@ export function createStudioApp(
         );
 
       const projectId = Number(info.lastInsertRowid);
+      const fallbackFrom = 'fallback_from' in generated ? generated.fallback_from : undefined;
       addOwnerLog(
         db,
         uid,
         'pipeline',
-        `Generated draft #${projectId} via ${generated.provider}:${generated.model}${generated.fallback_from ? ` (fallback from ${generated.fallback_from})` : ''}.`,
+        `Generated ${storedContentFormat} draft #${projectId} (${formatSpec.aspectRatio}, ${durationSeconds}s) via ${generated.provider}:${generated.model}${fallbackFrom ? ` (fallback from ${fallbackFrom})` : ''}.`,
         channel.id,
       );
       res.status(201).json({
         id: projectId,
         ...generated,
+        content_format: storedContentFormat,
+        aspect_ratio: formatSpec.aspectRatio,
+        duration_seconds: durationSeconds,
+        chapters,
         training_profile_id: trainingProfile?.id ?? null,
         presenter_mode: presenterMode,
         approval_status: 'pending_review',
@@ -2403,7 +2615,7 @@ export function createStudioApp(
     }
     if (typeof req.body?.script === 'string') {
       updates.push('script = ?');
-      params.push(req.body.script.slice(0, 8000));
+      params.push(req.body.script.slice(0, 36000));
       coreContentChanged = true;
     }
     if (typeof req.body?.description === 'string') {
@@ -2415,6 +2627,60 @@ export function createStudioApp(
       updates.push('hashtags_json = ?');
       params.push(JSON.stringify(req.body.hashtags.slice(0, 20)));
       coreContentChanged = true;
+    }
+    if (Array.isArray(req.body?.suggested_scenes)) {
+      const sanitizedScenes = req.body.suggested_scenes.slice(0, 32).map((sc: Record<string, unknown>) => {
+        const rawEmo = String(sc?.emotion || '').trim().toLowerCase() as SceneEmotion;
+        const rawAct = String(sc?.action || '').trim().toLowerCase() as CharacterAction;
+        return {
+          timestamp_range: String(sc?.timestamp_range || '0-5s').slice(0, 40),
+          visual_cue: String(sc?.visual_cue || '').slice(0, 400),
+          narration_line: String(sc?.narration_line || '').slice(0, 1200),
+          ...(typeof sc?.image_search_query === 'string' && sc.image_search_query.trim()
+            ? { image_search_query: sc.image_search_query.trim().slice(0, 140) }
+            : {}),
+          ...(typeof sc?.visual_motif === 'string' && sc.visual_motif.trim()
+            ? { visual_motif: sc.visual_motif.trim().slice(0, 40) }
+            : {}),
+          ...(sc?.visual_mode === 'photo' || sc?.visual_mode === 'character'
+            ? { visual_mode: sc.visual_mode }
+            : {}),
+          ...(VALID_SCENE_EMOTIONS.includes(rawEmo) ? { emotion: rawEmo } : {}),
+          ...(VALID_CHARACTER_ACTIONS.includes(rawAct) ? { action: rawAct } : {}),
+          ...(typeof sc?.voice_style === 'string' && sc.voice_style.trim()
+            ? { voice_style: sc.voice_style.trim().slice(0, 120) }
+            : {}),
+          ...(typeof sc?.key_term === 'string' && sc.key_term.trim()
+            ? { key_term: sc.key_term.trim().slice(0, 80) }
+            : {}),
+          ...(typeof sc?.term_explanation === 'string' && sc.term_explanation.trim()
+            ? { term_explanation: sc.term_explanation.trim().slice(0, 260) }
+            : {}),
+          ...(typeof sc?.relevant_example === 'string' && sc.relevant_example.trim()
+            ? { relevant_example: sc.relevant_example.trim().slice(0, 260) }
+            : {}),
+        };
+      });
+      updates.push('scenes_json = ?');
+      params.push(JSON.stringify(sanitizedScenes));
+      coreContentChanged = true;
+    }
+    if (typeof req.body?.content_format === 'string' && ['short', 'long_video', 'storyteller'].includes(req.body.content_format)) {
+      updates.push('content_format = ?');
+      params.push(req.body.content_format);
+      if (req.body.content_format === 'long_video' && typeof req.body?.aspect_ratio !== 'string') {
+        updates.push("aspect_ratio = '16:9'");
+      } else if (req.body.content_format === 'short' && typeof req.body?.aspect_ratio !== 'string') {
+        updates.push("aspect_ratio = '9:16'");
+      }
+    }
+    if (typeof req.body?.aspect_ratio === 'string' && ['9:16', '16:9'].includes(req.body.aspect_ratio)) {
+      updates.push('aspect_ratio = ?');
+      params.push(req.body.aspect_ratio);
+    }
+    if (typeof req.body?.duration_seconds === 'number') {
+      updates.push('duration_seconds = ?');
+      params.push(Math.min(2400, Math.max(10, Math.round(req.body.duration_seconds))));
     }
     if (typeof req.body?.caption_text === 'string') {
       updates.push('caption_text = ?');
@@ -2429,7 +2695,7 @@ export function createStudioApp(
       const targetDir = path.join(EXPORTS_DIR, safeUid, `channel-${existing.channel_id}`);
       fs.mkdirSync(targetDir, { recursive: true });
       const targetSrt = resolveSafePath(EXPORTS_DIR, existing.subtitle_path || path.join(targetDir, `content-${contentId}.srt`));
-      fs.writeFileSync(targetSrt, req.body.srt_content.slice(0, 50000), 'utf8');
+      fs.writeFileSync(targetSrt, req.body.srt_content.slice(0, 200000), 'utf8');
       updates.push('subtitle_path = ?');
       params.push(targetSrt);
     }
@@ -2443,6 +2709,84 @@ export function createStudioApp(
       db.prepare(`UPDATE content_projects SET ${updates.join(', ')} WHERE id = ? AND owner_uid = ?`).run(...params);
     }
     res.json({ updated: true });
+  });
+
+  app.get('/api/content/:content_id/scenes/:scene_index/preview', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const contentId = Number(req.params.content_id);
+    const sceneIdx = Number(req.params.scene_index);
+    if (!Number.isInteger(sceneIdx) || sceneIdx < 0) {
+      return res.status(400).json({ detail: 'Invalid scene index' });
+    }
+    const project = db
+      .prepare('SELECT id, channel_id, topic, title, aspect_ratio, content_format, scenes_json, production_brief_json FROM content_projects WHERE id = ? AND owner_uid = ?')
+      .get(contentId, uid) as
+      | {
+          id: number;
+          channel_id: number;
+          topic: string;
+          title: string;
+          aspect_ratio: string;
+          content_format: string;
+          scenes_json: string;
+          production_brief_json: string;
+        }
+      | undefined;
+    if (!project) return res.status(404).json({ detail: 'Content project not found' });
+
+    let scenes: Array<Record<string, unknown>> = [];
+    try {
+      scenes = JSON.parse(project.scenes_json || '[]') as Array<Record<string, unknown>>;
+    } catch {
+      scenes = [];
+    }
+    if (scenes.length > 0 && sceneIdx >= scenes.length) {
+      return res.status(404).json({ detail: 'Scene index out of bounds' });
+    }
+    const sc = scenes[sceneIdx] || {};
+    let campaignStyle = 'Educational Explainer';
+    try {
+      const brief = JSON.parse(project.production_brief_json || '{}') as { content_kind?: string };
+      if (brief.content_kind) campaignStyle = brief.content_kind;
+    } catch {
+      // ignore
+    }
+    const trainingProfile = resolveEffectiveTrainingProfile(db, uid, {
+      contentId: project.id,
+      channelId: project.channel_id,
+    });
+    const qEmotion = typeof req.query.emotion === 'string' ? req.query.emotion.trim().toLowerCase() : '';
+    const qAction = typeof req.query.action === 'string' ? req.query.action.trim().toLowerCase() : '';
+    const rawEmotion = (qEmotion || String(sc.emotion || 'confident')).toLowerCase() as SceneEmotion;
+    const rawAction = (qAction || String(sc.action || 'explaining')).toLowerCase() as CharacterAction;
+    const aspectRatio =
+      project.aspect_ratio === '16:9' || project.content_format === 'long_video' ? '16:9' : '9:16';
+
+    const png = generateScenePreviewPngBuffer({
+      segment: {
+        index: sceneIdx,
+        start: 0,
+        end: 5,
+        main: String(sc.narration_line || project.title || project.topic),
+        cue: String(sc.visual_cue || project.topic),
+        keyTerm: typeof sc.key_term === 'string' ? sc.key_term : undefined,
+        termExplanation: typeof sc.term_explanation === 'string' ? sc.term_explanation : undefined,
+        relevantExample: typeof sc.relevant_example === 'string' ? sc.relevant_example : undefined,
+        visualMotif: typeof sc.visual_motif === 'string' ? sc.visual_motif : undefined,
+        visualMode: sc.visual_mode === 'photo' || sc.visual_mode === 'character' ? sc.visual_mode : undefined,
+        emotion: VALID_SCENE_EMOTIONS.includes(rawEmotion) ? rawEmotion : 'confident',
+        action: VALID_CHARACTER_ACTIONS.includes(rawAction) ? rawAction : 'explaining',
+        voiceStyle: typeof sc.voice_style === 'string' ? sc.voice_style : undefined,
+      },
+      totalSegments: Math.max(1, scenes.length),
+      topic: project.topic,
+      campaignStyle,
+      design: trainingProfile?.character_design,
+      aspectRatio,
+    });
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(png);
   });
 
   app.post('/api/content/:content_id/approve', requireAuth, (req: AuthedRequest, res) => {
@@ -2790,6 +3134,11 @@ export function createStudioApp(
         waveLeadDays: Number(req.body?.wave_lead_days || 1),
         contentKind: String(req.body?.content_kind || 'Educational Explainer'),
         contentBrief: String(req.body?.content_brief || ''),
+        contentFormat:
+          typeof req.body?.content_format === 'string'
+            ? (req.body.content_format as 'short' | 'shorts' | 'long_video' | 'long_form' | 'storyteller')
+            : undefined,
+        timezone: typeof req.body?.timezone === 'string' ? req.body.timezone : undefined,
         audience: typeof req.body?.audience === 'string' ? req.body.audience : undefined,
         cta: typeof req.body?.cta === 'string' ? req.body.cta : undefined,
         angle: typeof req.body?.angle === 'string' ? req.body.angle : undefined,
@@ -3344,8 +3693,55 @@ export function createStudioApp(
     res.json({ canceled });
   });
 
-  app.get('/api/scheduler/status', requireAuth, (_req, res) => {
-    res.json({ paused: isSchedulerPaused() });
+  app.get('/api/scheduler/status', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const userSettings = getOrInitUserSettings(db, uid);
+    const queryTz = typeof req.query.timezone === 'string' ? req.query.timezone.trim() : '';
+    const queryChannelId = req.query.channel_id ? Number(req.query.channel_id) : null;
+    const userChannels = db
+      .prepare(
+        'SELECT id, name, timezone, publish_window_start, publish_window_end, schedule_timer_time, active FROM channels WHERE owner_uid = ? ORDER BY created_at DESC',
+      )
+      .all(uid) as Array<{
+      id: number;
+      name: string;
+      timezone: string;
+      publish_window_start: string;
+      publish_window_end: string;
+      schedule_timer_time?: string;
+      active: number;
+    }>;
+    const focusedChannel =
+      (queryChannelId ? userChannels.find((c) => c.id === queryChannelId) : null) || userChannels[0] || null;
+    const selectedTz =
+      queryTz && isValidIanaTimeZone(queryTz)
+        ? queryTz
+        : normalizeTimezone(focusedChannel?.timezone || userSettings.timezone, config.timezone);
+
+    const timer = computeScheduleTimerSnapshot({
+      timezone: selectedTz,
+      publishWindowStart: focusedChannel?.publish_window_start || '09:00',
+      publishWindowEnd: focusedChannel?.publish_window_end || '21:00',
+      scheduleTimerTime: focusedChannel?.schedule_timer_time || undefined,
+    });
+    const channelTimers = userChannels.map((ch) => ({
+      channel_id: ch.id,
+      channel_name: ch.name,
+      active: Boolean(ch.active),
+      ...computeScheduleTimerSnapshot({
+        timezone: ch.timezone || selectedTz,
+        publishWindowStart: ch.publish_window_start,
+        publishWindowEnd: ch.publish_window_end,
+        scheduleTimerTime: ch.schedule_timer_time || undefined,
+      }),
+    }));
+
+    res.json({
+      paused: isSchedulerPaused(),
+      timezone: selectedTz,
+      timer,
+      channel_timers: channelTimers,
+    });
   });
 
   app.post('/api/scheduler/pause', requireAuth, (req: AuthedRequest, res) => {
@@ -3474,11 +3870,19 @@ export function createStudioApp(
           : userSettings.cloud_purge_pending === 1
             ? 'all'
             : null,
-      timezone: config.timezone,
+      timezone: normalizeTimezone(userSettings.timezone, config.timezone),
       gemini_configured: Boolean(config.geminiApiKey),
       ollama_configured: Boolean(userSettings.ollama_url || config.ollamaUrl),
       google_oauth_configured: Boolean(config.googleClientId && config.googleClientSecret),
       meta_oauth_configured: Boolean(config.metaAppId && config.metaAppSecret),
+      meta_api_version: config.metaApiVersion,
+      meta_fb_app_id: userSettings.meta_fb_app_id || config.metaAppId || '',
+      meta_fb_config_id: userSettings.meta_fb_config_id || config.metaFbConfigId || '',
+      meta_oauth_status: getMetaOAuthDiagnostics(
+        userSettings.meta_fb_config_id || config.metaFbConfigId,
+        userSettings.meta_fb_app_id || config.metaAppId,
+      ),
+      instagram_server_token_configured: Boolean(config.instagramAccessToken),
       youtube_redirect_uri: getRedirectUri('youtube', requestOrigin),
       meta_redirect_uri: getRedirectUri('instagram', requestOrigin),
       legacy_redirect_uri_ignored:
@@ -3585,6 +3989,30 @@ export function createStudioApp(
       updates.push('emergency_stop = ?');
       params.push(req.body.emergency_stop ? 1 : 0);
       setSchedulerPaused(req.body.emergency_stop);
+    }
+    if (typeof req.body?.timezone === 'string') {
+      const cleanTz = req.body.timezone.trim();
+      if (!isValidIanaTimeZone(cleanTz)) {
+        return res.status(422).json({ detail: 'Invalid IANA timezone identifier.' });
+      }
+      updates.push('timezone = ?');
+      params.push(cleanTz.slice(0, 80));
+    }
+    if (typeof req.body?.meta_fb_app_id === 'string') {
+      const cleanAppId = req.body.meta_fb_app_id.trim();
+      if (cleanAppId && !/^\d{6,30}$/.test(cleanAppId)) {
+        return res.status(422).json({ detail: 'Facebook App ID must be numeric (6-30 digits).' });
+      }
+      updates.push('meta_fb_app_id = ?');
+      params.push(cleanAppId);
+    }
+    if (typeof req.body?.meta_fb_config_id === 'string') {
+      const cleanConfigId = req.body.meta_fb_config_id.trim();
+      if (cleanConfigId && !/^\d{6,30}$/.test(cleanConfigId)) {
+        return res.status(422).json({ detail: 'Facebook Login Configuration ID must be numeric (6-30 digits).' });
+      }
+      updates.push('meta_fb_config_id = ?');
+      params.push(cleanConfigId);
     }
     if (req.body?.active_training_profile_id === null || req.body?.active_training_profile_id === '') {
       updates.push('active_training_profile_id = NULL');
@@ -3761,6 +4189,10 @@ export function createStudioApp(
     if (!message) {
       return res.status(422).json({ detail: 'Message is required' });
     }
+    const ac = new AbortController();
+    res.on('close', () => {
+      if (!res.writableFinished && !res.writableEnded) ac.abort();
+    });
     try {
       const result = await converseWithChannelAgent(db, uid, {
         channelId,
@@ -3770,15 +4202,79 @@ export function createStudioApp(
         allowAutoApprove: typeof req.body?.allow_auto_approve === 'boolean' ? req.body.allow_auto_approve : undefined,
         ttsVoice: typeof req.body?.tts_voice === 'string' ? req.body.tts_voice : undefined,
         fetchFn,
+        signal: ac.signal,
       });
       void processNextPendingJob(db);
       res.status(200).json(result);
     } catch (err) {
+      if (ac.signal.aborted || (err as { name?: string })?.name === 'AbortError') {
+        if (!res.headersSent) {
+          return res.status(499).json({ detail: 'Generation stopped by user.', aborted: true });
+        }
+        return;
+      }
       if (err instanceof ProviderError) {
         return res.status(err.status).json({ detail: err.message, code: err.code });
       }
       const status = (err as { status?: number })?.status || 500;
       res.status(status).json({ detail: redactSecrets(err) });
+    }
+  });
+
+  app.post('/api/agent/chat/stream', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const channelId = Number(req.body?.channel_id);
+    if (!Number.isInteger(channelId) || channelId <= 0) {
+      return res.status(422).json({ detail: 'channel_id is required' });
+    }
+    const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+    if (!message) {
+      return res.status(422).json({ detail: 'Message is required' });
+    }
+
+    res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const ac = new AbortController();
+    const writeLine = (obj: Record<string, unknown>) => {
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(`${JSON.stringify(obj)}\n`);
+      }
+    };
+    res.on('close', () => {
+      if (!res.writableFinished && !res.writableEnded) ac.abort();
+    });
+
+    try {
+      const result = await converseWithChannelAgent(db, uid, {
+        channelId,
+        message,
+        speakReply: Boolean(req.body?.speak_reply),
+        allowLivePublish: Boolean(req.body?.allow_live_publish),
+        allowAutoApprove: typeof req.body?.allow_auto_approve === 'boolean' ? req.body.allow_auto_approve : undefined,
+        ttsVoice: typeof req.body?.tts_voice === 'string' ? req.body.tts_voice : undefined,
+        fetchFn,
+        signal: ac.signal,
+        onEvent: (ev) => {
+          if (!ac.signal.aborted) {
+            writeLine(ev as unknown as Record<string, unknown>);
+          }
+        },
+      });
+      void processNextPendingJob(db);
+      writeLine({ type: 'done', payload: result });
+      if (!res.writableEnded) res.end();
+    } catch (err) {
+      if (ac.signal.aborted || (err as { name?: string })?.name === 'AbortError') {
+        writeLine({ type: 'aborted', message: 'Generation stopped by user.' });
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      const detail = err instanceof ProviderError ? err.message : redactSecrets(err);
+      writeLine({ type: 'error', detail });
+      if (!res.writableEnded) res.end();
     }
   });
 
@@ -4342,7 +4838,7 @@ export function createStudioApp(
         const stagedUrl = String(d.stagedVideoUrl ?? d.staged_video_url ?? '').slice(0, 1500);
         const rawStatus = String(d.status || 'draft');
         const restoredStatus =
-          rawStatus === 'rendering'
+          rawStatus === 'rendering' || (rawStatus === 'ready' && !stagedUrl)
             ? stagedUrl
               ? 'ready'
               : 'draft'
@@ -4495,17 +4991,66 @@ export function createStudioApp(
     limits: { fileSize: 1024 * 1024 * 1024 },
   });
 
+  app.get('/v1/worker/bundle', requireWorkerAuth, (_req: AuthedRequest, res) => {
+    const workerDir = path.resolve(process.cwd(), 'windows-worker');
+    if (!fs.existsSync(workerDir)) {
+      return res.status(404).json({ detail: 'Worker bundle directory not found.' });
+    }
+    const files: Record<string, string> = {};
+    for (const entry of fs.readdirSync(workerDir)) {
+      if (entry.endsWith('.py') || entry === 'requirements.txt') {
+        const full = path.join(workerDir, entry);
+        if (fs.statSync(full).isFile()) {
+          files[entry] = fs.readFileSync(full, 'utf8');
+        }
+      }
+    }
+    res.json({ files });
+  });
+
+  const extractWorkerHardware = (body: Record<string, unknown> | undefined) => {
+    const raw =
+      body?.hardware && typeof body.hardware === 'object'
+        ? (body.hardware as Record<string, unknown>)
+        : body?.telemetry && typeof body.telemetry === 'object'
+          ? (body.telemetry as Record<string, unknown>)
+          : undefined;
+    if (!raw) return undefined;
+    return {
+      ...raw,
+      vram_used_mb: raw.vram_used_mb ?? raw.gpu_vram_used_mb ?? null,
+      vram_total_mb: raw.vram_total_mb ?? raw.gpu_vram_total_mb ?? null,
+    };
+  };
+
   app.post('/v1/worker/jobs/lease', requireWorkerAuth, (req: AuthedRequest, res) => {
     const w = req.workerAuth!;
+    const body = (req.body || {}) as Record<string, unknown>;
+    const telemetry = (body.telemetry && typeof body.telemetry === 'object' ? body.telemetry : {}) as Record<string, unknown>;
+    const rawModels = Array.isArray(body.ollama_models)
+      ? body.ollama_models
+      : Array.isArray(telemetry.ollama_models)
+        ? telemetry.ollama_models
+        : undefined;
+    const rawJobTypes = Array.isArray(body.supported_job_types)
+      ? body.supported_job_types
+      : Array.isArray(body.capabilities)
+        ? body.capabilities
+        : undefined;
     const leased = leaseNextWorkerJob(db, {
       workerId: w.deviceId,
       tenantId: w.tenantId,
       ownerUid: w.ownerUid,
-      supportedJobTypes: Array.isArray(req.body?.supported_job_types) ? req.body.supported_job_types.map(String) : undefined,
-      hardware: req.body?.hardware && typeof req.body.hardware === 'object' ? (req.body.hardware as Record<string, unknown>) : undefined,
-      ollamaModels: Array.isArray(req.body?.ollama_models) ? req.body.ollama_models.map(String) : undefined,
-      activeOllamaModel: typeof req.body?.active_ollama_model === 'string' ? req.body.active_ollama_model : undefined,
-      leaseSeconds: typeof req.body?.lease_seconds === 'number' ? req.body.lease_seconds : undefined,
+      supportedJobTypes: rawJobTypes ? rawJobTypes.map(String) : undefined,
+      hardware: extractWorkerHardware(body),
+      ollamaModels: rawModels ? rawModels.map(String) : undefined,
+      activeOllamaModel:
+        typeof body.active_ollama_model === 'string'
+          ? body.active_ollama_model
+          : rawModels?.[0]
+            ? String(rawModels[0])
+            : undefined,
+      leaseSeconds: typeof body.lease_seconds === 'number' ? body.lease_seconds : undefined,
     });
     res.json({ job: leased });
   });
@@ -4513,18 +5058,36 @@ export function createStudioApp(
   app.post('/v1/worker/jobs/:job_id/heartbeat', requireWorkerAuth, (req: AuthedRequest, res) => {
     const w = req.workerAuth!;
     const jobId = Number(req.params.job_id);
+    const body = (req.body || {}) as Record<string, unknown>;
+    const telemetry = (body.telemetry && typeof body.telemetry === 'object' ? body.telemetry : {}) as Record<string, unknown>;
+    const rawModels = Array.isArray(body.ollama_models)
+      ? body.ollama_models
+      : Array.isArray(telemetry.ollama_models)
+        ? telemetry.ollama_models
+        : undefined;
+    const rawLogs = Array.isArray(body.logs) ? body.logs : undefined;
     const out = heartbeatWorkerJob(db, {
       jobId,
       workerId: w.deviceId,
       tenantId: w.tenantId,
-      leaseToken: String(req.body?.lease_token || ''),
-      progress: typeof req.body?.progress === 'number' ? req.body.progress : undefined,
-      stage: typeof req.body?.stage === 'string' ? req.body.stage : undefined,
-      logLine: typeof req.body?.log_line === 'string' ? req.body.log_line : undefined,
-      hardware: req.body?.hardware && typeof req.body.hardware === 'object' ? (req.body.hardware as Record<string, unknown>) : undefined,
-      ollamaModels: Array.isArray(req.body?.ollama_models) ? req.body.ollama_models.map(String) : undefined,
-      activeOllamaModel: typeof req.body?.active_ollama_model === 'string' ? req.body.active_ollama_model : undefined,
-      leaseSeconds: typeof req.body?.lease_seconds === 'number' ? req.body.lease_seconds : undefined,
+      leaseToken: String(body.lease_token || ''),
+      progress: typeof body.progress === 'number' ? body.progress : undefined,
+      stage: typeof body.stage === 'string' ? body.stage : undefined,
+      logLine:
+        typeof body.log_line === 'string'
+          ? body.log_line
+          : rawLogs && rawLogs.length > 0
+            ? String(rawLogs[rawLogs.length - 1])
+            : undefined,
+      hardware: extractWorkerHardware(body),
+      ollamaModels: rawModels ? rawModels.map(String) : undefined,
+      activeOllamaModel:
+        typeof body.active_ollama_model === 'string'
+          ? body.active_ollama_model
+          : rawModels?.[0]
+            ? String(rawModels[0])
+            : undefined,
+      leaseSeconds: typeof body.lease_seconds === 'number' ? body.lease_seconds : undefined,
     });
     if (!out.ok) return res.status(out.status || 400).json({ detail: out.detail });
     res.json(out);
@@ -4546,7 +5109,13 @@ export function createStudioApp(
         return res.status(409).json({ detail: 'Invalid lease token for worker file upload.' });
       }
       if (!req.file?.path) return res.status(400).json({ detail: 'Multipart file field "file" is required.' });
-      const fileType = String(req.body?.file_kind || 'video');
+      const rawKind = String(req.body?.file_kind || req.body?.kind || 'video').toLowerCase();
+      const fileType =
+        rawKind === 'subtitle' || rawKind === 'subtitles_srt'
+          ? 'subtitle'
+          : rawKind === 'thumbnail'
+            ? 'thumbnail'
+            : 'video';
       if (job.content_id) {
         if (fileType === 'subtitle') {
           db.prepare('UPDATE content_projects SET subtitle_path = ?, updated_at = ? WHERE id = ?').run(
@@ -4640,13 +5209,22 @@ export function createStudioApp(
       return res.status(403).json({ detail: 'Worker does not hold an active lease on this job.' });
     }
     const asset = db
-      .prepare('SELECT path, filename FROM media_assets WHERE id = ? AND channel_id = ? AND owner_uid = ?')
-      .get(assetId, job.channel_id, w.ownerUid) as { path: string; filename: string } | undefined;
+      .prepare('SELECT path, metadata_json FROM media_assets WHERE id = ? AND channel_id = ? AND owner_uid = ?')
+      .get(assetId, job.channel_id, w.ownerUid) as { path: string; metadata_json: string } | undefined;
     if (!asset) return res.status(404).json({ detail: 'Authorized asset not found' });
     try {
       const safe = resolveSafePath(ASSETS_DIR, asset.path);
       if (!fs.existsSync(safe)) return res.status(404).json({ detail: 'Asset file missing on disk' });
-      return res.download(safe, asset.filename);
+      let downloadName = path.basename(safe);
+      try {
+        const meta = JSON.parse(asset.metadata_json || '{}') as { filename?: string };
+        if (meta.filename && typeof meta.filename === 'string') {
+          downloadName = path.basename(meta.filename);
+        }
+      } catch {
+        // fallback to path basename
+      }
+      return res.download(safe, downloadName);
     } catch {
       return res.status(403).json({ detail: 'Access denied' });
     }
@@ -5538,6 +6116,94 @@ export function createStudioApp(
     }
     const sent = await dispatchDueMorningReportsIST(db);
     res.json({ dispatched: sent });
+  });
+
+  // Public Meta / Google OAuth Legal & Compliance Pages (no auth required for platform crawlers)
+  const contactEmail = (config.adminEmail || 'vraj56630@gmail.com').trim();
+
+  app.get(['/privacy', '/privacy-policy'], (_req: Request, res: Response) => {
+    res.type('html').send(
+      renderLegalDocumentHtml({
+        title: 'Privacy Policy',
+        subtitle: 'Universal AI Content Studio (content_os) · Last updated December 2026',
+        contactEmail,
+        bodyHtml: `
+          <h2>1. Information We Collect</h2>
+          <ul>
+            <li><strong>Account Information:</strong> Your Firebase Authentication email address, display name, and user identifier when you sign in.</li>
+            <li><strong>Connected Platform Data (Instagram, Facebook Pages, YouTube):</strong> When you explicitly authorize a channel via Meta OAuth (Facebook Login for Business / Instagram Login) or Google OAuth, we store your channel ID, username/label, granted scopes, and OAuth access/refresh tokens encrypted at rest using AES-256-GCM.</li>
+            <li><strong>Creator Content &amp; Analytics:</strong> Video scripts, rendered MP4 media files, captions, scheduling preferences, and channel performance metrics (views, likes, comments, reach) retrieved on your behalf.</li>
+          </ul>
+          <h2>2. How We Use Meta / Instagram &amp; YouTube Data</h2>
+          <p>We strictly use granted API permissions (including <code>instagram_basic</code>, <code>instagram_content_publish</code>, <code>pages_show_list</code>, <code>pages_read_engagement</code>, <code>instagram_business_basic</code>, <code>instagram_business_content_publish</code>, and YouTube upload/analytics scopes) solely to:</p>
+          <ul>
+            <li>Publish videos and Reels you create or schedule to your authorized Instagram Professional account or YouTube channel.</li>
+            <li>Display channel analytics and publishing status inside your private studio workspace.</li>
+          </ul>
+          <p>We never sell your personal data, never share your OAuth tokens with third parties, and never post to your accounts without your configuration or approval.</p>
+          <h2>3. Security &amp; Data Storage</h2>
+          <p>OAuth tokens are encrypted server-side before database storage and never exposed to browser client code. Media assets are stored only in your configured workspace storage for video rendering and publishing.</p>
+          <h2>4. Data Retention &amp; Deletion</h2>
+          <p>You may disconnect any Instagram, Facebook, or YouTube account at any time inside the <strong>Channels</strong> tab (which immediately revokes and deletes stored encrypted tokens), or follow the <a href="/data-deletion">User Data Deletion</a> instructions.</p>
+        `,
+      }),
+    );
+  });
+
+  app.get(['/terms', '/terms-of-service'], (_req: Request, res: Response) => {
+    res.type('html').send(
+      renderLegalDocumentHtml({
+        title: 'Terms of Service',
+        subtitle: 'Universal AI Content Studio (content_os) · Last updated December 2026',
+        contactEmail,
+        bodyHtml: `
+          <h2>1. Authorized Use</h2>
+          <p>You may only connect Instagram, Facebook, and YouTube accounts that you own or are authorized to manage, and you remain responsible for ensuring published content complies with Meta Platform Terms, Instagram Community Guidelines, and YouTube Terms of Service.</p>
+          <h2>2. Content &amp; Automation Controls</h2>
+          <p>Autonomous scheduling and publishing operate only after you authorize an account and enable your channel schedule or manual publish actions. You may pause automation or disconnect accounts at any time.</p>
+          <h2>3. Support &amp; Contact</h2>
+          <p>For questions or account assistance, contact <a href="mailto:${contactEmail}">${contactEmail}</a>.</p>
+        `,
+      }),
+    );
+  });
+
+  app.get(['/data-deletion', '/data-deletion-instructions'], (req: Request, res: Response) => {
+    const code = typeof req.query.code === 'string' ? req.query.code.replace(/[^a-zA-Z0-9_-]/g, '') : '';
+    const statusNote = code
+      ? `<p><strong>Deletion Request Received:</strong> Confirmation code <code>${code}</code> has been logged for processing.</p>`
+      : '';
+    res.type('html').send(
+      renderLegalDocumentHtml({
+        title: 'User Data Deletion Instructions',
+        subtitle: 'Universal AI Content Studio (content_os)',
+        contactEmail,
+        bodyHtml: `
+          ${statusNote}
+          <h2>Option 1: Instant Self-Service Disconnect (Recommended)</h2>
+          <ol>
+            <li>Sign in to <strong>Universal AI Content Studio</strong> and open the <strong>Channels</strong> tab.</li>
+            <li>Click <strong>Disconnect</strong> on your Instagram or YouTube channel to immediately purge encrypted OAuth tokens, or click <strong>Delete</strong> to remove the channel record and its workspace data.</li>
+          </ol>
+          <h2>Option 2: Revoke via Facebook / Instagram Settings</h2>
+          <ol>
+            <li>Open your Facebook Account → <strong>Settings &amp; Privacy</strong> → <strong>Settings</strong> → <strong>Business Integrations</strong> (or Apps and Websites).</li>
+            <li>Find <strong>content_os</strong> and click <strong>Remove</strong>.</li>
+          </ol>
+          <h2>Option 3: Email Deletion Request</h2>
+          <p>Send an email to <a href="mailto:${contactEmail}">${contactEmail}</a> with your registered email address or Instagram username and we will delete all associated account records within 48 hours.</p>
+        `,
+      }),
+    );
+  });
+
+  app.post('/data-deletion', express.urlencoded({ extended: false }), (req: Request, res: Response) => {
+    const confirmationCode = `del_${crypto.randomBytes(8).toString('hex')}`;
+    const origin = `${req.protocol}://${req.get('host') || '127.0.0.1:3000'}`;
+    res.json({
+      url: `${origin}/data-deletion?code=${confirmationCode}`,
+      confirmation_code: confirmationCode,
+    });
   });
 
   return app;

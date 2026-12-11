@@ -14,6 +14,7 @@ import {
   type RenderedSceneVisual,
   type SceneTimingSegment,
 } from './visuals.ts';
+import type { CharacterAction, SceneEmotion } from './llm.ts';
 import { type CharacterDesignConfig } from './training.ts';
 
 const execFileAsync = promisify(execFile);
@@ -275,7 +276,7 @@ export function buildSpokenNarrationScript(params: {
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 2600);
+    .slice(0, 36000);
 }
 
 function createTtsClient(): GoogleGenAI | null {
@@ -301,6 +302,78 @@ export function buildGeminiTtsModelChain(): string[] {
   return Array.from(new Set(candidates.filter(Boolean)));
 }
 
+export function resolveTtsStyleTone(
+  emotion?: SceneEmotion,
+  voiceStyle?: string,
+  baseTone?: string,
+): string {
+  const explicit = String(voiceStyle || '').trim();
+  if (explicit) return explicit.slice(0, 80);
+  const emotionMap: Record<SceneEmotion, string> = {
+    confident: 'Clear, authoritative, engaging creator delivery',
+    excited: 'Upbeat, energetic, enthusiastic delivery',
+    curious: 'Inquisitive, conversational, thought-provoking delivery',
+    serious: 'Calm, analytical, measured documentary delivery',
+    surprised: 'Expressive, dramatic reveal emphasis',
+    warm: 'Warm, friendly, encouraging storyteller delivery',
+    urgent: 'Crisp, fast-paced, high-urgency headline delivery',
+  };
+  if (emotion && emotionMap[emotion]) {
+    return emotionMap[emotion];
+  }
+  return String(baseTone || 'Clear, engaging, well-paced narration').trim().slice(0, 80);
+}
+
+function splitNarrationTextIntoChunks(text: string, maxChunkChars = 1900): string[] {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return [];
+  if (clean.length <= maxChunkChars) return [clean];
+  const sentences = clean.split(/(?<=[.!?।])\s+/).filter(Boolean);
+  const chunks: string[] = [];
+  let current = '';
+  for (const s of sentences) {
+    if (s.length > maxChunkChars) {
+      if (current) {
+        chunks.push(current);
+        current = '';
+      }
+      const words = s.split(/\s+/).filter(Boolean);
+      for (const w of words) {
+        if (!current) current = w;
+        else if (current.length + 1 + w.length <= maxChunkChars) current += ` ${w}`;
+        else {
+          chunks.push(current);
+          current = w;
+        }
+      }
+      continue;
+    }
+    if (!current) current = s;
+    else if (current.length + 1 + s.length <= maxChunkChars) current += ` ${s}`;
+    else {
+      chunks.push(current);
+      current = s;
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks;
+}
+
+function stripWavHeaderToPcm(rawBuf: Buffer): Buffer {
+  if (
+    rawBuf.length >= 44 &&
+    rawBuf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    rawBuf.subarray(8, 12).toString('ascii') === 'WAVE'
+  ) {
+    const dataIdx = rawBuf.indexOf(Buffer.from('data', 'ascii'), 12);
+    if (dataIdx >= 12 && dataIdx + 8 <= rawBuf.length) {
+      return rawBuf.subarray(dataIdx + 8);
+    }
+    return rawBuf.subarray(44);
+  }
+  return rawBuf;
+}
+
 export async function generateOptionalNarration(
   text: string,
   outAudioPath: string,
@@ -311,7 +384,7 @@ export async function generateOptionalNarration(
   if (provider === 'none') {
     throw new Error('Narration provider is disabled (TTS_PROVIDER=none).');
   }
-  const cleanText = String(text || '').trim().slice(0, 2600);
+  const cleanText = String(text || '').trim().slice(0, 36000);
   if (!cleanText) {
     throw new Error('Cannot synthesize narration from empty script text.');
   }
@@ -327,66 +400,81 @@ export async function generateOptionalNarration(
       ? String(options?.voiceName)
       : config.geminiTtsVoice || 'Kore';
 
-    const modelErrors: string[] = [];
-    for (const ttsModel of ttsModels) {
-      const invokeGeminiTts = (withStyleMetadata: boolean) => {
-        const textPart: Record<string, unknown> = { text: cleanText };
-        if (withStyleMetadata && options?.styleTone && options.styleTone.trim()) {
-          textPart.speechMetadata = { style: options.styleTone.trim().slice(0, 60) };
-        }
-        return ttsAi.models.generateContent({
-          model: ttsModel,
-          contents: [
-            {
-              role: 'user',
-              parts: [textPart],
-            },
-          ],
-          config: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: chosenVoice },
+    const chunks = splitNarrationTextIntoChunks(cleanText, 1900);
+    const pcmParts: Buffer[] = [];
+
+    for (const chunkText of chunks) {
+      const modelErrors: string[] = [];
+      let chunkRaw: Buffer | null = null;
+      for (const ttsModel of ttsModels) {
+        const invokeGeminiTts = (withStyleMetadata: boolean) => {
+          const textPart: Record<string, unknown> = { text: chunkText };
+          if (withStyleMetadata && options?.styleTone && options.styleTone.trim()) {
+            textPart.speechMetadata = { style: options.styleTone.trim().slice(0, 80) };
+          }
+          return ttsAi.models.generateContent({
+            model: ttsModel,
+            contents: [
+              {
+                role: 'user',
+                parts: [textPart],
+              },
+            ],
+            config: {
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: chosenVoice },
+                },
               },
             },
-          },
-        });
-      };
+          });
+        };
 
-      const hasStyle = Boolean(options?.styleTone && options.styleTone.trim());
-      try {
-        let response;
+        const hasStyle = Boolean(options?.styleTone && options.styleTone.trim());
         try {
-          response = await invokeGeminiTts(hasStyle);
-        } catch (firstErr) {
-          if (hasStyle) {
-            response = await invokeGeminiTts(false);
-          } else {
-            throw firstErr;
+          let response;
+          try {
+            response = await invokeGeminiTts(hasStyle);
+          } catch (firstErr) {
+            if (hasStyle) {
+              response = await invokeGeminiTts(false);
+            } else {
+              throw firstErr;
+            }
           }
+          const audioPart = response.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+          const base64Audio = audioPart?.inlineData?.data;
+          if (!base64Audio) {
+            throw new Error(`Gemini TTS model "${ttsModel}" did not return audio data.`);
+          }
+          const rawBuf = Buffer.from(base64Audio, 'base64');
+          if (rawBuf.length < 100) {
+            throw new Error(`Gemini TTS model "${ttsModel}" returned truncated audio.`);
+          }
+          chunkRaw = rawBuf;
+          break;
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          modelErrors.push(`${ttsModel}: ${errMsg.slice(0, 140)}`);
         }
-        const audioPart = response.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
-        const base64Audio = audioPart?.inlineData?.data;
-        if (!base64Audio) {
-          throw new Error(`Gemini TTS model "${ttsModel}" did not return audio data.`);
-        }
-        const rawBuf = Buffer.from(base64Audio, 'base64');
-        if (rawBuf.length < 100) {
-          throw new Error(`Gemini TTS model "${ttsModel}" returned truncated audio.`);
-        }
-        const wavBuf = ensureValidWavBuffer(rawBuf, 24000, 1, 16);
-        fs.writeFileSync(outAudioPath, wavBuf);
-        return;
-      } catch (err) {
-        const errMsg = err instanceof Error ? err.message : String(err);
-        modelErrors.push(`${ttsModel}: ${errMsg.slice(0, 140)}`);
       }
+      if (!chunkRaw) {
+        throw new Error(
+          modelErrors.length > 0
+            ? `All Gemini TTS models failed (${modelErrors.join(' | ')})`
+            : 'All Gemini TTS models failed.',
+        );
+      }
+      pcmParts.push(chunks.length === 1 ? chunkRaw : stripWavHeaderToPcm(chunkRaw));
     }
-    throw new Error(
-      modelErrors.length > 0
-        ? `All Gemini TTS models failed (${modelErrors.join(' | ')})`
-        : 'All Gemini TTS models failed.',
-    );
+
+    const wavBuf =
+      chunks.length === 1
+        ? ensureValidWavBuffer(pcmParts[0], 24000, 1, 16)
+        : ensureValidWavBuffer(Buffer.concat(pcmParts), 24000, 1, 16);
+    fs.writeFileSync(outAudioPath, wavBuf);
+    return;
   }
   if (provider === 'elevenlabs') {
     if (!config.elevenLabsApiKey || !config.elevenLabsVoiceId) {
@@ -401,7 +489,7 @@ export async function generateOptionalNarration(
           'Content-Type': 'application/json',
           Accept: 'audio/mpeg',
         },
-        body: JSON.stringify({ text: cleanText }),
+        body: JSON.stringify({ text: cleanText.slice(0, 4800) }),
       },
     );
     if (!res.ok) {
@@ -689,13 +777,46 @@ function wrapAssLines(text: string, maxLineLen = 32, maxLines = 2): string {
   return lines.slice(0, maxLines).join('\\N');
 }
 
+function formatKaraokeCueLines(wrappedText: string, start: number, end: number): string {
+  const totalCs = Math.max(12, Math.round(Math.max(0.15, end - start) * 100));
+  const lines = wrappedText.split('\\N');
+  const lineWords = lines.map((line) => line.split(/\s+/).filter(Boolean));
+  const flatWords = lineWords.flat();
+  if (flatWords.length === 0) return '';
+  const weights = flatWords.map((w) => Math.max(2, w.length));
+  const totalWeight = weights.reduce((a, b) => a + b, 0) || flatWords.length;
+
+  let allocated = 0;
+  const wordDurations = flatWords.map((_, idx) => {
+    if (idx === flatWords.length - 1) {
+      return Math.max(4, totalCs - allocated);
+    }
+    const d = Math.max(4, Math.round((weights[idx] / totalWeight) * totalCs));
+    allocated += d;
+    return d;
+  });
+
+  let wordCursor = 0;
+  return lineWords
+    .map((words) =>
+      words
+        .map((w) => {
+          const cs = wordDurations[wordCursor++] ?? 10;
+          return `{\\kf${cs}}${w}`;
+        })
+        .join(' '),
+    )
+    .join('\\N');
+}
+
 function splitSegmentIntoSubtitleCues(
   text: string,
   start: number,
   end: number,
   maxCueChars = 62,
-): Array<{ start: number; end: number; wrapped: string }> {
-  const clean = cleanCaptionText(text, 360);
+  maxLineLen = 32,
+): Array<{ start: number; end: number; wrapped: string; karaoke: string }> {
+  const clean = cleanCaptionText(text, 600);
   if (!clean) return [];
   const rawClauses = clean
     .split(/(?<=[.!?,;:])\s+/)
@@ -739,10 +860,12 @@ function splitSegmentIntoSubtitleCues(
     const cSpan = idx === safeChunks.length - 1 ? Math.max(0.25, end - cursor) : (weights[idx] / totalWeight) * span;
     const cEnd = idx === safeChunks.length - 1 ? end : Math.min(end, cStart + cSpan);
     cursor = cEnd;
+    const wrapped = wrapAssLines(chunk, maxLineLen, 2);
     return {
       start: cStart,
       end: cEnd,
-      wrapped: wrapAssLines(chunk, 32, 2),
+      wrapped,
+      karaoke: formatKaraokeCueLines(wrapped, cStart, cEnd),
     };
   });
 }
@@ -777,6 +900,9 @@ export interface SuggestedRenderScene {
   key_term?: string;
   term_explanation?: string;
   relevant_example?: string;
+  emotion?: SceneEmotion;
+  action?: CharacterAction;
+  voice_style?: string;
 }
 
 /**
@@ -793,7 +919,7 @@ export function extractCaptionSegments(params: {
   const scenes = (params.suggestedScenes || []).filter((s) => (s.narration_line || s.visual_cue || '').trim());
   const scriptLines = (params.scriptText || '')
     .split(/(?<=[.!?])\s+|\n+/)
-    .map((x) => cleanCaptionText(x, 360))
+    .map((x) => cleanCaptionText(x, 600))
     .filter(Boolean);
   const hookClean = cleanCaptionText(params.hook || '', 300);
   const combinedLines =
@@ -801,7 +927,7 @@ export function extractCaptionSegments(params: {
       ? [hookClean, ...scriptLines]
       : scriptLines.length > 0
         ? scriptLines
-        : [hookClean || cleanCaptionText(params.title || 'Automated short-form video.', 200)];
+        : [hookClean || cleanCaptionText(params.title || 'Automated video.', 200)];
 
   const totalSceneNarrationWords = scenes.reduce(
     (sum, s) => sum + String(s.narration_line || '').trim().split(/\s+/).filter(Boolean).length,
@@ -812,6 +938,7 @@ export function extractCaptionSegments(params: {
     scenes.length > 0 &&
     totalSceneNarrationWords >= Math.max(scenes.length * 4, Math.round(combinedScriptWords * 0.55));
 
+  const maxFallbackLines = Math.min(24, Math.max(8, Math.ceil((Number(params.duration) || 35) / 25)));
   const chunks: Array<{
     main: string;
     cue: string;
@@ -821,6 +948,9 @@ export function extractCaptionSegments(params: {
     keyTerm?: string;
     termExplanation?: string;
     relevantExample?: string;
+    emotion?: SceneEmotion;
+    action?: CharacterAction;
+    voiceStyle?: string;
   }> =
     scenes.length > 0
       ? scenes.map((s, idx) => {
@@ -837,18 +967,21 @@ export function extractCaptionSegments(params: {
             }
           }
           return {
-            main: escapeAssText(mainLine || s.visual_cue || '', 360),
-            cue: escapeAssText(s.visual_cue || '', 140),
+            main: escapeAssText(mainLine || s.visual_cue || '', 600),
+            cue: escapeAssText(s.visual_cue || '', 160),
             imageSearchQuery: s.image_search_query,
             visualMotif: s.visual_motif,
             visualMode: s.visual_mode === 'character' ? 'character' : s.visual_mode === 'photo' ? 'photo' : undefined,
             keyTerm: s.key_term ? cleanCaptionText(s.key_term, 60) : undefined,
             termExplanation: s.term_explanation ? cleanCaptionText(s.term_explanation, 180) : undefined,
             relevantExample: s.relevant_example ? cleanCaptionText(s.relevant_example, 200) : undefined,
+            emotion: s.emotion,
+            action: s.action,
+            voiceStyle: s.voice_style,
           };
         })
-      : combinedLines.slice(0, 8).map((line) => ({
-          main: escapeAssText(line, 360),
+      : combinedLines.slice(0, maxFallbackLines).map((line) => ({
+          main: escapeAssText(line, 600),
           cue: '',
         }));
 
@@ -879,6 +1012,9 @@ export function extractCaptionSegments(params: {
       keyTerm: chunk.keyTerm,
       termExplanation: chunk.termExplanation,
       relevantExample: chunk.relevantExample,
+      emotion: chunk.emotion,
+      action: chunk.action,
+      voiceStyle: chunk.voiceStyle,
     };
   });
 }
@@ -890,7 +1026,7 @@ export function buildSrtSubtitles(params: {
   scriptText?: string;
   suggestedScenes?: SuggestedRenderScene[];
 }): string {
-  const duration = Math.min(180, Math.max(5, Number(params.duration) || 35));
+  const duration = Math.min(2400, Math.max(5, Number(params.duration) || 35));
   const segments = extractCaptionSegments({ ...params, duration });
   return segments
     .map(
@@ -914,16 +1050,19 @@ export function buildStoryboardAss(params: {
 }): string {
   const playResX = params.playResX || 1080;
   const playResY = params.playResY || 1920;
+  const isLandscape = playResX > playResY;
   const styleChoice = (params.subtitleStyle || 'Bold').toLowerCase();
-  const marginV = playResX > playResY ? 96 : 220;
-  const fontSize = playResX > playResY ? 42 : 46;
-  // Clean outline + soft shadow typography (no clunky oversized opaque boxes or garish colors)
+  const marginV = isLandscape ? 88 : 220;
+  const fontSize = isLandscape ? 42 : 46;
+  const maxCueChars = isLandscape ? 88 : 62;
+  const maxLineLen = isLandscape ? 44 : 32;
+  // Clean progressive-fill typography: SecondaryColour (crisp white) fills to PrimaryColour (sky/gold) in word sync
   const sceneStyle =
     styleChoice === 'minimal'
-      ? `Style: Scene,Noto Sans,${fontSize - 4},&H00F8FAFC,&H000000FF,&H000F172A,&H50000000,0,0,0,0,100,100,0,0,1,3,1,2,80,80,${marginV - 10},1`
+      ? `Style: Scene,DejaVu Sans,${fontSize - 4},&H00F8BD38,&H00F8FAFC,&H000F172A,&H50000000,0,0,0,0,100,100,0,0,1,3,1,2,80,80,${marginV - 10},1`
       : styleChoice === 'high contrast'
-        ? `Style: Scene,Noto Sans,${fontSize + 2},&H00FFFFFF,&H000000FF,&H00000000,&H90000000,-1,0,0,0,100,100,0,0,1,5,3,2,80,80,${marginV},1`
-        : `Style: Scene,Noto Sans,${fontSize},&H00FFFFFF,&H000000FF,&H000F172A,&H64000000,-1,0,0,0,100,100,0,0,1,4,2,2,80,80,${marginV},1`;
+        ? `Style: Scene,DejaVu Sans,${fontSize + 2},&H0047F5FB,&H00FFFFFF,&H00000000,&H90000000,-1,0,0,0,100,100,0,0,1,5,3,2,80,80,${marginV},1`
+        : `Style: Scene,DejaVu Sans,${fontSize},&H0038BDF8,&H00FFFFFF,&H000F172A,&H64000000,-1,0,0,0,100,100,0,0,1,4,2,2,80,80,${marginV},1`;
 
   const header = `[Script Info]
 ScriptType: v4.00+
@@ -942,10 +1081,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
   const lines: string[] = [];
   const segments = params.segments || extractCaptionSegments(params);
   segments.forEach((seg) => {
-    const cues = splitSegmentIntoSubtitleCues(seg.main, seg.start, seg.end);
+    const cues = splitSegmentIntoSubtitleCues(seg.main, seg.start, seg.end, maxCueChars, maxLineLen);
     cues.forEach((cue) => {
-      if (cue.wrapped) {
-        lines.push(`Dialogue: 0,${formatAssTime(cue.start)},${formatAssTime(cue.end)},Scene,,0,0,0,,${cue.wrapped}`);
+      if (cue.karaoke || cue.wrapped) {
+        lines.push(`Dialogue: 0,${formatAssTime(cue.start)},${formatAssTime(cue.end)},Scene,,0,0,0,,${cue.karaoke || cue.wrapped}`);
       }
     });
   });
@@ -1129,6 +1268,7 @@ export async function runPersistentRenderJob(
 
   let narrationPath: string | null = null;
   let audioDuration: number | null = null;
+  let exactSceneTimedSegments: SceneTimingSegment[] | null = null;
   const requestedTts = (params.ttsProvider || config.ttsProvider || 'none').toLowerCase();
   const activeTtsProvider =
     params.includeNarration && requestedTts === 'none' && config.geminiApiKey ? 'gemini' : requestedTts;
@@ -1147,12 +1287,64 @@ export async function runPersistentRenderJob(
       try {
         appendJobLog(`Generating voiceover (${activeTtsProvider}, voice=${params.ttsVoice || config.geminiTtsVoice})...`, 12);
         const candidateAudioPath = outputPath.replace(/\.mp4$/, activeTtsProvider === 'gemini' ? '.wav' : '.mp3');
-        await generateOptionalNarration(spokenText, candidateAudioPath, activeTtsProvider, {
-          voiceName: params.ttsVoice,
-          styleTone: params.tone,
+        const prelimSegments = extractCaptionSegments({
+          duration: baseDuration,
+          title: params.title,
+          hook: params.hook,
+          scriptText: params.scriptText,
+          suggestedScenes: params.suggestedScenes,
         });
-        narrationPath = candidateAudioPath;
-        audioDuration = await probeMediaDuration(candidateAudioPath);
+
+        // When using Gemini TTS across multiple scenes with expressive moods/styles, synthesize each scene
+        // with its matching vocal style and lock caption/scene start & end times to the actual spoken WAV chunk duration!
+        if (activeTtsProvider === 'gemini' && prelimSegments.length >= 2 && prelimSegments.length <= 24) {
+          fs.mkdirSync(sceneWorkDir, { recursive: true });
+          const pcmParts: Buffer[] = [];
+          const syncedSegments: SceneTimingSegment[] = [];
+          let cumulativeSec = 0;
+
+          for (let si = 0; si < prelimSegments.length; si++) {
+            const seg = prelimSegments[si];
+            const chunkPath = path.join(sceneWorkDir, `tts-seg-${String(si).padStart(2, '0')}.wav`);
+            const chunkStyle = resolveTtsStyleTone(seg.emotion, seg.voiceStyle, params.tone);
+            await generateOptionalNarration(seg.main || spokenText, chunkPath, 'gemini', {
+              voiceName: params.ttsVoice,
+              styleTone: chunkStyle,
+            });
+            const chunkBuf = fs.readFileSync(chunkPath);
+            const pcm = stripWavHeaderToPcm(chunkBuf);
+            const probedChunkSec = await probeMediaDuration(chunkPath);
+            const exactChunkSec =
+              probedChunkSec && probedChunkSec > 0
+                ? probedChunkSec
+                : Math.max(0.4, pcm.length / (24000 * 2));
+            fs.rmSync(chunkPath, { force: true });
+
+            pcmParts.push(pcm);
+            const start = Math.round(cumulativeSec * 100) / 100;
+            cumulativeSec += exactChunkSec;
+            const end = Math.round(cumulativeSec * 100) / 100;
+            syncedSegments.push({
+              ...seg,
+              start,
+              end,
+            });
+          }
+
+          const masterWav = ensureValidWavBuffer(Buffer.concat(pcmParts), 24000, 1, 16);
+          fs.writeFileSync(candidateAudioPath, masterWav);
+          narrationPath = candidateAudioPath;
+          audioDuration = (await probeMediaDuration(candidateAudioPath)) || Math.round(cumulativeSec * 10) / 10;
+          exactSceneTimedSegments = syncedSegments;
+        } else {
+          await generateOptionalNarration(spokenText, candidateAudioPath, activeTtsProvider, {
+            voiceName: params.ttsVoice,
+            styleTone: resolveTtsStyleTone(undefined, undefined, params.tone),
+          });
+          narrationPath = candidateAudioPath;
+          audioDuration = await probeMediaDuration(candidateAudioPath);
+        }
+
         appendJobLog(
           `Voiceover ready (${audioDuration ? `${audioDuration}s` : 'duration probed'}) via ${activeTtsProvider}.`,
           22,
@@ -1161,6 +1353,7 @@ export async function runPersistentRenderJob(
         const errMsg = redactSecrets(ttsErr);
         narrationPath = null;
         audioDuration = null;
+        exactSceneTimedSegments = null;
         appendJobLog(`Voiceover unavailable (${activeTtsProvider}): ${errMsg}. Continuing render with synced visuals & burned captions.`, 20);
         if (db.open) {
           addOwnerLog(db, params.ownerUid, 'media', `Voiceover fallback for content #${params.contentId} (${activeTtsProvider}): ${errMsg.slice(0, 220)}`, params.channelId, 'WARN');
@@ -1180,17 +1373,20 @@ export async function runPersistentRenderJob(
     ? Math.min(duration, audioDuration)
     : duration;
 
-  const segments = extractCaptionSegments({
-    duration: captionSyncDuration,
-    title: params.title,
-    hook: params.hook,
-    scriptText: params.scriptText,
-    suggestedScenes: params.suggestedScenes,
-  });
+  const segments =
+    exactSceneTimedSegments && exactSceneTimedSegments.length > 0
+      ? exactSceneTimedSegments
+      : extractCaptionSegments({
+          duration: captionSyncDuration,
+          title: params.title,
+          hook: params.hook,
+          scriptText: params.scriptText,
+          suggestedScenes: params.suggestedScenes,
+        });
 
   // Ensure last scene visual visually fills through the end of the video
   const visualSegments = segments.map((s, idx) =>
-    idx === segments.length - 1 ? { ...s, end: duration } : s,
+    idx === segments.length - 1 ? { ...s, end: Math.max(s.end, duration) } : s,
   );
 
   const motionPreset = resolveCampaignMotionPreset(params.campaignStyle);
@@ -1263,123 +1459,130 @@ export async function runPersistentRenderJob(
   const safeAssFilterPath = assPath.replace(/\\/g, '/').replace(/:/g, '\\:');
   const renderMode: 'user_footage' | 'ai_synthesized' = resolvedInput ? 'user_footage' : 'ai_synthesized';
 
-  const runFfmpeg = (encoder: 'h264_nvenc' | 'libx264'): Promise<void> =>
+  const runSinglePassFfmpeg = (
+    encoder: 'h264_nvenc' | 'libx264',
+    customArgs?: string[],
+    progressRange: [number, number] = [35, 99],
+  ): Promise<void> =>
     new Promise((resolve, reject) => {
       const subtitleFilter = burnSubtitles ? `ass=${safeAssFilterPath},` : '';
       const progressDrawbox = `drawbox=x=0:y=${outHeight - 16}:w=iw*(t/${duration}):h=16:color=${motionPreset.accentHex}@0.95:t=fill`;
 
-      const inputArgs: string[] = [];
-      const filterParts: string[] = [];
-      let audioInputIndex = 1;
-
-      if (resolvedInput) {
-        inputArgs.push('-stream_loop', '-1', '-i', resolvedInput);
-        audioInputIndex = 1;
-        filterParts.push(
-          `[0:v]scale=${outWidth}:${outHeight}:force_original_aspect_ratio=increase:flags=bilinear,crop=${outWidth}:${outHeight},fps=24,eq=brightness=-0.06:contrast=1.06[basev]`,
-        );
+      let args: string[];
+      if (customArgs) {
+        args = customArgs;
       } else {
-        const minSegDur = sceneVisuals.reduce((min, sv, idx) => {
-          const isLast = idx === sceneVisuals.length - 1;
-          const d = Math.max(0.6, (isLast ? duration : sv.end) - sv.start);
-          return Math.min(min, d);
-        }, duration);
-        const fadeDur =
-          sceneVisuals.length > 1 && minSegDur >= 1.25
-            ? Math.min(0.35, Math.floor(minSegDur * 0.25 * 20) / 20)
-            : 0;
+        const inputArgs: string[] = [];
+        const filterParts: string[] = [];
+        let audioInputIndex = 1;
 
-        sceneVisuals.forEach((sv, idx) => {
-          const isLast = idx === sceneVisuals.length - 1;
-          const rawSegDur = Math.max(0.6, (isLast ? duration : sv.end) - sv.start);
-          const inputDur = !isLast && fadeDur > 0 ? rawSegDur + fadeDur : rawSegDur;
-          if (sv.framePaths && sv.framePaths.length > 1) {
-            const concatPath = path.join(sceneWorkDir, `scene-${String(idx).padStart(2, '0')}-anim.txt`);
-            const lines = ['ffconcat version 1.0'];
-            for (const fp of sv.framePaths) {
-              const escaped = fp.replace(/'/g, "'\\''");
-              lines.push(`file '${escaped}'`);
-              lines.push('duration 0.22');
-            }
-            // Append final frame path for concat demuxer cleanly
-            lines.push(`file '${sv.framePaths[sv.framePaths.length - 1].replace(/'/g, "'\\''")}'`);
-            lines.push('duration 0.22');
-            fs.writeFileSync(concatPath, `${lines.join('\n')}\n`, 'utf8');
-            inputArgs.push('-stream_loop', '-1', '-f', 'concat', '-safe', '0', '-i', concatPath);
-            filterParts.push(
-              `[${idx}:v]trim=duration=${inputDur.toFixed(3)},setpts=PTS-STARTPTS,scale=${outWidth}:${outHeight},fps=24,format=yuv420p,setsar=1,settb=1/24[v${idx}]`,
-            );
-          } else {
-            inputArgs.push('-loop', '1', '-framerate', '24', '-t', inputDur.toFixed(3), '-i', sv.imagePath);
-            filterParts.push(`[${idx}:v]${buildSceneZoompanFilter(idx, motionPreset.zoomStep, outWidth, outHeight)}[v${idx}]`);
-          }
-        });
-        audioInputIndex = sceneVisuals.length;
-
-        if (sceneVisuals.length === 1) {
-          filterParts.push('[v0]null[basev]');
-        } else if (fadeDur >= 0.15) {
-          let prevNode = '[v0]';
-          for (let i = 0; i < sceneVisuals.length - 1; i++) {
-            const transition = motionPreset.transitions[i % motionPreset.transitions.length] || 'fade';
-            const offset = Math.max(0.1, sceneVisuals[i + 1].start).toFixed(3);
-            const isLastPair = i === sceneVisuals.length - 2;
-            const outNode = isLastPair ? '[basev]' : `[xf${i}]`;
-            filterParts.push(
-              `${prevNode}[v${i + 1}]xfade=transition=${transition}:duration=${fadeDur.toFixed(3)}:offset=${offset},fps=24,settb=1/24${outNode}`,
-            );
-            prevNode = outNode;
-          }
+        if (resolvedInput) {
+          inputArgs.push('-stream_loop', '-1', '-i', resolvedInput);
+          audioInputIndex = 1;
+          filterParts.push(
+            `[0:v]scale=${outWidth}:${outHeight}:force_original_aspect_ratio=increase:flags=bilinear,crop=${outWidth}:${outHeight},fps=24,eq=brightness=-0.06:contrast=1.06[basev]`,
+          );
         } else {
-          const streamLabels = sceneVisuals.map((_, i) => `[v${i}]`).join('');
-          filterParts.push(`${streamLabels}concat=n=${sceneVisuals.length}:v=1:a=0,fps=24,settb=1/24[basev]`);
+          const minSegDur = sceneVisuals.reduce((min, sv, idx) => {
+            const isLast = idx === sceneVisuals.length - 1;
+            const d = Math.max(0.6, (isLast ? duration : sv.end) - sv.start);
+            return Math.min(min, d);
+          }, duration);
+          const fadeDur =
+            sceneVisuals.length > 1 && minSegDur >= 1.25
+              ? Math.min(0.35, Math.floor(minSegDur * 0.25 * 20) / 20)
+              : 0;
+
+          sceneVisuals.forEach((sv, idx) => {
+            const isLast = idx === sceneVisuals.length - 1;
+            const rawSegDur = Math.max(0.6, (isLast ? duration : sv.end) - sv.start);
+            const inputDur = !isLast && fadeDur > 0 ? rawSegDur + fadeDur : rawSegDur;
+            if (sv.framePaths && sv.framePaths.length > 1) {
+              const concatPath = path.join(sceneWorkDir, `scene-${String(idx).padStart(2, '0')}-anim.txt`);
+              const lines = ['ffconcat version 1.0'];
+              for (const fp of sv.framePaths) {
+                const escaped = fp.replace(/'/g, "'\\''");
+                lines.push(`file '${escaped}'`);
+                lines.push('duration 0.22');
+              }
+              lines.push(`file '${sv.framePaths[sv.framePaths.length - 1].replace(/'/g, "'\\''")}'`);
+              lines.push('duration 0.22');
+              fs.writeFileSync(concatPath, `${lines.join('\n')}\n`, 'utf8');
+              inputArgs.push('-stream_loop', '-1', '-f', 'concat', '-safe', '0', '-i', concatPath);
+              filterParts.push(
+                `[${idx}:v]trim=duration=${inputDur.toFixed(3)},setpts=PTS-STARTPTS,scale=${outWidth}:${outHeight},fps=24,format=yuv420p,setsar=1,settb=1/24[v${idx}]`,
+              );
+            } else {
+              inputArgs.push('-loop', '1', '-framerate', '24', '-t', inputDur.toFixed(3), '-i', sv.imagePath);
+              filterParts.push(`[${idx}:v]${buildSceneZoompanFilter(idx, motionPreset.zoomStep, outWidth, outHeight)}[v${idx}]`);
+            }
+          });
+          audioInputIndex = sceneVisuals.length;
+
+          if (sceneVisuals.length === 1) {
+            filterParts.push('[v0]null[basev]');
+          } else if (fadeDur >= 0.15) {
+            let prevNode = '[v0]';
+            for (let i = 0; i < sceneVisuals.length - 1; i++) {
+              const transition = motionPreset.transitions[i % motionPreset.transitions.length] || 'fade';
+              const offset = Math.max(0.1, sceneVisuals[i + 1].start).toFixed(3);
+              const isLastPair = i === sceneVisuals.length - 2;
+              const outNode = isLastPair ? '[basev]' : `[xf${i}]`;
+              filterParts.push(
+                `${prevNode}[v${i + 1}]xfade=transition=${transition}:duration=${fadeDur.toFixed(3)}:offset=${offset},fps=24,settb=1/24${outNode}`,
+              );
+              prevNode = outNode;
+            }
+          } else {
+            const streamLabels = sceneVisuals.map((_, i) => `[v${i}]`).join('');
+            filterParts.push(`${streamLabels}concat=n=${sceneVisuals.length}:v=1:a=0,fps=24,settb=1/24[basev]`);
+          }
         }
+
+        if (narrationPath) {
+          inputArgs.push('-i', narrationPath);
+          filterParts.push(`[${audioInputIndex}:a:0]${buildVoiceoverAudioFilter(params.ttsEffect)},apad[aout]`);
+          filterParts.push(`[basev]${subtitleFilter}${progressDrawbox}[vout]`);
+        } else {
+          inputArgs.push('-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo');
+          filterParts.push(`[basev]${subtitleFilter}${progressDrawbox}[vout]`);
+        }
+
+        const filterComplex = filterParts.join(';');
+        args = [
+          '-y',
+          '-nostats',
+          '-progress',
+          'pipe:1',
+          ...inputArgs,
+          '-filter_complex',
+          filterComplex,
+          '-map',
+          '[vout]',
+          '-map',
+          narrationPath ? '[aout]' : `${audioInputIndex}:a:0`,
+          '-t',
+          String(duration),
+          '-c:v',
+          encoder,
+          ...(encoder === 'libx264'
+            ? ['-preset', 'ultrafast', '-tune', 'zerolatency', '-crf', '24', '-threads', '0']
+            : ['-preset', 'p4']),
+          '-pix_fmt',
+          'yuv420p',
+          '-r',
+          '24',
+          '-c:a',
+          'aac',
+          '-ar',
+          '48000',
+          '-b:a',
+          '128k',
+          '-movflags',
+          '+faststart',
+          outputPath,
+        ];
       }
-
-      if (narrationPath) {
-        inputArgs.push('-i', narrationPath);
-        filterParts.push(`[${audioInputIndex}:a:0]${buildVoiceoverAudioFilter(params.ttsEffect)},apad[aout]`);
-        filterParts.push(`[basev]${subtitleFilter}${progressDrawbox}[vout]`);
-      } else {
-        inputArgs.push('-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo');
-        filterParts.push(`[basev]${subtitleFilter}${progressDrawbox}[vout]`);
-      }
-
-      const filterComplex = filterParts.join(';');
-
-      const args = [
-        '-y',
-        '-nostats',
-        '-progress',
-        'pipe:1',
-        ...inputArgs,
-        '-filter_complex',
-        filterComplex,
-        '-map',
-        '[vout]',
-        '-map',
-        narrationPath ? '[aout]' : `${audioInputIndex}:a:0`,
-        '-t',
-        String(duration),
-        '-c:v',
-        encoder,
-        ...(encoder === 'libx264'
-          ? ['-preset', 'ultrafast', '-tune', 'zerolatency', '-crf', '24', '-threads', '0']
-          : ['-preset', 'p4']),
-        '-pix_fmt',
-        'yuv420p',
-        '-r',
-        '24',
-        '-c:a',
-        'aac',
-        '-ar',
-        '48000',
-        '-b:a',
-        '128k',
-        '-movflags',
-        '+faststart',
-        outputPath,
-      ];
 
       const { bin: ffmpegBin } = resolveFfmpegBinary();
       const child = spawn(ffmpegBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -1413,10 +1616,11 @@ export async function runPersistentRenderJob(
         },
       });
 
-      let lastReportedProgress = 35;
+      const [minPct, maxPct] = progressRange;
+      let lastReportedProgress = minPct;
       let lastProgressWriteAt = 0;
       const updateRenderProgress = (pct: number, force = false) => {
-        const clamped = Math.min(99, Math.max(36, Math.round(pct)));
+        const clamped = Math.min(maxPct, Math.max(minPct + 1, Math.round(pct)));
         if (clamped <= lastReportedProgress) return;
         const nowMs = Date.now();
         if (!force && clamped - lastReportedProgress < 3 && nowMs - lastProgressWriteAt < 350) {
@@ -1450,17 +1654,17 @@ export async function runPersistentRenderJob(
             if (Number.isFinite(us) && us >= 0) {
               const renderedSec = us / 1_000_000;
               const ratio = Math.max(0, Math.min(1, renderedSec / duration));
-              updateRenderProgress(35 + ratio * 63);
+              updateRenderProgress(minPct + ratio * (maxPct - minPct));
             }
           } else if (line.startsWith('out_time=')) {
             const m = line.slice('out_time='.length).match(/^(\d+):(\d+):(\d+(?:\.\d+)?)$/);
             if (m) {
               const renderedSec = Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
               const ratio = Math.max(0, Math.min(1, renderedSec / duration));
-              updateRenderProgress(35 + ratio * 63);
+              updateRenderProgress(minPct + ratio * (maxPct - minPct));
             }
           } else if (line === 'progress=end') {
-            updateRenderProgress(99, true);
+            updateRenderProgress(maxPct, true);
           }
         }
       });
@@ -1473,11 +1677,11 @@ export async function runPersistentRenderJob(
         if (timeMatch) {
           const renderedSec = Number(timeMatch[1]) * 3600 + Number(timeMatch[2]) * 60 + Number(timeMatch[3]);
           const ratio = Math.max(0, Math.min(1, renderedSec / duration));
-          updateRenderProgress(35 + ratio * 63);
+          updateRenderProgress(minPct + ratio * (maxPct - minPct));
         }
       });
 
-      const timeoutMs = Math.max(240000, Math.round(duration * 4000));
+      const timeoutMs = Math.max(240000, Math.round(duration * 6000));
       const timeout = setTimeout(() => {
         timedOut = true;
         terminateChild();
@@ -1513,14 +1717,141 @@ export async function runPersistentRenderJob(
           reject(new Error(`FFmpeg render exceeded ${Math.round(timeoutMs / 1000)}s timeout.`));
         } else if (canceledByUser || signal === 'SIGTERM' || signal === 'SIGKILL') {
           reject(new Error('Render job was canceled.'));
-        } else if (code === 0 && fs.existsSync(outputPath)) {
-          updateRenderProgress(99, true);
+        } else if (code === 0) {
+          updateRenderProgress(maxPct, true);
           resolve();
         } else {
           reject(new Error(`FFmpeg (${encoder}) exited with code ${code}: ${stderrTail.slice(-300)}`));
         }
       });
     });
+
+  // For long-form videos (>8 scenes), pre-encode each scene individually in bounded memory & concat cleanly
+  // before a single audio + ASS subtitle mastering pass so 10-40 minute renders never OOM or fail xfade offsets.
+  const runFfmpeg = async (encoder: 'h264_nvenc' | 'libx264'): Promise<void> => {
+    if (resolvedInput || sceneVisuals.length <= 8) {
+      await runSinglePassFfmpeg(encoder, undefined, [35, 99]);
+      if (!fs.existsSync(outputPath)) {
+        throw new Error('FFmpeg completed without writing the final MP4 output.');
+      }
+      return;
+    }
+
+    const segPaths: string[] = [];
+    for (let idx = 0; idx < sceneVisuals.length; idx++) {
+      const sv = sceneVisuals[idx];
+      const isLast = idx === sceneVisuals.length - 1;
+      const segDur = Math.max(0.6, (isLast ? duration : sv.end) - sv.start);
+      const segOutPath = path.join(sceneWorkDir, `seg-${String(idx).padStart(2, '0')}.mp4`);
+      const segArgs: string[] = ['-y', '-nostats', '-progress', 'pipe:1'];
+      if (sv.framePaths && sv.framePaths.length > 1) {
+        const concatPath = path.join(sceneWorkDir, `scene-${String(idx).padStart(2, '0')}-anim.txt`);
+        const lines = ['ffconcat version 1.0'];
+        for (const fp of sv.framePaths) {
+          lines.push(`file '${fp.replace(/'/g, "'\\''")}'`);
+          lines.push('duration 0.22');
+        }
+        lines.push(`file '${sv.framePaths[sv.framePaths.length - 1].replace(/'/g, "'\\''")}'`);
+        lines.push('duration 0.22');
+        fs.writeFileSync(concatPath, `${lines.join('\n')}\n`, 'utf8');
+        segArgs.push(
+          '-stream_loop',
+          '-1',
+          '-f',
+          'concat',
+          '-safe',
+          '0',
+          '-i',
+          concatPath,
+          '-t',
+          segDur.toFixed(3),
+          '-vf',
+          `trim=duration=${segDur.toFixed(3)},setpts=PTS-STARTPTS,scale=${outWidth}:${outHeight},fps=24,format=yuv420p,setsar=1`,
+        );
+      } else {
+        segArgs.push(
+          '-loop',
+          '1',
+          '-framerate',
+          '24',
+          '-t',
+          segDur.toFixed(3),
+          '-i',
+          sv.imagePath,
+          '-t',
+          segDur.toFixed(3),
+          '-vf',
+          buildSceneZoompanFilter(idx, motionPreset.zoomStep, outWidth, outHeight),
+        );
+      }
+      segArgs.push(
+        '-an',
+        '-c:v',
+        encoder,
+        ...(encoder === 'libx264'
+          ? ['-preset', 'ultrafast', '-tune', 'zerolatency', '-crf', '24', '-threads', '0']
+          : ['-preset', 'p4']),
+        '-pix_fmt',
+        'yuv420p',
+        '-r',
+        '24',
+        segOutPath,
+      );
+      const startPct = 35 + Math.round((idx / sceneVisuals.length) * 40);
+      const endPct = 35 + Math.round(((idx + 1) / sceneVisuals.length) * 40);
+      await runSinglePassFfmpeg(encoder, segArgs, [startPct, endPct]);
+      segPaths.push(segOutPath);
+    }
+
+    const allConcatTxt = path.join(sceneWorkDir, 'all-segments.txt');
+    fs.writeFileSync(
+      allConcatTxt,
+      `${segPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join('\n')}\n`,
+      'utf8',
+    );
+    const subtitleFilter = burnSubtitles ? `ass=${safeAssFilterPath},` : '';
+    const progressDrawbox = `drawbox=x=0:y=${outHeight - 16}:w=iw*(t/${duration}):h=16:color=${motionPreset.accentHex}@0.95:t=fill`;
+    const filterComplexParts: string[] = [`[0:v]${subtitleFilter}${progressDrawbox}[vout]`];
+    const finalArgs: string[] = ['-y', '-nostats', '-progress', 'pipe:1', '-f', 'concat', '-safe', '0', '-i', allConcatTxt];
+    if (narrationPath) {
+      finalArgs.push('-i', narrationPath);
+      filterComplexParts.push(`[1:a:0]${buildVoiceoverAudioFilter(params.ttsEffect)},apad[aout]`);
+    } else {
+      finalArgs.push('-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo');
+    }
+    finalArgs.push(
+      '-filter_complex',
+      filterComplexParts.join(';'),
+      '-map',
+      '[vout]',
+      '-map',
+      narrationPath ? '[aout]' : '1:a:0',
+      '-t',
+      String(duration),
+      '-c:v',
+      encoder,
+      ...(encoder === 'libx264'
+        ? ['-preset', 'ultrafast', '-tune', 'zerolatency', '-crf', '24', '-threads', '0']
+        : ['-preset', 'p4']),
+      '-pix_fmt',
+      'yuv420p',
+      '-r',
+      '24',
+      '-c:a',
+      'aac',
+      '-ar',
+      '48000',
+      '-b:a',
+      '128k',
+      '-movflags',
+      '+faststart',
+      outputPath,
+    );
+    await runSinglePassFfmpeg(encoder, finalArgs, [76, 99]);
+    if (!fs.existsSync(outputPath)) {
+      throw new Error('FFmpeg completed without writing the final MP4 output.');
+    }
+  };
 
   let usedEncoder: 'h264_nvenc' | 'libx264' = toolchain.nvencAvailable ? 'h264_nvenc' : 'libx264';
   appendJobLog(

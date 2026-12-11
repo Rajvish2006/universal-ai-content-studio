@@ -18,7 +18,13 @@ import {
 } from '../server/services/llm.ts';
 import { getMediaStorageStatus, isValidDefaultBucketUrl } from '../server/services/storage.ts';
 import { buildGoogleNewsRssUrl, evaluateTrendForChannelPlan, filterAndScoreTrendsForChannel, parseFeedXml } from '../server/services/research.ts';
-import { buildMonthScheduleSlots, planChannelMonth } from '../server/services/autopilot.ts';
+import {
+  buildMonthScheduleSlots,
+  buildRollingWaveSlots,
+  planChannelMonth,
+  resolveContentFormatSpec,
+} from '../server/services/autopilot.ts';
+import { computeScheduleTimerSnapshot, getLocalDatePartsInTimezone } from '../server/services/timezone.ts';
 import { assertSafeExternalHttpUrl, decryptJson, encryptJson, signOAuthState, verifyOAuthState } from '../server/security.ts';
 import {
   isWithinChannelPublishWindow,
@@ -27,8 +33,8 @@ import {
   setSchedulerPaused,
 } from '../server/services/scheduler.ts';
 import { publishToInstagramReel, publishToYouTube } from '../server/services/publishing.ts';
-import { getRedirectUri, isLegacyDeadPort8000Redirect } from '../server/services/oauth.ts';
-import { EXPORTS_DIR, config, validateOllamaUrl } from '../server/config.ts';
+import { getRedirectUri, handleOAuthCallback, isLegacyDeadPort8000Redirect } from '../server/services/oauth.ts';
+import { ASSETS_DIR, EXPORTS_DIR, config, validateOllamaUrl } from '../server/config.ts';
 import { Resvg } from '@resvg/resvg-js';
 import {
   buildGeminiTtsModelChain,
@@ -4633,14 +4639,20 @@ test('Multi-Tenant RBAC, Emergency Stop, Audit Logs & Windows Worker Outbound Qu
     });
     assert.equal(workerBlockedAdmin.status, 403);
 
+    const bundleRes = await fetch(`${srv.baseUrl}/v1/worker/bundle`, {
+      headers: { Authorization: `Bearer ${workerReg.worker_token}` },
+    });
+    assert.equal(bundleRes.status, 200);
+    const bundleJson = await bundleRes.json();
+    assert.ok(bundleJson.files['worker.py']);
+    assert.ok(bundleJson.files['config.py']);
+
     const lease1 = await fetch(`${srv.baseUrl}/v1/worker/jobs/lease`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${workerReg.worker_token}` },
       body: JSON.stringify({
-        supported_job_types: ['render_local'],
-        hardware: { gpu_name: 'NVIDIA RTX 3060', vram_total_mb: 12288, ram_percent: 42 },
-        ollama_models: ['qwen3:8b', 'qwen3:4b', 'llama3.2:latest', 'nomic-embed-text'],
-        active_ollama_model: 'qwen3:8b',
+        capabilities: ['render_local', 'generate_local'],
+        telemetry: { gpu_name: 'Tesla T4', gpu_vram_used_mb: 128, gpu_vram_total_mb: 15360, ram_percent: 38, ollama_models: ['qwen3:8b', 'qwen3:4b'] },
       }),
     });
     assert.equal(lease1.status, 200);
@@ -4656,6 +4668,23 @@ test('Multi-Tenant RBAC, Emergency Stop, Audit Logs & Windows Worker Outbound Qu
     });
     assert.equal((await lease2.json()).job, null);
 
+    // Uploading a subtitle artifact using kind='subtitles_srt' must normalize to file_kind='subtitle'
+    const srtForm = new FormData();
+    srtForm.append('lease_token', lease1Json.job.lease_token);
+    srtForm.append('kind', 'subtitles_srt');
+    srtForm.append('file', new Blob(['1\n00:00:00,000 --> 00:00:02,000\nHello Kaggle\n'], { type: 'text/plain' }), 'captions.srt');
+    const srtUploadRes = await fetch(`${srv.baseUrl}/v1/worker/jobs/${enqJson.job_id}/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${workerReg.worker_token}` },
+      body: srtForm,
+    });
+    assert.equal(srtUploadRes.status, 200);
+    const srtUploadJson = await srtUploadRes.json();
+    assert.equal(srtUploadJson.file_kind, 'subtitle');
+    if (srtUploadJson.path && fs.existsSync(srtUploadJson.path)) {
+      fs.rmSync(srtUploadJson.path, { force: true });
+    }
+
     const hb = await fetch(`${srv.baseUrl}/v1/worker/jobs/${enqJson.job_id}/heartbeat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${workerReg.worker_token}` },
@@ -4663,7 +4692,7 @@ test('Multi-Tenant RBAC, Emergency Stop, Audit Logs & Windows Worker Outbound Qu
         lease_token: lease1Json.job.lease_token,
         progress: 55,
         stage: 'ffmpeg_nvenc',
-        log_line: 'Encoding 1080p stream with h264_nvenc',
+        logs: ['Checking Tesla T4 telemetry', 'Encoding 1080p stream with h264_nvenc'],
       }),
     });
     assert.equal(hb.status, 200);
@@ -5168,10 +5197,958 @@ test('Regression: Background async render reads content_format/execution_target 
   }
 });
 
+test('Regression: Instagram OAuth validation, Invalid platform app hint, orphaned ready recovery, & worker asset metadata', async () => {
+  setSchedulerPaused(true);
+  const { db, tmpDir } = makeTempDb();
+  const srv = await startTestServer(db);
+  const prevMetaId = config.metaAppId;
+  const prevMetaSecret = config.metaAppSecret;
+  const safeAssetDir = path.join(ASSETS_DIR, 'user_a_uid');
 
+  try {
+    // 1. Create an Instagram channel
+    const chRes = await fetch(`${srv.baseUrl}/api/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        name: 'Instagram Validation Channel',
+        platform: 'instagram',
+        niche_id: 2,
+        posts_per_day: 1,
+      }),
+    });
+    assert.equal(chRes.status, 201);
+    const channel = await chRes.json();
 
+    // 2. Non-numeric META_APP_ID must fail loudly with 422 and Instagram App ID instructions
+    config.metaAppId = 'not-a-numeric-app-id';
+    config.metaAppSecret = 'secret_abc';
 
+    const settingsBad = await (
+      await fetch(`${srv.baseUrl}/api/settings`, { headers: { Authorization: 'Bearer token-user-a' } })
+    ).json();
+    assert.equal(settingsBad.meta_oauth_configured, true);
+    assert.equal(settingsBad.meta_oauth_status.app_id_valid, false);
+    assert.ok(String(settingsBad.meta_oauth_status.issue).includes('Instagram App ID'));
 
+    const startBad = await fetch(`${srv.baseUrl}/api/oauth/instagram/start?channel_id=${channel.id}`, {
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(startBad.status, 422);
+    const badJson = await startBad.json();
+    assert.ok(String(badJson.detail).includes('Instagram App ID'));
 
+    // 3. Valid numeric Instagram App ID succeeds & generates instagram.com/oauth/authorize URL with single-use state
+    config.metaAppId = '123456789012345';
+    const settingsGood = await (
+      await fetch(`${srv.baseUrl}/api/settings`, { headers: { Authorization: 'Bearer token-user-a' } })
+    ).json();
+    assert.equal(settingsGood.meta_oauth_status.app_id_valid, true);
+    assert.equal(settingsGood.meta_oauth_status.issue, null);
 
+    const startGood = await fetch(`${srv.baseUrl}/api/oauth/instagram/start?channel_id=${channel.id}`, {
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(startGood.status, 200);
+    const goodJson = await startGood.json();
+    assert.ok(String(goodJson.auth_url).startsWith('https://www.instagram.com/oauth/authorize?'));
+    const parsedAuthUrl = new URL(goodJson.auth_url);
+    const state = parsedAuthUrl.searchParams.get('state') || '';
+    assert.ok(state.length > 10);
 
+    // 4. Invalid platform app error from Meta callback includes actionable setup hint
+    await assert.rejects(
+      () =>
+        handleOAuthCallback(db, 'instagram', {
+          state,
+          error: 'access_denied',
+          error_description: 'Invalid Request: Request parameters are invalid: Invalid platform app',
+        }),
+      (err: Error) =>
+        err.message.includes('Invalid platform app') && err.message.includes('API setup with Instagram login'),
+    );
+
+    // 5. Orphaned status='ready' without rendered_path or staged_video_url resets safely to 'draft' in recoverInterruptedJobs & workspace restore
+    const now = new Date().toISOString();
+    const orphanRes = db
+      .prepare(
+        `INSERT INTO content_projects (
+           tenant_id, owner_uid, channel_id, title, hook, topic, duration_seconds,
+           script, description, approval_status, status, rendered_path, staged_video_url, created_at, updated_at
+         ) VALUES ('ten_user_a_uid', 'user_a_uid', ?, 'Orphan IG Video', 'Hook', 'AI', 30, 'Script.', 'Desc.', 'approved', 'ready', NULL, NULL, ?, ?)`,
+      )
+      .run(channel.id, now, now);
+    const orphanId = Number(orphanRes.lastInsertRowid);
+
+    const recovered = recoverInterruptedJobs(db);
+    assert.ok(recovered >= 1);
+    const orphanRow = db.prepare('SELECT status FROM content_projects WHERE id = ?').get(orphanId) as { status: string };
+    assert.equal(orphanRow.status, 'draft');
+
+    // Workspace restore must not restore status='ready' when stagedVideoUrl is empty
+    const restoreRes = await fetch(`${srv.baseUrl}/api/workspace/restore`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        channels: [
+          {
+            id: 'cloud_ig_ch_orphan',
+            name: 'Restored IG Channel',
+            platform: 'instagram',
+            nicheName: 'Technology',
+          },
+        ],
+        drafts: [
+          {
+            id: 'cloud_ig_draft_orphan',
+            channelId: 'cloud_ig_ch_orphan',
+            title: 'Restored Unstaged IG Draft',
+            topic: 'AI',
+            script: 'Script text.',
+            status: 'ready',
+            approvalStatus: 'approved',
+            stagedVideoUrl: '',
+          },
+        ],
+      }),
+    });
+    assert.equal(restoreRes.status, 200);
+    const restoredRow = db
+      .prepare("SELECT status FROM content_projects WHERE cloud_id = 'cloud_ig_draft_orphan'")
+      .get() as { status: string };
+    assert.equal(restoredRow.status, 'draft');
+
+    // 6. Worker asset download uses media_assets.metadata_json instead of non-existent filename column
+    const regRes = await fetch(`${srv.baseUrl}/api/workers/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ device_name: 'AssetCheckWorker' }),
+    });
+    assert.equal(regRes.status, 201);
+    const workerCreds = await regRes.json();
+
+    fs.mkdirSync(safeAssetDir, { recursive: true });
+    const assetFilePath = path.join(safeAssetDir, 'test-clip-1.txt');
+    fs.writeFileSync(assetFilePath, 'asset-payload-ok', 'utf-8');
+
+    const assetIns = db
+      .prepare(
+        `INSERT INTO media_assets (owner_uid, channel_id, asset_type, mime_type, rights, path, metadata_json, created_at)
+         VALUES ('user_a_uid', ?, 'video', 'text/plain', 'user_owned', ?, ?, ?)`,
+      )
+      .run(channel.id, assetFilePath, JSON.stringify({ filename: 'clip-custom.txt' }), now);
+    const assetId = Number(assetIns.lastInsertRowid);
+
+    const wkJobIns = db
+      .prepare(
+        `INSERT INTO publishing_jobs (
+           tenant_id, owner_uid, channel_id, content_id, job_type, execution_target,
+           worker_id, lease_token, lease_expires_at, status, stage, idempotency_key, created_at, updated_at
+         ) VALUES ('ten_user_a_uid', 'user_a_uid', ?, ?, 'render_local', 'local_worker', ?, 'lease_tok_1', '2099-01-01T00:00:00.000Z', 'running', 'worker_leased', 'wk-asset-check-1', ?, ?)`,
+      )
+      .run(channel.id, orphanId, workerCreds.device_id, now, now);
+    const wkJobId = Number(wkJobIns.lastInsertRowid);
+
+    const assetDlRes = await fetch(`${srv.baseUrl}/v1/worker/jobs/${wkJobId}/assets/${assetId}`, {
+      headers: { Authorization: `Bearer ${workerCreds.worker_token}` },
+    });
+    assert.equal(assetDlRes.status, 200);
+    assert.ok((assetDlRes.headers.get('content-disposition') || '').includes('clip-custom.txt'));
+    assert.equal(await assetDlRes.text(), 'asset-payload-ok');
+  } finally {
+    config.metaAppId = prevMetaId;
+    config.metaAppSecret = prevMetaSecret;
+    setSchedulerPaused(false);
+    await srv.close();
+    db.close();
+    fs.rmSync(safeAssetDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Alternative Instagram Publishing: Webhook Bridge, Facebook Page OAuth (graph.facebook.com), & Server Token', async () => {
+  setSchedulerPaused(true);
+  const { db, tmpDir } = makeTempDb();
+  let capturedWebhookBody: Record<string, unknown> | null = null;
+  let capturedFacebookCalls: string[] = [];
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    if (url.startsWith('https://hook.make.test/ig-reels')) {
+      capturedWebhookBody = JSON.parse(String(init?.body || '{}'));
+      return new Response(JSON.stringify({ id: 'wh_post_99', permalink: 'https://instagram.com/reel/wh99' }), {
+        status: 200,
+      });
+    }
+    if (url.startsWith('https://graph.instagram.com/') && url.includes('/me?')) {
+      return new Response(JSON.stringify({ user_id: 'ig_srv_1', username: 'creator_direct', account_type: 'MEDIA_CREATOR' }), {
+        status: 200,
+      });
+    }
+    if (url.startsWith('https://graph.facebook.com/')) {
+      capturedFacebookCalls.push(url);
+      if (url.includes('/oauth/access_token')) {
+        return new Response(JSON.stringify({ access_token: 'fb_sdk_short_tok', expires_in: 5184000 }), { status: 200 });
+      }
+      if (url.includes('/me/accounts')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'page_sdk_1',
+                name: 'SDK Linked Page',
+                instagram_business_account: { id: '17841455555', username: 'sdk_creator' },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/media_publish')) {
+        return new Response(JSON.stringify({ id: 'fb_ig_media_77' }), { status: 200 });
+      }
+      if (url.includes('/media')) {
+        return new Response(JSON.stringify({ id: 'fb_container_1' }), { status: 200 });
+      }
+      if (url.includes('fields=status_code')) {
+        return new Response(JSON.stringify({ status_code: 'FINISHED' }), { status: 200 });
+      }
+      if (url.includes('fields=permalink')) {
+        return new Response(JSON.stringify({ permalink: 'https://instagram.com/reel/fb77' }), { status: 200 });
+      }
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+
+  const srv = await startTestServer(db, mockFetch);
+  const prevMetaId = config.metaAppId;
+  const prevMetaSecret = config.metaAppSecret;
+  const prevIgAppId = config.instagramAppId;
+  const prevIgAppSecret = config.instagramAppSecret;
+  const prevFbConfigId = config.metaFbConfigId;
+  const prevIgTok = config.instagramAccessToken;
+
+  try {
+    // Turn off simulation mode for live publish verification
+    await fetch(`${srv.baseUrl}/api/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ simulation_mode: false }),
+    });
+
+    // 1. Webhook Bridge Channel + Test Payload
+    const whCh = await (
+      await fetch(`${srv.baseUrl}/api/channels`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+        body: JSON.stringify({ name: 'IG Webhook Channel', platform: 'instagram', niche_id: 2 }),
+      })
+    ).json();
+
+    // Private/non-https webhook must be blocked
+    const badWh = await fetch(`${srv.baseUrl}/api/oauth/${whCh.id}/instagram-webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ webhook_url: 'http://127.0.0.1:9000/hook' }),
+    });
+    assert.ok(badWh.status >= 400);
+
+    const goodWh = await fetch(`${srv.baseUrl}/api/oauth/${whCh.id}/instagram-webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ webhook_url: 'https://hook.make.test/ig-reels', label: 'Make IG Flow' }),
+    });
+    assert.equal(goodWh.status, 200);
+    const whConn = await goodWh.json();
+    assert.equal(whConn.account_type, 'WEBHOOK_BRIDGE');
+
+    const whTestRes = await fetch(`${srv.baseUrl}/api/oauth/${whCh.id}/instagram-webhook/test`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(whTestRes.status, 200);
+    const whTestJson = await whTestRes.json();
+    assert.equal(whTestJson.ok, true);
+    assert.equal((capturedWebhookBody as { event?: string } | null)?.event, 'instagram.webhook.test');
+    assert.equal((capturedWebhookBody as { test?: boolean } | null)?.test, true);
+    assert.ok(String((capturedWebhookBody as { video_url?: string } | null)?.video_url || '').startsWith('https://'));
+
+    const now = new Date().toISOString();
+    const stagedUrl = `https://firebasestorage.googleapis.com/v0/b/${config.defaultBucket}/o/reels%2Fuser_a_uid%2Fwh-reel.mp4?alt=media`;
+    const whDraftId = Number(
+      db
+        .prepare(
+          `INSERT INTO content_projects (
+             tenant_id, owner_uid, channel_id, title, hook, topic, duration_seconds,
+             script, description, hashtags_json, approval_status, status, staged_video_url, created_at, updated_at
+           ) VALUES ('ten_user_a_uid', 'user_a_uid', ?, 'Webhook Reel', 'Hook', 'AI', 25,
+             'Webhook narration script.', 'Webhook description', '["#ai","#reels"]', 'approved', 'ready', ?, ?, ?)`,
+        )
+        .run(whCh.id, stagedUrl, now, now).lastInsertRowid,
+    );
+
+    const whPubRes = await fetch(`${srv.baseUrl}/api/publish/instagram/${whDraftId}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ confirm_live: true }),
+    });
+    assert.equal(whPubRes.status, 200);
+    const whPubJson = await whPubRes.json();
+    assert.equal(whPubJson.via, 'webhook_bridge');
+    assert.equal(whPubJson.media_id, 'wh_post_99');
+    assert.equal((capturedWebhookBody as { video_url?: string } | null)?.video_url, stagedUrl);
+    assert.equal((capturedWebhookBody as { event?: string } | null)?.event, 'instagram.reel.publish');
+
+    // 2. Separate INSTAGRAM_APP_ID vs Facebook App ID + META_FB_CONFIG_ID
+    config.metaAppId = '987654321098765';
+    config.metaAppSecret = 'fb_secret_test';
+    config.instagramAppId = '112233445566778';
+    config.instagramAppSecret = 'ig_secret_test';
+    config.metaFbConfigId = '445566778899001';
+
+    const igStartRes = await fetch(`${srv.baseUrl}/api/oauth/instagram/start?channel_id=${whCh.id}`, {
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(igStartRes.status, 200);
+    const igStartJson = await igStartRes.json();
+    assert.ok(String(igStartJson.auth_url).startsWith('https://www.instagram.com/oauth/authorize'));
+    assert.ok(String(igStartJson.auth_url).includes('client_id=112233445566778'));
+
+    const fbStartRes = await fetch(`${srv.baseUrl}/api/oauth/instagram/start?channel_id=${whCh.id}&method=facebook`, {
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(fbStartRes.status, 200);
+    const fbStartJson = await fbStartRes.json();
+    assert.ok(String(fbStartJson.auth_url).startsWith('https://www.facebook.com/'));
+    assert.ok(String(fbStartJson.auth_url).includes('client_id=987654321098765'));
+    assert.ok(String(fbStartJson.auth_url).includes('config_id=445566778899001'));
+    assert.ok(String(fbStartJson.auth_url).includes('override_default_response_type=true'));
+    assert.ok(!String(fbStartJson.auth_url).includes('instagram_basic'));
+
+    // Also verify user-saved meta_fb_config_id works even when META_FB_CONFIG_ID env var is empty
+    config.metaFbConfigId = '';
+    const badCfgPatch = await fetch(`${srv.baseUrl}/api/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ meta_fb_config_id: 'not-numeric' }),
+    });
+    assert.equal(badCfgPatch.status, 422);
+
+    const badAppPatch = await fetch(`${srv.baseUrl}/api/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ meta_fb_app_id: 'bad-app-id' }),
+    });
+    assert.equal(badAppPatch.status, 422);
+
+    const cfgPatch = await fetch(`${srv.baseUrl}/api/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ meta_fb_app_id: '2182826355974603', meta_fb_config_id: '2580070375825742' }),
+    });
+    assert.equal(cfgPatch.status, 200);
+    const cfgSettings = await (
+      await fetch(`${srv.baseUrl}/api/settings`, { headers: { Authorization: 'Bearer token-user-a' } })
+    ).json();
+    assert.equal(cfgSettings.meta_fb_app_id, '2182826355974603');
+    assert.equal(cfgSettings.meta_fb_config_id, '2580070375825742');
+    assert.equal(cfgSettings.meta_api_version, 'v23.0');
+    assert.equal(cfgSettings.meta_oauth_status.fb_config_id_configured, true);
+    assert.equal(cfgSettings.meta_oauth_status.fb_sdk_ready, true);
+
+    const fbUserCfgRes = await fetch(`${srv.baseUrl}/api/oauth/instagram/start?channel_id=${whCh.id}&method=facebook`, {
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(fbUserCfgRes.status, 200);
+    const fbUserCfgJson = await fbUserCfgRes.json();
+    assert.ok(String(fbUserCfgJson.auth_url).includes('/v23.0/dialog/oauth'));
+    assert.ok(String(fbUserCfgJson.auth_url).includes('client_id=2182826355974603'));
+    assert.ok(String(fbUserCfgJson.auth_url).includes('config_id=2580070375825742'));
+    assert.ok(String(fbUserCfgJson.auth_url).includes('override_default_response_type=true'));
+    assert.ok(String(fbUserCfgJson.auth_url).includes('sessionInfoVersion'));
+
+    // Verify Facebook JS SDK endpoint exchanges code WITHOUT redirect_uri
+    capturedFacebookCalls = [];
+    const sdkCompleteRes = await fetch(`${srv.baseUrl}/api/oauth/instagram/facebook-sdk-complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ channel_id: whCh.id, code: 'js_sdk_code_99', app_id: '2182826355974603' }),
+    });
+    assert.equal(sdkCompleteRes.status, 200);
+    const sdkCompleteJson = await sdkCompleteRes.json();
+    assert.equal(sdkCompleteJson.connected, true);
+    assert.equal(sdkCompleteJson.account_label, '@sdk_creator (FB Page)');
+    const sdkTokenExchangeCall = capturedFacebookCalls.find((u) => u.includes('/oauth/access_token') && u.includes('js_sdk_code_99'));
+    assert.ok(sdkTokenExchangeCall, 'expected JS SDK oauth/access_token exchange call');
+    assert.ok(!sdkTokenExchangeCall.includes('redirect_uri='), 'JS SDK code exchange must omit redirect_uri');
+
+    // Verify missing META_APP_SECRET returns actionable 503 for code exchange
+    config.metaAppSecret = '';
+    const noSecretRes = await fetch(`${srv.baseUrl}/api/oauth/instagram/facebook-sdk-complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ channel_id: whCh.id, code: 'js_sdk_code_100', app_id: '2182826355974603' }),
+    });
+    assert.equal(noSecretRes.status, 503);
+    assert.ok(String((await noSecretRes.json()).detail || '').includes('META_APP_SECRET'));
+    config.metaAppSecret = 'fb_secret_test';
+
+    // Verify Facebook Business Login callback resolves IG account via debug_token granular_scopes when /me/accounts returns empty
+    const bizState = new URL(fbUserCfgJson.auth_url).searchParams.get('state') || '';
+    const bizMockFetch: typeof fetch = async (input) => {
+      const u = String(input);
+      if (u.includes('/oauth/access_token')) {
+        return new Response(JSON.stringify({ access_token: 'biz_sys_tok_1', expires_in: 5184000 }), { status: 200 });
+      }
+      if (u.includes('/me/accounts')) {
+        return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      }
+      if (u.includes('/debug_token')) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              granular_scopes: [{ scope: 'instagram_basic', target_ids: ['17841499999'] }],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.includes('/17841499999?')) {
+        return new Response(JSON.stringify({ id: '17841499999', username: 'biz_creator' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    };
+    const bizCbResult = await handleOAuthCallback(db, 'instagram', { state: bizState, code: 'fb_code_123' }, bizMockFetch);
+    assert.equal(bizCbResult.accountLabel, '@biz_creator (FB Page)');
+
+    // Also verify /me/businesses -> owned_instagram_accounts discovery when /me/accounts and target_ids are empty
+    const bizPortfolioStartRes = await fetch(`${srv.baseUrl}/api/oauth/instagram/start?channel_id=${whCh.id}&method=facebook`, {
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    const bizPortfolioState = new URL((await bizPortfolioStartRes.json()).auth_url).searchParams.get('state') || '';
+    const bizPortfolioFetch: typeof fetch = async (input) => {
+      const u = String(input);
+      if (u.includes('/oauth/access_token')) {
+        return new Response(JSON.stringify({ access_token: 'biz_port_tok_1', expires_in: 5184000 }), { status: 200 });
+      }
+      if (u.includes('/me/businesses')) {
+        return new Response(JSON.stringify({ data: [{ id: '1443936207153310', name: 'Main Business' }] }), { status: 200 });
+      }
+      if (u.includes('/1443936207153310/owned_instagram_accounts')) {
+        return new Response(JSON.stringify({ data: [{ id: '17841488888', username: 'portfolio_ig' }] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    };
+    const bizPortfolioResult = await handleOAuthCallback(
+      db,
+      'instagram',
+      { state: bizPortfolioState, code: 'fb_code_port' },
+      bizPortfolioFetch,
+    );
+    assert.equal(bizPortfolioResult.accountLabel, '@portfolio_ig (FB Page)');
+
+    // Verify callback failure writes actionable error into platform_accounts.last_error & system_logs
+    const errStartRes = await fetch(`${srv.baseUrl}/api/oauth/instagram/start?channel_id=${whCh.id}&method=facebook`, {
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    const errState = new URL((await errStartRes.json()).auth_url).searchParams.get('state') || '';
+    const failFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ error: { message: 'Error validating client secret.' } }), { status: 400 });
+    await assert.rejects(
+      () => handleOAuthCallback(db, 'instagram', { state: errState, code: 'bad_code' }, failFetch),
+      /Verify META_APP_ID and META_APP_SECRET/,
+    );
+    const errRow = db
+      .prepare('SELECT last_error FROM platform_accounts WHERE channel_id = ?')
+      .get(whCh.id) as { last_error: string };
+    assert.ok(String(errRow.last_error || '').includes('Verify META_APP_ID and META_APP_SECRET'));
+
+    const fbCh = await (
+      await fetch(`${srv.baseUrl}/api/channels`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+        body: JSON.stringify({ name: 'IG FB Graph Channel', platform: 'instagram', niche_id: 2 }),
+      })
+    ).json();
+
+    const fbEnc = encryptJson({
+      access_token: 'fb_page_tok_abc',
+      graph_host: 'graph.facebook.com',
+      mode: 'facebook_oauth',
+      obtained_at: now,
+    });
+    db.prepare(
+      `UPDATE platform_accounts
+       SET connected = 1, account_id = '17841400001', account_label = '@fb_linked_ig (FB Page)',
+           account_type = 'FACEBOOK_GRAPH_IG', granted_scopes = 'instagram_basic,instagram_content_publish',
+           token_ciphertext = ?, updated_at = ?
+       WHERE channel_id = ? AND owner_uid = 'user_a_uid'`,
+    ).run(fbEnc, now, fbCh.id);
+
+    const fbDraftId = Number(
+      db
+        .prepare(
+          `INSERT INTO content_projects (
+             tenant_id, owner_uid, channel_id, title, hook, topic, duration_seconds,
+             script, description, hashtags_json, approval_status, status, staged_video_url, created_at, updated_at
+           ) VALUES ('ten_user_a_uid', 'user_a_uid', ?, 'FB Graph Reel', 'Hook', 'Tech', 25,
+             'FB Graph narration script.', 'FB desc', '["#tech"]', 'approved', 'ready', ?, ?, ?)`,
+        )
+        .run(fbCh.id, stagedUrl, now, now).lastInsertRowid,
+    );
+
+    const fbPub = await publishToInstagramReel(
+      db,
+      'user_a_uid',
+      fbDraftId,
+      { confirmLive: true, bypassQualityGate: true },
+      mockFetch,
+    );
+    assert.equal(fbPub.media_id, 'fb_ig_media_77');
+    assert.ok(capturedFacebookCalls.some((u) => u.includes('graph.facebook.com') && u.includes('/media_publish')));
+
+    // 3. Direct Server IG Token Connect
+    config.instagramAccessToken = 'IG_TEST_DIRECT_TOKEN';
+    const srvTokRes = await fetch(`${srv.baseUrl}/api/oauth/${fbCh.id}/instagram-server-token`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(srvTokRes.status, 200);
+    const srvTokJson = await srvTokRes.json();
+    assert.equal(srvTokJson.account_label, '@creator_direct');
+
+    // 4. Public Meta Compliance Legal Pages (no auth required)
+    const privacyRes = await fetch(`${srv.baseUrl}/privacy`);
+    assert.equal(privacyRes.status, 200);
+    const privacyHtml = await privacyRes.text();
+    assert.ok(privacyHtml.includes('Privacy Policy'));
+    assert.ok(privacyHtml.includes('instagram_content_publish'));
+
+    const termsRes = await fetch(`${srv.baseUrl}/terms`);
+    assert.equal(termsRes.status, 200);
+    assert.ok((await termsRes.text()).includes('Terms of Service'));
+
+    const deletionGetRes = await fetch(`${srv.baseUrl}/data-deletion`);
+    assert.equal(deletionGetRes.status, 200);
+    assert.ok((await deletionGetRes.text()).includes('User Data Deletion'));
+
+    const deletionPostRes = await fetch(`${srv.baseUrl}/data-deletion`, { method: 'POST' });
+    assert.equal(deletionPostRes.status, 200);
+    const deletionPostJson = await deletionPostRes.json();
+    assert.ok(String(deletionPostJson.url).includes('/data-deletion?code='));
+    assert.ok(String(deletionPostJson.confirmation_code).startsWith('del_'));
+  } finally {
+    config.metaAppId = prevMetaId;
+    config.metaAppSecret = prevMetaSecret;
+    config.instagramAppId = prevIgAppId;
+    config.instagramAppSecret = prevIgAppSecret;
+    config.metaFbConfigId = prevFbConfigId;
+    config.instagramAccessToken = prevIgTok;
+    setSchedulerPaused(false);
+    await srv.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Long Video Pipeline: 36000-char narration, 600s SRT/ASS sync, and segmented >8 scene 16:9 FFmpeg render', async () => {
+  const { db, tmpDir } = makeTempDb();
+  const srv = await startTestServer(db);
+  let renderedOutputToClean = '';
+  try {
+    // 1. Spoken narration preserves >2600-char scripts
+    const longParagraph = 'This long form deep dive explains how modern GPU kernels schedule warp memory efficiently. '.repeat(45);
+    assert.ok(longParagraph.length > 3500);
+    const spoken = buildSpokenNarrationScript({ scriptText: longParagraph });
+    assert.ok(spoken.length > 3000, `Expected spoken script > 3000 chars, got ${spoken.length}`);
+
+    // 2. SRT & ASS support >180s durations with karaoke timing locked to explicit scene timings
+    const longScenes = Array.from({ length: 10 }, (_, idx) => ({
+      timestamp_range: `${idx * 60}-${(idx + 1) * 60}s`,
+      visual_cue: `Stage board ${idx + 1}`,
+      narration_line: `Chapter ${idx + 1} breaks down architecture step ${idx + 1} clearly.`,
+      visual_mode: 'character' as const,
+      emotion: 'confident' as const,
+      action: 'explaining' as const,
+    }));
+    const srt = buildSrtSubtitles({
+      duration: 600,
+      title: 'GPU Architecture Masterclass',
+      hook: 'Everything you need to know about modern compute.',
+      scriptText: spoken,
+      suggestedScenes: longScenes,
+    });
+    assert.ok(srt.includes('00:09:') || srt.includes('00:10:00'), 'Expected 600s SRT timestamps reaching 00:09/00:10');
+
+    const ass = buildStoryboardAss({
+      duration: 600,
+      title: 'GPU Architecture Masterclass',
+      hook: 'Everything you need to know.',
+      scriptText: spoken,
+      suggestedScenes: longScenes,
+      segments: longScenes.map((sc, i) => ({
+        index: i,
+        start: i * 60,
+        end: (i + 1) * 60,
+        main: sc.narration_line,
+        cue: sc.visual_cue,
+      })),
+      playResX: 1280,
+      playResY: 720,
+      subtitleStyle: 'Bold',
+    });
+    assert.ok(ass.includes('PlayResX: 1280') && ass.includes('PlayResY: 720'));
+    assert.ok(ass.includes('{\\kf'), 'Expected karaoke fill timing tags in ASS');
+
+    // 3. Render a 10-scene 16:9 Long Video via segmented FFmpeg (>8 scenes)
+    const chRes = await fetch(srv.baseUrl + '/api/channels', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        name: 'Long Form Tech',
+        platform: 'youtube',
+        niche_id: 1,
+        content_format: 'long_video',
+        duration_seconds: 480,
+      }),
+    });
+    assert.equal(chRes.status, 201);
+    const channel = await chRes.json();
+
+    const now = new Date().toISOString();
+    const tenScenes = Array.from({ length: 10 }, (_, idx) => ({
+      timestamp_range: `${idx * 1.5}-${(idx + 1) * 1.5}s`,
+      visual_cue: `Slide ${idx + 1}`,
+      narration_line: `Scene ${idx + 1} explains step ${idx + 1}.`,
+      visual_mode: 'character',
+      emotion: idx % 2 === 0 ? 'excited' : 'thinking',
+      action: idx % 2 === 0 ? 'pointing_board' : 'presenting_data',
+    }));
+    const projId = Number(
+      db
+        .prepare(
+          `INSERT INTO content_projects (
+             owner_uid, channel_id, title, hook, topic, content_format, aspect_ratio, duration_seconds,
+             script, description, hashtags_json, scenes_json, status, created_at, updated_at
+           ) VALUES ('user_a_uid', ?, 'Segmented 16:9 Long Video', 'Deep Dive Hook', 'GPU Compute', 'long_video', '16:9', 15,
+             'Full multi-scene breakdown.', 'Desc', '["#tech"]', ?, 'draft', ?, ?)`,
+        )
+        .run(channel.id, JSON.stringify(tenScenes), now, now).lastInsertRowid,
+    );
+
+    const renderRes = await fetch(`${srv.baseUrl}/api/content/${projId}/render`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ include_narration: false }),
+    });
+    assert.equal(renderRes.status, 200);
+    const rowAfter = db.prepare('SELECT rendered_path, status FROM content_projects WHERE id = ?').get(projId) as {
+      rendered_path: string;
+      status: string;
+    };
+    assert.equal(rowAfter.status, 'ready');
+    assert.ok(fs.existsSync(rowAfter.rendered_path));
+    renderedOutputToClean = rowAfter.rendered_path;
+    const probed = await probeMediaDuration(rowAfter.rendered_path);
+    assert.ok(probed !== null && probed >= 13 && probed <= 17, `Expected ~15s multi-segment video, got ${probed}`);
+  } finally {
+    if (renderedOutputToClean && fs.existsSync(renderedOutputToClean)) {
+      fs.rmSync(renderedOutputToClean, { force: true });
+    }
+    await srv.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Dynamic Character Emotions, Actions, Scene Editing PATCH & Live PNG Preview Endpoint', async () => {
+  const { db, tmpDir } = makeTempDb();
+  const srv = await startTestServer(db);
+  try {
+    const svgExcited = buildCharacterExplainerFrameSvg({
+      segment: {
+        index: 0,
+        start: 0,
+        end: 10,
+        main: 'Look at these massive speedups!',
+        cue: 'Celebration stage',
+        visualMode: 'character',
+        emotion: 'excited',
+        action: 'celebrating',
+      },
+      totalSegments: 2,
+      topic: 'AI Agents',
+      poseIndex: 0,
+      width: 1280,
+      height: 720,
+    });
+    const svgThinking = buildCharacterExplainerFrameSvg({
+      segment: {
+        index: 1,
+        start: 10,
+        end: 20,
+        main: 'Let us think through why that works.',
+        cue: 'Thought board',
+        visualMode: 'character',
+        emotion: 'curious',
+        action: 'thinking',
+      },
+      totalSegments: 2,
+      topic: 'AI Agents',
+      poseIndex: 1,
+      width: 1280,
+      height: 720,
+    });
+    assert.notEqual(svgExcited, svgThinking);
+    assert.ok(svgExcited.includes('<svg'));
+
+    const chRes = await fetch(srv.baseUrl + '/api/channels', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ name: 'Dynamic Host', platform: 'youtube', niche_id: 1 }),
+    });
+    const ch = await chRes.json();
+    const now = new Date().toISOString();
+    const contentId = Number(
+      db
+        .prepare(
+          `INSERT INTO content_projects (
+             owner_uid, channel_id, title, hook, topic, content_format, aspect_ratio, duration_seconds,
+             script, description, hashtags_json, scenes_json, status, created_at, updated_at
+           ) VALUES ('user_a_uid', ?, 'Dynamic Expressions', 'Hook', 'Creator Audio', 'long_video', '16:9', 60,
+             'Scene 1 text.', 'Desc', '[]', '[{"timestamp_range":"0-30s","visual_cue":"Board","narration_line":"Hello creators","visual_mode":"character"}]',
+             'draft', ?, ?)`,
+        )
+        .run(ch.id, now, now).lastInsertRowid,
+    );
+
+    const patchRes = await fetch(`${srv.baseUrl}/api/content/${contentId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        suggested_scenes: [
+          {
+            timestamp_range: '0-30s',
+            visual_cue: 'Board with bar chart',
+            narration_line: 'Hello creators',
+            visual_mode: 'character',
+            emotion: 'urgent',
+            action: 'warning_hand',
+            voice_style: 'energetic punchy',
+          },
+        ],
+      }),
+    });
+    assert.equal(patchRes.status, 200);
+
+    const listJson = await (
+      await fetch(`${srv.baseUrl}/api/content`, { headers: { Authorization: 'Bearer token-user-a' } })
+    ).json();
+    const updatedItem = listJson.find((i: { id: number }) => i.id === contentId);
+    assert.equal(updatedItem.suggested_scenes[0].emotion, 'urgent');
+    assert.equal(updatedItem.suggested_scenes[0].action, 'warning_hand');
+    assert.equal(updatedItem.suggested_scenes[0].voice_style, 'energetic punchy');
+
+    const pngRes = await fetch(
+      `${srv.baseUrl}/api/content/${contentId}/scenes/0/preview?emotion=excited&action=pointing_board`,
+      { headers: { Authorization: 'Bearer token-user-a' } },
+    );
+    assert.equal(pngRes.status, 200);
+    assert.equal(pngRes.headers.get('content-type'), 'image/png');
+    const pngBuf = Buffer.from(await pngRes.arrayBuffer());
+    assert.equal(pngBuf[0], 0x89);
+    assert.equal(pngBuf[1], 0x50);
+    assert.equal(pngBuf[2], 0x4e);
+    assert.equal(pngBuf[3], 0x47);
+  } finally {
+    await srv.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Content Plan Formats (Shorts vs Long Video) & Timezone-Aware Scheduler Timer / DST Slots', async () => {
+  setSchedulerPaused(true);
+  const { db, tmpDir } = makeTempDb();
+  const srv = await startTestServer(db);
+  const prevGeminiKey = config.geminiApiKey;
+  const prevGeminiModel = config.geminiModel;
+  try {
+    const longSpec = resolveContentFormatSpec({ contentFormat: 'long_video', durationSeconds: 600 });
+    assert.equal(longSpec.aspectRatio, '16:9');
+    assert.equal(longSpec.durationSeconds, 600);
+    const shortSpec = resolveContentFormatSpec({ contentFormat: 'short', durationSeconds: 900 });
+    assert.equal(shortSpec.aspectRatio, '9:16');
+    assert.equal(shortSpec.durationSeconds, 180);
+
+    const setTzRes = await fetch(`${srv.baseUrl}/api/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ timezone: 'America/New_York' }),
+    });
+    assert.equal(setTzRes.status, 200);
+    assert.equal((await setTzRes.json()).timezone, 'America/New_York');
+
+    const chRes = await fetch(`${srv.baseUrl}/api/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        name: 'NY Morning Brief',
+        platform: 'youtube',
+        niche_id: 1,
+        timezone: 'America/New_York',
+        publish_window_start: '09:00',
+        publish_window_end: '18:00',
+        schedule_timer_time: '14:30',
+        content_format: 'long_video',
+        duration_seconds: 600,
+      }),
+    });
+    assert.equal(chRes.status, 201);
+    const ch = await chRes.json();
+    assert.equal(ch.timezone, 'America/New_York');
+    assert.equal(ch.schedule_timer_time, '14:30');
+    assert.equal(ch.content_format, 'long_video');
+
+    const statusRes = await fetch(`${srv.baseUrl}/api/scheduler/status?channel_id=${ch.id}&timezone=Asia/Tokyo`, {
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(statusRes.status, 200);
+    const statusJson = await statusRes.json();
+    assert.equal(statusJson.timezone, 'Asia/Tokyo');
+    assert.equal(statusJson.timer.timezone, 'Asia/Tokyo');
+    assert.equal(statusJson.timer.schedule_timer_time, '14:30');
+    assert.ok(typeof statusJson.timer.seconds_until_next_trigger === 'number');
+
+    const dstSlots = buildRollingWaveSlots({
+      days: 4,
+      postsPerDay: 1,
+      publishWindowStart: '09:00',
+      publishWindowEnd: '21:00',
+      timezone: 'America/New_York',
+      startAt: new Date('2026-03-07T06:00:00.000Z'),
+    });
+    assert.equal(dstSlots.length, 4);
+    for (const s of dstSlots) {
+      const localParts = getLocalDatePartsInTimezone(new Date(s.slotIso), 'America/New_York');
+      assert.equal(localParts.hhmm, '15:00', `Expected midpoint wall clock 15:00 across DST boundary, got ${localParts.hhmm}`);
+    }
+
+    config.geminiApiKey = 'fake-key-format-test';
+    config.geminiModel = 'gemini-2.5-flash';
+    const planRes = await fetch(`${srv.baseUrl}/api/channels/${ch.id}/plan-month`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        days: 2,
+        posts_per_day: 1,
+        rolling_window_days: 2,
+        content_format: 'long_video',
+        duration_seconds: 540,
+        timezone: 'America/New_York',
+        auto_research: false,
+        auto_render: false,
+      }),
+    });
+    assert.equal(planRes.status, 201);
+    const planJson = await planRes.json();
+    const plannedRow = db
+      .prepare('SELECT content_format, aspect_ratio, duration_seconds FROM content_projects WHERE id = ?')
+      .get(planJson.content_ids[0]) as { content_format: string; aspect_ratio: string; duration_seconds: number };
+    assert.equal(plannedRow.content_format, 'long_video');
+    assert.equal(plannedRow.aspect_ratio, '16:9');
+    assert.equal(plannedRow.duration_seconds, 540);
+  } finally {
+    setSchedulerPaused(false);
+    config.geminiApiKey = prevGeminiKey;
+    config.geminiModel = prevGeminiModel;
+    await srv.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('AI Manager Streaming Chat & Mid-Stream Stop (AbortController) Cancellation', async () => {
+  const { db, tmpDir } = makeTempDb();
+  const srv = await startTestServer(db);
+  const prevGeminiKey = config.geminiApiKey;
+  const prevGeminiModel = config.geminiModel;
+  const origFetch = globalThis.fetch;
+  try {
+    const chRes = await fetch(`${srv.baseUrl}/api/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ name: 'Stream Test Ch', platform: 'youtube', niche_id: 1 }),
+    });
+    const ch = await chRes.json();
+
+    await fetch(`${srv.baseUrl}/api/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        llm_provider: 'ollama',
+        ollama_url: 'https://mock-ollama.trycloudflare.com',
+        ollama_model: 'llama3.2',
+      }),
+    });
+
+    let enteredOllamaChat = false;
+    let notifyEnteredChat: (() => void) | null = null;
+    const enteredChatPromise = new Promise<void>((resolve) => {
+      notifyEnteredChat = resolve;
+    });
+    let serverSawAbort = false;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith(srv.baseUrl)) {
+        return origFetch(input, init);
+      }
+      if (url.endsWith('/api/tags')) {
+        return new Response(JSON.stringify({ models: [{ name: 'llama3.2' }] }), { status: 200 });
+      }
+      if (url.endsWith('/api/generate') || url.endsWith('/api/chat')) {
+        enteredOllamaChat = true;
+        notifyEnteredChat?.();
+        return await new Promise<Response>((_resolve, reject) => {
+          const sig = init?.signal;
+          if (sig?.aborted) {
+            serverSawAbort = true;
+            reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+            return;
+          }
+          sig?.addEventListener('abort', () => {
+            serverSawAbort = true;
+            reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+          });
+        });
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    const ac = new AbortController();
+    const streamRes = await origFetch(`${srv.baseUrl}/api/agent/chat/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ channel_id: ch.id, message: 'Write a detailed strategy report' }),
+      signal: ac.signal,
+    });
+    assert.equal(streamRes.status, 200);
+    await enteredChatPromise;
+    assert.equal(enteredOllamaChat, true);
+    ac.abort();
+    await new Promise((r) => setTimeout(r, 120));
+
+    const msgs = db
+      .prepare("SELECT role FROM agent_messages WHERE owner_uid = 'user_a_uid' AND channel_id = ?")
+      .all(ch.id) as Array<{ role: string }>;
+    assert.equal(msgs.some((m) => m.role === 'assistant'), false, 'Aborted stream must not save partial assistant reply');
+    assert.equal(serverSawAbort, true, 'Upstream fetch AbortSignal should propagate on disconnect');
+  } finally {
+    globalThis.fetch = origFetch;
+    config.geminiApiKey = prevGeminiKey;
+    config.geminiModel = prevGeminiModel;
+    await srv.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

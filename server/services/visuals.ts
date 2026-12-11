@@ -2,7 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Resvg } from '@resvg/resvg-js';
 import { assertSafeExternalHttpUrl } from '../security.ts';
-import { DEFAULT_CHARACTER_DESIGN, type CharacterDesignConfig } from './training.ts';
+import {
+  DEFAULT_CHARACTER_DESIGN,
+  type CharacterDesignConfig,
+} from './training.ts';
+import type { CharacterAction, SceneEmotion } from './llm.ts';
 
 export interface SceneTimingSegment {
   index: number;
@@ -16,6 +20,9 @@ export interface SceneTimingSegment {
   keyTerm?: string;
   termExplanation?: string;
   relevantExample?: string;
+  emotion?: SceneEmotion;
+  action?: CharacterAction;
+  voiceStyle?: string;
 }
 
 export interface RenderedSceneVisual {
@@ -282,7 +289,12 @@ function tokenAppearsInText(textLower: string, token: string): boolean {
   return false;
 }
 
-export function scorePhotoCandidate(candidate: PhotoCandidate, query: string, topic: string): number {
+export function scorePhotoCandidate(
+  candidate: PhotoCandidate,
+  query: string,
+  topic: string,
+  preferLandscape = false,
+): number {
   const titleLower = extractCandidateSearchText(candidate);
   if (LOW_RELEVANCE_ASSET_RE.test(titleLower)) {
     return -50;
@@ -303,7 +315,10 @@ export function scorePhotoCandidate(candidate: PhotoCandidate, query: string, to
     if (tokenAppearsInText(titleLower, tt)) score += 6;
   }
   if (candidate.width && candidate.width >= 800) score += 2;
-  if (candidate.height && candidate.width && candidate.height >= candidate.width) score += 2;
+  if (candidate.height && candidate.width) {
+    if (preferLandscape && candidate.width > candidate.height) score += 3;
+    else if (!preferLandscape && candidate.height >= candidate.width) score += 2;
+  }
   return score;
 }
 
@@ -343,9 +358,14 @@ export function isConceptualExplanatoryScene(seg: SceneTimingSegment, query: str
   return Boolean(seg.keyTerm || seg.relevantExample);
 }
 
-export function rankPhotoCandidates(candidates: PhotoCandidate[], query: string, topic: string): PhotoCandidate[] {
+export function rankPhotoCandidates(
+  candidates: PhotoCandidate[],
+  query: string,
+  topic: string,
+  preferLandscape = false,
+): PhotoCandidate[] {
   return candidates
-    .map((cand) => ({ cand, score: scorePhotoCandidate(cand, query, topic) }))
+    .map((cand) => ({ cand, score: scorePhotoCandidate(cand, query, topic, preferLandscape) }))
     .filter((entry) => entry.score > -20)
     .sort((a, b) => b.score - a.score)
     .map((entry) => entry.cand);
@@ -400,62 +420,132 @@ function buildPhotoSceneSvgFrame(params: {
   const campaignPreset = detectCampaignVisualPreset(params.campaignStyle, params.segmentIndex);
   const scrimId = `s_${params.segmentIndex}`;
   const glowId = `glow_${params.segmentIndex}`;
+  const topStrength = Math.min(0.48, Math.max(0.28, campaignPreset.vignetteStrength * 0.55));
 
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
     <defs>
-      <radialGradient id="${glowId}" cx="50%" cy="42%" r="70%">
-        <stop offset="0%" stop-color="${campaignPreset.accent}" stop-opacity="0.10" />
-        <stop offset="100%" stop-color="${campaignPreset.bgTop}" stop-opacity="0.85" />
+      <radialGradient id="${glowId}" cx="50%" cy="42%" r="72%">
+        <stop offset="0%" stop-color="${campaignPreset.accent}" stop-opacity="0.06" />
+        <stop offset="100%" stop-color="${campaignPreset.bgTop}" stop-opacity="0.45" />
       </radialGradient>
       <linearGradient id="${scrimId}" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stop-color="#04060d" stop-opacity="${campaignPreset.vignetteStrength}" />
-        <stop offset="20%" stop-color="#04060d" stop-opacity="0.16" />
-        <stop offset="68%" stop-color="#04060d" stop-opacity="0.18" />
-        <stop offset="100%" stop-color="#04060d" stop-opacity="0.90" />
+        <stop offset="0%" stop-color="#04060d" stop-opacity="${topStrength.toFixed(2)}" />
+        <stop offset="22%" stop-color="#04060d" stop-opacity="0.04" />
+        <stop offset="68%" stop-color="#04060d" stop-opacity="0.08" />
+        <stop offset="100%" stop-color="#04060d" stop-opacity="0.80" />
       </linearGradient>
     </defs>
     <rect width="${width}" height="${height}" fill="${campaignPreset.bgTop}" />
     <image href="${params.photoDataUri}" x="0" y="0" width="${width}" height="${height}" preserveAspectRatio="xMidYMid slice" />
-    <rect width="${width}" height="${height}" fill="url(#${glowId})" opacity="0.34" />
+    <rect width="${width}" height="${height}" fill="url(#${glowId})" opacity="0.22" />
     <rect width="${width}" height="${height}" fill="url(#${scrimId})" />
   </svg>`;
 }
 
-export function buildCharacterIllustrationGroup(design: CharacterDesignConfig, poseIndex: 0 | 1 | 2 | 3): string {
+export function buildCharacterIllustrationGroup(
+  design: CharacterDesignConfig,
+  poseIndex: 0 | 1 | 2 | 3,
+  mood?: { emotion?: SceneEmotion; action?: CharacterAction },
+): string {
   const skin = escapeXml(design.skinTone || DEFAULT_CHARACTER_DESIGN.skinTone);
   const hair = escapeXml(design.hairColor || DEFAULT_CHARACTER_DESIGN.hairColor);
   const outfit = escapeXml(design.outfitColor || DEFAULT_CHARACTER_DESIGN.outfitColor);
   const accent = escapeXml(design.accentColor || DEFAULT_CHARACTER_DESIGN.accentColor);
 
-  const bobY = poseIndex === 1 ? -8 : poseIndex === 2 ? -4 : poseIndex === 3 ? -2 : 0;
-  const headTilt = poseIndex === 1 ? -1.8 : poseIndex === 2 ? 1.5 : 0;
+  const emotion: SceneEmotion = mood?.emotion || 'confident';
+  const action: CharacterAction = mood?.action || 'explaining';
+
+  const baseBob = poseIndex === 1 ? -8 : poseIndex === 2 ? -4 : poseIndex === 3 ? -2 : 0;
+  const bobY = emotion === 'excited' || action === 'celebrating' ? baseBob - 4 : baseBob;
+  const baseTilt = poseIndex === 1 ? -1.8 : poseIndex === 2 ? 1.5 : 0;
+  const headTilt =
+    emotion === 'curious'
+      ? baseTilt + 5.5
+      : emotion === 'surprised'
+        ? baseTilt - 3
+        : emotion === 'serious'
+          ? 0
+          : baseTilt;
   const isBlinking = poseIndex === 3;
 
-  // Dynamic speaking mouth across poses
-  const mouthMarkup =
-    poseIndex === 0
-      ? `<path d="M -24 28 Q 0 42 24 28" fill="none" stroke="#1e293b" stroke-width="5.5" stroke-linecap="round"/>`
-      : poseIndex === 1
-        ? `<ellipse cx="0" cy="32" rx="16" ry="12" fill="#7f1d1d" stroke="#1e293b" stroke-width="4"/><path d="M -10 27 Q 0 24 10 27" stroke="#f8fafc" stroke-width="3.5" stroke-linecap="round"/>`
-        : poseIndex === 2
-          ? `<ellipse cx="0" cy="33" rx="20" ry="15" fill="#7f1d1d" stroke="#1e293b" stroke-width="4"/><path d="M -13 27 Q 0 24 13 27" stroke="#f8fafc" stroke-width="3.5" stroke-linecap="round"/><ellipse cx="0" cy="40" rx="10" ry="5" fill="#f87171"/>`
-          : `<ellipse cx="0" cy="31" rx="13" ry="7" fill="#7f1d1d" stroke="#1e293b" stroke-width="4"/>`;
+  // Dynamic speaking mouth modulated by emotion + mouth pose
+  let mouthMarkup = '';
+  if (emotion === 'surprised' && poseIndex !== 0) {
+    mouthMarkup = `<ellipse cx="0" cy="34" rx="14" ry="16" fill="#7f1d1d" stroke="#1e293b" stroke-width="4"/><ellipse cx="0" cy="40" rx="7" ry="4" fill="#f87171"/>`;
+  } else if (emotion === 'serious' || emotion === 'urgent') {
+    mouthMarkup =
+      poseIndex === 0
+        ? `<line x1="-20" y1="32" x2="20" y2="32" stroke="#1e293b" stroke-width="5.5" stroke-linecap="round"/>`
+        : poseIndex === 1
+          ? `<rect x="-15" y="25" width="30" height="14" rx="7" fill="#7f1d1d" stroke="#1e293b" stroke-width="4"/>`
+          : poseIndex === 2
+            ? `<ellipse cx="0" cy="33" rx="18" ry="12" fill="#7f1d1d" stroke="#1e293b" stroke-width="4"/>`
+            : `<line x1="-16" y1="32" x2="16" y2="30" stroke="#1e293b" stroke-width="5" stroke-linecap="round"/>`;
+  } else if (emotion === 'curious') {
+    mouthMarkup =
+      poseIndex === 0
+        ? `<path d="M -18 33 Q 0 28 20 35" fill="none" stroke="#1e293b" stroke-width="5" stroke-linecap="round"/>`
+        : `<ellipse cx="2" cy="33" rx="${poseIndex === 2 ? 15 : 11}" ry="${poseIndex === 2 ? 11 : 8}" fill="#7f1d1d" stroke="#1e293b" stroke-width="4"/>`;
+  } else if (emotion === 'excited' || emotion === 'warm') {
+    mouthMarkup =
+      poseIndex === 0
+        ? `<path d="M -26 26 Q 0 46 26 26" fill="none" stroke="#1e293b" stroke-width="5.5" stroke-linecap="round"/>`
+        : poseIndex === 1
+          ? `<path d="M -22 25 Q 0 48 22 25 Z" fill="#7f1d1d" stroke="#1e293b" stroke-width="4"/><path d="M -14 27 Q 0 23 14 27" stroke="#f8fafc" stroke-width="4" stroke-linecap="round"/>`
+          : poseIndex === 2
+            ? `<ellipse cx="0" cy="33" rx="22" ry="16" fill="#7f1d1d" stroke="#1e293b" stroke-width="4"/><path d="M -14 26 Q 0 22 14 26" stroke="#f8fafc" stroke-width="4" stroke-linecap="round"/><ellipse cx="0" cy="42" rx="11" ry="5.5" fill="#f87171"/>`
+            : `<path d="M -20 27 Q 0 42 20 27" fill="none" stroke="#1e293b" stroke-width="5" stroke-linecap="round"/>`;
+  } else {
+    mouthMarkup =
+      poseIndex === 0
+        ? `<path d="M -24 28 Q 0 42 24 28" fill="none" stroke="#1e293b" stroke-width="5.5" stroke-linecap="round"/>`
+        : poseIndex === 1
+          ? `<ellipse cx="0" cy="32" rx="16" ry="12" fill="#7f1d1d" stroke="#1e293b" stroke-width="4"/><path d="M -10 27 Q 0 24 10 27" stroke="#f8fafc" stroke-width="3.5" stroke-linecap="round"/>`
+          : poseIndex === 2
+            ? `<ellipse cx="0" cy="33" rx="20" ry="15" fill="#7f1d1d" stroke="#1e293b" stroke-width="4"/><path d="M -13 27 Q 0 24 13 27" stroke="#f8fafc" stroke-width="3.5" stroke-linecap="round"/><ellipse cx="0" cy="40" rx="10" ry="5" fill="#f87171"/>`
+            : `<ellipse cx="0" cy="31" rx="13" ry="7" fill="#7f1d1d" stroke="#1e293b" stroke-width="4"/>`;
+  }
+
+  const eyeRadiusY = emotion === 'surprised' ? 16.5 : emotion === 'warm' || emotion === 'excited' ? 13.5 : 14;
+  const eyeRadiusX = emotion === 'surprised' ? 13.5 : 12;
+  const pupilOffsetX = poseIndex === 1 ? 2 : action === 'pointing_board' ? -3 : 0;
+  const pupilOffsetY = action === 'thinking' ? -3 : -1;
 
   const eyeMarkup = isBlinking
     ? `
       <path d="M -42 -12 Q -28 -4 -14 -12" fill="none" stroke="#0f172a" stroke-width="5.5" stroke-linecap="round"/>
       <path d="M 14 -12 Q 28 -4 42 -12" fill="none" stroke="#0f172a" stroke-width="5.5" stroke-linecap="round"/>
     `
-    : `
-      <ellipse cx="-28" cy="-12" rx="12" ry="14" fill="#ffffff"/>
-      <ellipse cx="28" cy="-12" rx="12" ry="14" fill="#ffffff"/>
-      <circle cx="${poseIndex === 1 ? -26 : -28}" cy="-13" r="7.5" fill="#0f172a"/>
-      <circle cx="${poseIndex === 1 ? 30 : 28}" cy="-13" r="7.5" fill="#0f172a"/>
-      <circle cx="-31" cy="-17" r="2.8" fill="#ffffff"/>
-      <circle cx="25" cy="-17" r="2.8" fill="#ffffff"/>
-    `;
+    : emotion === 'excited' && poseIndex === 0
+      ? `
+        <path d="M -40 -10 Q -28 -24 -16 -10" fill="none" stroke="#0f172a" stroke-width="6" stroke-linecap="round"/>
+        <path d="M 16 -10 Q 28 -24 40 -10" fill="none" stroke="#0f172a" stroke-width="6" stroke-linecap="round"/>
+      `
+      : `
+        <ellipse cx="-28" cy="-12" rx="${eyeRadiusX}" ry="${eyeRadiusY}" fill="#ffffff"/>
+        <ellipse cx="28" cy="-12" rx="${eyeRadiusX}" ry="${eyeRadiusY}" fill="#ffffff"/>
+        <circle cx="${-28 + pupilOffsetX}" cy="${-12 + pupilOffsetY}" r="${emotion === 'surprised' ? 6.5 : 7.5}" fill="#0f172a"/>
+        <circle cx="${28 + pupilOffsetX}" cy="${-12 + pupilOffsetY}" r="${emotion === 'surprised' ? 6.5 : 7.5}" fill="#0f172a"/>
+        <circle cx="${-31 + pupilOffsetX}" cy="${-16 + pupilOffsetY}" r="2.8" fill="#ffffff"/>
+        <circle cx="${25 + pupilOffsetX}" cy="${-16 + pupilOffsetY}" r="2.8" fill="#ffffff"/>
+      `;
 
-  const eyebrowY = poseIndex === 1 || poseIndex === 2 ? -35 : -31;
+  const eyebrowY = emotion === 'surprised' ? -39 : poseIndex === 1 || poseIndex === 2 ? -35 : -31;
+  const eyebrowsMarkup =
+    emotion === 'serious' || emotion === 'urgent'
+      ? `
+        <path d="M -46 ${eyebrowY - 4} L -12 ${eyebrowY + 2}" fill="none" stroke="#0f172a" stroke-width="6.5" stroke-linecap="round"/>
+        <path d="M 12 ${eyebrowY + 2} L 46 ${eyebrowY - 4}" fill="none" stroke="#0f172a" stroke-width="6.5" stroke-linecap="round"/>
+      `
+      : emotion === 'curious'
+        ? `
+          <path d="M -46 ${eyebrowY - 8} Q -28 ${eyebrowY - 18} -12 ${eyebrowY - 6}" fill="none" stroke="#0f172a" stroke-width="6" stroke-linecap="round"/>
+          <path d="M 12 ${eyebrowY + 2} Q 28 ${eyebrowY - 2} 46 ${eyebrowY + 2}" fill="none" stroke="#0f172a" stroke-width="6" stroke-linecap="round"/>
+        `
+        : `
+          <path d="M -46 ${eyebrowY} Q -28 ${eyebrowY - 10} -12 ${eyebrowY}" fill="none" stroke="#0f172a" stroke-width="6" stroke-linecap="round"/>
+          <path d="M 12 ${eyebrowY} Q 28 ${eyebrowY - 10} 46 ${eyebrowY}" fill="none" stroke="#0f172a" stroke-width="6" stroke-linecap="round"/>
+        `;
 
   let hairBack = '';
   let hairFront = '';
@@ -510,34 +600,111 @@ export function buildCharacterIllustrationGroup(design: CharacterDesignConfig, p
          </g>`
       : '';
 
-  // Expressive pointing / explaining arm
-  const rightArmMarkup =
-    poseIndex === 1
-      ? `<path d="M 118 145 Q 198 115 215 10" fill="none" stroke="${outfit}" stroke-width="48" stroke-linecap="round"/>
-         <circle cx="218" cy="-4" r="26" fill="${skin}"/>
-         <path d="M 218 -14 L 222 -52" stroke="${skin}" stroke-width="15" stroke-linecap="round"/>`
-      : poseIndex === 2
-        ? `<path d="M 118 145 Q 204 128 228 36" fill="none" stroke="${outfit}" stroke-width="48" stroke-linecap="round"/>
-           <circle cx="230" cy="22" r="27" fill="${skin}"/>
-           <path d="M 225 6 L 246 -28" stroke="${skin}" stroke-width="14" stroke-linecap="round"/>`
-        : `<path d="M 118 145 Q 186 175 182 260" fill="none" stroke="${outfit}" stroke-width="48" stroke-linecap="round"/>
-           <circle cx="180" cy="264" r="25" fill="${skin}"/>`;
+  // Expressive arm poses & props keyed to character action + talking beat
+  let rightArmMarkup = '';
+  let leftArmMarkup = '';
+  let actionPropMarkup = '';
 
-  const leftArmMarkup =
-    poseIndex === 2
-      ? `<path d="M -118 145 Q -198 125 -208 42" fill="none" stroke="${outfit}" stroke-width="48" stroke-linecap="round"/>
-         <circle cx="-210" cy="28" r="26" fill="${skin}"/>`
-      : `<path d="M -118 145 Q -184 180 -178 260" fill="none" stroke="${outfit}" stroke-width="48" stroke-linecap="round"/>
-         <circle cx="-176" cy="264" r="25" fill="${skin}"/>`;
+  if (action === 'celebrating') {
+    rightArmMarkup = `<path d="M 118 145 Q 204 82 222 -36" fill="none" stroke="${outfit}" stroke-width="48" stroke-linecap="round"/>
+       <circle cx="224" cy="-50" r="26" fill="${skin}"/>`;
+    leftArmMarkup = `<path d="M -118 145 Q -204 82 -222 -36" fill="none" stroke="${outfit}" stroke-width="48" stroke-linecap="round"/>
+       <circle cx="-224" cy="-50" r="26" fill="${skin}"/>`;
+    actionPropMarkup = `
+      <g fill="${accent}" opacity="0.9">
+        <circle cx="-248" cy="-125" r="8"/>
+        <circle cx="248" cy="-125" r="8"/>
+        <polygon points="0,-165 7,-145 -7,-145" fill="#fbbf24"/>
+        <circle cx="-185" cy="-155" r="6" fill="#34d399"/>
+        <circle cx="185" cy="-155" r="6" fill="#f472b6"/>
+      </g>`;
+  } else if (action === 'thinking') {
+    rightArmMarkup = `<path d="M 118 145 Q 190 190 95 110 Q 52 72 28 56" fill="none" stroke="${outfit}" stroke-width="44" stroke-linecap="round"/>
+       <circle cx="24" cy="52" r="24" fill="${skin}"/>`;
+    leftArmMarkup = `<path d="M -118 145 Q -170 210 -80 230" fill="none" stroke="${outfit}" stroke-width="46" stroke-linecap="round"/>
+       <circle cx="-68" cy="230" r="24" fill="${skin}"/>`;
+    actionPropMarkup = `
+      <g transform="translate(175, -135)">
+        <circle cx="-48" cy="68" r="8" fill="${accent}" opacity="0.5"/>
+        <circle cx="-26" cy="40" r="12" fill="${accent}" opacity="0.72"/>
+        <circle cx="12" cy="0" r="30" fill="#fbbf24" fill-opacity="0.22" stroke="#fbbf24" stroke-width="3.5"/>
+        <path d="M 2 -6 Q 12 -22 22 -6 Q 22 6 16 12 L 8 12 Q 2 6 2 -6 Z" fill="#fbbf24"/>
+        <rect x="6" y="14" width="12" height="5" rx="2" fill="#e2e8f0"/>
+      </g>`;
+  } else if (action === 'warning_hand') {
+    rightArmMarkup = `<path d="M 118 145 Q 195 112 204 -4" fill="none" stroke="${outfit}" stroke-width="46" stroke-linecap="round"/>
+       <rect x="180" y="-44" width="48" height="44" rx="18" fill="${skin}"/>
+       <path d="M 186 -40 L 186 -64 M 198 -44 L 198 -72 M 210 -44 L 210 -70 M 222 -40 L 222 -60" stroke="${skin}" stroke-width="9.5" stroke-linecap="round"/>`;
+    leftArmMarkup = `<path d="M -118 145 Q -184 180 -178 260" fill="none" stroke="${outfit}" stroke-width="48" stroke-linecap="round"/>
+       <circle cx="-176" cy="264" r="25" fill="${skin}"/>`;
+    actionPropMarkup = `
+      <g transform="translate(220, -135)">
+        <polygon points="0,-24 24,18 -24,18" fill="#f59e0b" fill-opacity="0.25" stroke="#fbbf24" stroke-width="3.5"/>
+        <line x1="0" y1="-10" x2="0" y2="4" stroke="#fef3c7" stroke-width="4" stroke-linecap="round"/>
+        <circle cx="0" cy="11" r="2.5" fill="#fef3c7"/>
+      </g>`;
+  } else if (action === 'thumbs_up') {
+    rightArmMarkup = `<path d="M 118 145 Q 200 120 206 16" fill="none" stroke="${outfit}" stroke-width="46" stroke-linecap="round"/>
+       <circle cx="206" cy="4" r="25" fill="${skin}"/>
+       <path d="M 204 -8 L 204 -44" stroke="${skin}" stroke-width="15" stroke-linecap="round"/>`;
+    leftArmMarkup = `<path d="M -118 145 Q -184 180 -178 260" fill="none" stroke="${outfit}" stroke-width="48" stroke-linecap="round"/>
+       <circle cx="-176" cy="264" r="25" fill="${skin}"/>`;
+  } else if (action === 'presenting_data') {
+    rightArmMarkup = `<path d="M 118 145 Q 198 118 216 24" fill="none" stroke="${outfit}" stroke-width="46" stroke-linecap="round"/>
+       <circle cx="218" cy="14" r="25" fill="${skin}"/>
+       <line x1="216" y1="6" x2="275" y2="-86" stroke="#e2e8f0" stroke-width="6" stroke-linecap="round"/>
+       <circle cx="277" cy="-89" r="7" fill="${accent}"/>`;
+    leftArmMarkup = `<path d="M -118 145 Q -198 125 -208 48" fill="none" stroke="${outfit}" stroke-width="46" stroke-linecap="round"/>
+       <circle cx="-210" cy="36" r="25" fill="${skin}"/>`;
+    actionPropMarkup = `
+      <g transform="translate(-260, -90)">
+        <rect x="0" y="0" width="76" height="58" rx="10" fill="#0f172a" fill-opacity="0.86" stroke="${accent}" stroke-width="2.5"/>
+        <rect x="14" y="32" width="10" height="16" rx="2" fill="${accent}"/>
+        <rect x="32" y="20" width="10" height="28" rx="2" fill="#34d399"/>
+        <rect x="50" y="10" width="10" height="38" rx="2" fill="#fbbf24"/>
+      </g>`;
+  } else if (action === 'pointing_board') {
+    rightArmMarkup = `<path d="M 118 145 Q 204 102 184 -42" fill="none" stroke="${outfit}" stroke-width="46" stroke-linecap="round"/>
+       <circle cx="182" cy="-54" r="25" fill="${skin}"/>
+       <path d="M 178 -68 L 154 -116" stroke="${skin}" stroke-width="14" stroke-linecap="round"/>`;
+    leftArmMarkup = `<path d="M -118 145 Q -196 112 -184 -24" fill="none" stroke="${outfit}" stroke-width="46" stroke-linecap="round"/>
+       <circle cx="-184" cy="-36" r="25" fill="${skin}"/>
+       <path d="M -184 -50 L -184 -92" stroke="${skin}" stroke-width="14" stroke-linecap="round"/>`;
+  } else {
+    rightArmMarkup =
+      poseIndex === 1
+        ? `<path d="M 118 145 Q 198 115 215 10" fill="none" stroke="${outfit}" stroke-width="48" stroke-linecap="round"/>
+           <circle cx="218" cy="-4" r="26" fill="${skin}"/>
+           <path d="M 218 -14 L 222 -52" stroke="${skin}" stroke-width="15" stroke-linecap="round"/>`
+        : poseIndex === 2
+          ? `<path d="M 118 145 Q 204 128 228 36" fill="none" stroke="${outfit}" stroke-width="48" stroke-linecap="round"/>
+             <circle cx="230" cy="22" r="27" fill="${skin}"/>
+             <path d="M 225 6 L 246 -28" stroke="${skin}" stroke-width="14" stroke-linecap="round"/>`
+          : `<path d="M 118 145 Q 186 175 182 260" fill="none" stroke="${outfit}" stroke-width="48" stroke-linecap="round"/>
+             <circle cx="180" cy="264" r="25" fill="${skin}"/>`;
+    leftArmMarkup =
+      poseIndex === 2
+        ? `<path d="M -118 145 Q -198 125 -208 42" fill="none" stroke="${outfit}" stroke-width="48" stroke-linecap="round"/>
+           <circle cx="-210" cy="28" r="26" fill="${skin}"/>`
+        : `<path d="M -118 145 Q -184 180 -178 260" fill="none" stroke="${outfit}" stroke-width="48" stroke-linecap="round"/>
+           <circle cx="-176" cy="264" r="25" fill="${skin}"/>`;
+  }
+
+  const moodGlow =
+    emotion === 'excited' || action === 'celebrating'
+      ? `<circle cx="0" cy="-10" r="165" fill="${accent}" opacity="0.08"/>`
+      : '';
 
   return `
     <g transform="translate(540, ${1180 + bobY})">
+      ${moodGlow}
       <!-- Soft studio floor shadow -->
       <ellipse cx="0" cy="315" rx="220" ry="30" fill="#020617" opacity="0.55"/>
 
       <!-- Left & Right Arms -->
       ${leftArmMarkup}
       ${rightArmMarkup}
+      ${actionPropMarkup}
 
       <!-- Torso / Studio Jacket -->
       <path d="M -154 310 L -132 142 Q -122 104 -60 96 L 60 96 Q 122 104 132 142 L 154 310 Z" fill="${outfit}"/>
@@ -558,11 +725,10 @@ export function buildCharacterIllustrationGroup(design: CharacterDesignConfig, p
         <circle cx="82" cy="-4" r="18" fill="${skin}"/>
         <rect x="-78" y="-92" width="156" height="170" rx="74" fill="${skin}"/>
         <!-- Friendly cheek warmth -->
-        <ellipse cx="-48" cy="14" rx="15" ry="8" fill="#fb7185" opacity="0.22"/>
-        <ellipse cx="48" cy="14" rx="15" ry="8" fill="#fb7185" opacity="0.22"/>
+        <ellipse cx="-48" cy="14" rx="15" ry="8" fill="#fb7185" opacity="${emotion === 'warm' || emotion === 'excited' ? '0.32' : '0.20'}"/>
+        <ellipse cx="48" cy="14" rx="15" ry="8" fill="#fb7185" opacity="${emotion === 'warm' || emotion === 'excited' ? '0.32' : '0.20'}"/>
         <!-- Eyebrows -->
-        <path d="M -46 ${eyebrowY} Q -28 ${eyebrowY - 8} -12 ${eyebrowY}" fill="none" stroke="#0f172a" stroke-width="6" stroke-linecap="round"/>
-        <path d="M 12 ${eyebrowY} Q 28 ${eyebrowY - 8} 46 ${eyebrowY}" fill="none" stroke="#0f172a" stroke-width="6" stroke-linecap="round"/>
+        ${eyebrowsMarkup}
         <!-- Eyes -->
         ${eyeMarkup}
         <!-- Nose -->
@@ -667,7 +833,14 @@ export function buildCharacterExplainerFrameSvg(params: {
   const accent = design.accentColor || campaignPreset.accent;
   const bgBottom = campaignPreset.bgBottom;
 
+  const fallbackActions: CharacterAction[] = ['pointing_board', 'explaining', 'presenting_data', 'thinking', 'thumbs_up'];
+  const fallbackEmotions: SceneEmotion[] = ['confident', 'curious', 'excited', 'warm', 'serious'];
+  const effectiveAction: CharacterAction = params.segment.action || fallbackActions[params.segment.index % fallbackActions.length];
+  const effectiveEmotion: SceneEmotion = params.segment.emotion || fallbackEmotions[params.segment.index % fallbackEmotions.length];
+
   const teaching = deriveSceneTeachingContent(params.segment, params.topic);
+  const sceneCounter = `SCENE ${String(params.segment.index + 1).padStart(2, '0')} / ${String(Math.max(1, params.totalSegments)).padStart(2, '0')}`;
+  const moodTag = `${effectiveEmotion.toUpperCase()} · ${effectiveAction.replace(/_/g, ' ').toUpperCase()}`;
   const characterBadge = `${escapeXml(design.characterName || 'Alex')}${design.roleTitle ? ` · ${escapeXml(design.roleTitle)}` : ''}`;
   const pulseWidth = 96 + params.poseIndex * 24;
 
@@ -705,24 +878,24 @@ export function buildCharacterExplainerFrameSvg(params: {
       <rect x="76" y="108" width="1100" height="752" rx="28" fill="#090d16" fill-opacity="0.92" stroke="${escapeXml(accent)}" stroke-opacity="0.52" stroke-width="2.5" />
       <rect x="76" y="108" width="1100" height="72" rx="28" fill="${escapeXml(accent)}" fill-opacity="0.14" />
       <circle cx="118" cy="144" r="7" fill="${escapeXml(accent)}" />
-      <text x="140" y="153" fill="${escapeXml(accent)}" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="24" font-weight="700" letter-spacing="1.6">${escapeXml(teaching.headerBadge)}</text>
+      <text x="140" y="153" fill="${escapeXml(accent)}" font-family="DejaVu Sans, Noto Sans, sans-serif" font-size="24" font-weight="700" letter-spacing="1.6">${escapeXml(teaching.headerBadge)} · ${escapeXml(sceneCounter)}</text>
       <rect x="980" y="139" width="${pulseWidth}" height="10" rx="5" fill="${escapeXml(accent)}" fill-opacity="0.72" />
 
-      ${termLines.map((line, idx) => `<text x="116" y="${termStartY + idx * 52}" fill="#ffffff" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="46" font-weight="800">${escapeXml(line)}</text>`).join('\n')}
-      ${explanationLines.map((line, idx) => `<text x="116" y="${explainStartY + idx * 42}" fill="#cbd5e1" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="32" font-weight="500">${escapeXml(line)}</text>`).join('\n')}
+      ${termLines.map((line, idx) => `<text x="116" y="${termStartY + idx * 52}" fill="#ffffff" font-family="DejaVu Sans, Noto Sans, sans-serif" font-size="46" font-weight="800">${escapeXml(line)}</text>`).join('\n')}
+      ${explanationLines.map((line, idx) => `<text x="116" y="${explainStartY + idx * 42}" fill="#cbd5e1" font-family="DejaVu Sans, Noto Sans, sans-serif" font-size="32" font-weight="500">${escapeXml(line)}</text>`).join('\n')}
 
       <rect x="112" y="${exampleCardY}" width="1028" height="224" rx="18" fill="${escapeXml(accent)}" fill-opacity="0.10" stroke="${escapeXml(accent)}" stroke-opacity="0.32" stroke-width="1.5" />
       <rect x="112" y="${exampleCardY}" width="10" height="224" rx="5" fill="${escapeXml(accent)}" />
-      <text x="144" y="${exampleCardY + 42}" fill="${escapeXml(accent)}" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="22" font-weight="700" letter-spacing="1.5">RELEVANT EXAMPLE</text>
-      ${exampleLines.map((line, idx) => `<text x="144" y="${exampleCardY + 88 + idx * 40}" fill="#f8fafc" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="30" font-weight="600">${escapeXml(line)}</text>`).join('\n')}
+      <text x="144" y="${exampleCardY + 42}" fill="${escapeXml(accent)}" font-family="DejaVu Sans, Noto Sans, sans-serif" font-size="22" font-weight="700" letter-spacing="1.5">RELEVANT EXAMPLE</text>
+      ${exampleLines.map((line, idx) => `<text x="144" y="${exampleCardY + 88 + idx * 40}" fill="#f8fafc" font-family="DejaVu Sans, Noto Sans, sans-serif" font-size="30" font-weight="600">${escapeXml(line)}</text>`).join('\n')}
 
       <!-- Right Stage Animated Explainer Character -->
       <g transform="translate(1030, -560) scale(0.95)">
-        ${buildCharacterIllustrationGroup(design, params.poseIndex)}
+        ${buildCharacterIllustrationGroup(design, params.poseIndex, { emotion: effectiveEmotion, action: effectiveAction })}
       </g>
-      <rect x="1290" y="882" width="500" height="52" rx="12" fill="#090d16" fill-opacity="0.88" stroke="${escapeXml(accent)}" stroke-opacity="0.45" stroke-width="1.5" />
-      <circle cx="1326" cy="908" r="7" fill="${escapeXml(accent)}" />
-      <text x="1348" y="917" fill="#e2e8f0" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="24" font-weight="600">${characterBadge.slice(0, 38)}</text>
+      <rect x="1240" y="882" width="580" height="52" rx="12" fill="#090d16" fill-opacity="0.88" stroke="${escapeXml(accent)}" stroke-opacity="0.45" stroke-width="1.5" />
+      <circle cx="1276" cy="908" r="7" fill="${escapeXml(accent)}" />
+      <text x="1298" y="917" fill="#e2e8f0" font-family="DejaVu Sans, Noto Sans, sans-serif" font-size="22" font-weight="600">${characterBadge.slice(0, 26)} · ${escapeXml(moodTag.slice(0, 20))}</text>
     </svg>`;
   }
 
@@ -734,7 +907,7 @@ export function buildCharacterExplainerFrameSvg(params: {
   const termTextElements = termLines
     .map(
       (line, idx) =>
-        `<text x="116" y="${termStartY + idx * 54}" fill="#ffffff" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="44" font-weight="800">${escapeXml(line)}</text>`,
+        `<text x="116" y="${termStartY + idx * 54}" fill="#ffffff" font-family="DejaVu Sans, Noto Sans, sans-serif" font-size="44" font-weight="800">${escapeXml(line)}</text>`,
     )
     .join('\n');
 
@@ -742,7 +915,7 @@ export function buildCharacterExplainerFrameSvg(params: {
   const explainTextElements = explanationLines
     .map(
       (line, idx) =>
-        `<text x="116" y="${explainStartY + idx * 44}" fill="#cbd5e1" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="33" font-weight="500">${escapeXml(line)}</text>`,
+        `<text x="116" y="${explainStartY + idx * 44}" fill="#cbd5e1" font-family="DejaVu Sans, Noto Sans, sans-serif" font-size="33" font-weight="500">${escapeXml(line)}</text>`,
     )
     .join('\n');
 
@@ -750,7 +923,7 @@ export function buildCharacterExplainerFrameSvg(params: {
   const exampleTextElements = exampleLines
     .map(
       (line, idx) =>
-        `<text x="142" y="${exampleCardY + 86 + idx * 40}" fill="#f8fafc" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="30" font-weight="600">${escapeXml(line)}</text>`,
+        `<text x="142" y="${exampleCardY + 86 + idx * 40}" fill="#f8fafc" font-family="DejaVu Sans, Noto Sans, sans-serif" font-size="30" font-weight="600">${escapeXml(line)}</text>`,
     )
     .join('\n');
 
@@ -784,7 +957,7 @@ export function buildCharacterExplainerFrameSvg(params: {
     <rect x="72" y="148" width="936" height="72" rx="28" fill="${escapeXml(accent)}" fill-opacity="0.14" />
     <line x1="72" y1="220" x2="1008" y2="220" stroke="${escapeXml(accent)}" stroke-opacity="0.30" stroke-width="1.5" />
     <circle cx="114" cy="184" r="7" fill="${escapeXml(accent)}" />
-    <text x="134" y="193" fill="${escapeXml(accent)}" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="24" font-weight="700" letter-spacing="1.6">${escapeXml(teaching.headerBadge)}</text>
+    <text x="134" y="193" fill="${escapeXml(accent)}" font-family="DejaVu Sans, Noto Sans, sans-serif" font-size="24" font-weight="700" letter-spacing="1.6">${escapeXml(teaching.headerBadge)} · ${escapeXml(sceneCounter)}</text>
     <rect x="816" y="179" width="${pulseWidth}" height="10" rx="5" fill="${escapeXml(accent)}" fill-opacity="0.72" />
 
     ${termTextElements}
@@ -793,16 +966,16 @@ export function buildCharacterExplainerFrameSvg(params: {
     <!-- Highlighted Relevant Example Card -->
     <rect x="108" y="${exampleCardY}" width="864" height="218" rx="18" fill="${escapeXml(accent)}" fill-opacity="0.10" stroke="${escapeXml(accent)}" stroke-opacity="0.32" stroke-width="1.5" />
     <rect x="108" y="${exampleCardY}" width="10" height="218" rx="5" fill="${escapeXml(accent)}" />
-    <text x="142" y="${exampleCardY + 42}" fill="${escapeXml(accent)}" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="22" font-weight="700" letter-spacing="1.5">RELEVANT EXAMPLE</text>
+    <text x="142" y="${exampleCardY + 42}" fill="${escapeXml(accent)}" font-family="DejaVu Sans, Noto Sans, sans-serif" font-size="22" font-weight="700" letter-spacing="1.5">RELEVANT EXAMPLE</text>
     ${exampleTextElements}
 
     <!-- Subtle Presenter Stage & Animated Explainer Character -->
-    ${buildCharacterIllustrationGroup(design, params.poseIndex)}
+    ${buildCharacterIllustrationGroup(design, params.poseIndex, { emotion: effectiveEmotion, action: effectiveAction })}
 
     <!-- Clean Presenter Identification Bar -->
-    <rect x="290" y="1456" width="500" height="52" rx="12" fill="#090d16" fill-opacity="0.86" stroke="${escapeXml(accent)}" stroke-opacity="0.45" stroke-width="1.5" />
-    <circle cx="326" cy="1482" r="7" fill="${escapeXml(accent)}" />
-    <text x="348" y="1491" fill="#e2e8f0" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="24" font-weight="600">${characterBadge.slice(0, 38)}</text>
+    <rect x="210" y="1456" width="660" height="52" rx="12" fill="#090d16" fill-opacity="0.86" stroke="${escapeXml(accent)}" stroke-opacity="0.45" stroke-width="1.5" />
+    <circle cx="246" cy="1482" r="7" fill="${escapeXml(accent)}" />
+    <text x="268" y="1491" fill="#e2e8f0" font-family="DejaVu Sans, Noto Sans, sans-serif" font-size="22" font-weight="600">${characterBadge.slice(0, 24)} · ${escapeXml(moodTag.slice(0, 22))}</text>
   </svg>`;
 }
 
@@ -852,6 +1025,33 @@ export function generateVideoThumbnailPng(params: {
   return params.outputPath;
 }
 
+export function generateScenePreviewPngBuffer(params: {
+  segment: SceneTimingSegment;
+  totalSegments: number;
+  topic: string;
+  campaignStyle?: string;
+  design?: CharacterDesignConfig;
+  aspectRatio?: '16:9' | '9:16';
+  outputWidth?: number;
+}): Buffer {
+  const isVertical = params.aspectRatio === '9:16';
+  const width = isVertical ? 1080 : 1920;
+  const height = isVertical ? 1920 : 1080;
+  const svg = buildCharacterExplainerFrameSvg({
+    segment: params.segment,
+    totalSegments: Math.max(1, params.totalSegments),
+    topic: params.topic,
+    campaignStyle: params.campaignStyle,
+    design: params.design || DEFAULT_CHARACTER_DESIGN,
+    poseIndex: 1,
+    width,
+    height,
+  });
+  return Buffer.from(
+    new Resvg(svg, { fitTo: { mode: 'width', value: params.outputWidth || (isVertical ? 360 : 640) } }).render().asPng(),
+  );
+}
+
 export async function generateSynchronizedSceneVisuals(params: {
   workDir: string;
   topic: string;
@@ -869,6 +1069,7 @@ export async function generateSynchronizedSceneVisuals(params: {
   fs.mkdirSync(params.workDir, { recursive: true });
   const width = params.width || 1080;
   const height = params.height || 1920;
+  const preferLandscape = width > height;
   const fetchFn = params.fetchFn || fetch;
   const allowExternal = params.enableExternalPhotoSearch !== false;
   const presenterMode = params.presenterMode || 'auto';
@@ -897,9 +1098,24 @@ export async function generateSynchronizedSceneVisuals(params: {
           searchOpenversePhotos(q, fetchFn),
           searchWikimediaPhotos(q, fetchFn),
         ]);
-        const rankedCandidates = rankPhotoCandidates([...openverseCands, ...wikiCands], q, params.topic).filter((cand) =>
-          isPhotoCandidateRelevant(cand, q, params.topic),
+        let rankedCandidates = rankPhotoCandidates([...openverseCands, ...wikiCands], q, params.topic, preferLandscape).filter(
+          (cand) => isPhotoCandidateRelevant(cand, q, params.topic),
         );
+        if (rankedCandidates.length === 0) {
+          const fallbackQuery = buildSceneSearchQuery(
+            { ...seg, imageSearchQuery: `${params.topic} ${seg.visualMotif || seg.keyTerm || ''}` },
+            params.topic,
+          );
+          if (fallbackQuery && fallbackQuery !== q) {
+            const [ov2, wk2] = await Promise.all([
+              searchOpenversePhotos(fallbackQuery, fetchFn),
+              searchWikimediaPhotos(fallbackQuery, fetchFn),
+            ]);
+            rankedCandidates = rankPhotoCandidates([...ov2, ...wk2], fallbackQuery, params.topic, preferLandscape).filter(
+              (cand) => scorePhotoCandidate(cand, fallbackQuery, params.topic, preferLandscape) >= 12,
+            );
+          }
+        }
         for (const cand of rankedCandidates) {
           if (usedUrls.has(cand.url)) continue;
           usedUrls.add(cand.url);

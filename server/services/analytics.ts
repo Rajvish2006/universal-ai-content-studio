@@ -27,12 +27,16 @@ export async function fetchChannelAnalytics(
   let accessToken: string;
   let accountId: string;
   let grantedScopes: string;
+  let accountType: string;
+  let graphHost: 'graph.instagram.com' | 'graph.facebook.com' = 'graph.instagram.com';
 
   try {
     const authInfo = await ensureValidAccessToken(db, ownerUid, channelId);
     accessToken = authInfo.accessToken;
     accountId = authInfo.accountId;
     grantedScopes = authInfo.grantedScopes;
+    accountType = authInfo.accountType;
+    graphHost = authInfo.graphHost;
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Account not connected';
     return {
@@ -44,6 +48,20 @@ export async function fetchChannelAnalytics(
       fetched_at: fetchedAt,
       metrics: null,
       unavailable_reason: msg,
+    };
+  }
+
+  if (channel.platform === 'instagram' && accountType === 'WEBHOOK_BRIDGE') {
+    return {
+      channel_id: channelId,
+      platform: 'instagram',
+      available: false,
+      metric_source: 'Instagram Webhook Bridge',
+      time_range: timeRange,
+      fetched_at: fetchedAt,
+      metrics: null,
+      unavailable_reason:
+        'Channel is connected via Webhook Bridge (Make/Zapier/n8n). Automated Reel publishing is active; live Instagram Insights require Meta OAuth or a Server Graph Token.',
     };
   }
 
@@ -122,7 +140,7 @@ export async function fetchChannelAnalytics(
   // Instagram Graph API insights
   try {
     const profileRes = await fetchFn(
-      `https://graph.instagram.com/${config.metaApiVersion}/${encodeURIComponent(
+      `https://${graphHost}/${config.metaApiVersion}/${encodeURIComponent(
         accountId,
       )}?fields=followers_count,follows_count,media_count,username&access_token=${encodeURIComponent(accessToken)}`,
     );
@@ -142,9 +160,12 @@ export async function fetchChannelAnalytics(
     };
 
     let insightsNote: string | null = null;
-    if (grantedScopes.includes('instagram_business_manage_insights')) {
+    if (
+      grantedScopes.includes('instagram_business_manage_insights') ||
+      grantedScopes.includes('instagram_manage_insights')
+    ) {
       const insightsRes = await fetchFn(
-        `https://graph.instagram.com/${config.metaApiVersion}/${encodeURIComponent(
+        `https://${graphHost}/${config.metaApiVersion}/${encodeURIComponent(
           accountId,
         )}/insights?metric=reach,profile_views&period=day&metric_type=total_value&access_token=${encodeURIComponent(
           accessToken,
@@ -160,11 +181,11 @@ export async function fetchChannelAnalytics(
           }
         }
       } else {
-        insightsNote = `Instagram Insights endpoint returned HTTP ${insightsRes.status}; verify instagram_business_manage_insights permission and Meta App Review status.`;
+        insightsNote = `Instagram Insights endpoint returned HTTP ${insightsRes.status}; verify insights permission and Meta App status.`;
       }
     } else {
       insightsNote =
-        'Account insights require approved instagram_business_manage_insights permission. Showing basic professional profile counts only.';
+        'Account insights require approved instagram_business_manage_insights / instagram_manage_insights permission. Showing basic professional profile counts only.';
     }
 
     db.prepare(

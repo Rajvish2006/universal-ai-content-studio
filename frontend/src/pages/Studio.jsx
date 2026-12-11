@@ -9,6 +9,7 @@ import {
   Bot,
   CheckCircle2,
   Clapperboard,
+  Clock,
   Copy,
   Cpu,
   Download,
@@ -57,6 +58,7 @@ import {
   getFreshIdToken,
   setCustomAuthToken,
   setSessionExpiredHandler,
+  streamApi,
 } from '../lib/api';
 import {
   auth,
@@ -137,6 +139,74 @@ function formatDurationClock(totalSeconds) {
   const secs = s % 60;
   return `${mins}:${String(secs).padStart(2, '0')}`;
 }
+
+function formatCountdownClock(totalSeconds) {
+  const s = Math.max(0, Math.floor(totalSeconds || 0));
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function formatLocalClockInTimezone(date, timeZone) {
+  try {
+    return new Intl.DateTimeFormat('en-GB', {
+      timeZone: timeZone || 'Asia/Kolkata',
+      year: 'numeric',
+      month: 'short',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).format(date);
+  } catch {
+    return date.toISOString().slice(0, 19).replace('T', ' ');
+  }
+}
+
+const BASE_TIMEZONE_OPTIONS = [
+  'Asia/Kolkata',
+  'UTC',
+  'America/New_York',
+  'America/Chicago',
+  'America/Denver',
+  'America/Los_Angeles',
+  'Europe/London',
+  'Europe/Paris',
+  'Europe/Berlin',
+  'Asia/Dubai',
+  'Asia/Singapore',
+  'Asia/Tokyo',
+  'Australia/Sydney',
+];
+
+function buildTimezoneList(...extraZones) {
+  const browserTz =
+    typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone : 'Asia/Kolkata';
+  const merged = [...BASE_TIMEZONE_OPTIONS, browserTz, ...extraZones].filter(Boolean);
+  return [...new Set(merged)];
+}
+
+const SCENE_EMOTION_OPTIONS = [
+  { id: 'confident', label: 'Confident' },
+  { id: 'excited', label: 'Excited' },
+  { id: 'curious', label: 'Curious' },
+  { id: 'serious', label: 'Serious' },
+  { id: 'surprised', label: 'Surprised' },
+  { id: 'warm', label: 'Warm' },
+  { id: 'urgent', label: 'Urgent' },
+];
+
+const CHARACTER_ACTION_OPTIONS = [
+  { id: 'explaining', label: 'Explaining Gesture' },
+  { id: 'pointing_board', label: 'Pointing to Board' },
+  { id: 'thinking', label: 'Thinking / Lightbulb' },
+  { id: 'celebrating', label: 'Celebrating Hands Up' },
+  { id: 'warning_hand', label: 'Caution / Stop Hand' },
+  { id: 'presenting_data', label: 'Presenting Chart / Pointer' },
+  { id: 'thumbs_up', label: 'Thumbs Up' },
+];
 
 function pickSupportedAudioMime() {
   if (typeof MediaRecorder === 'undefined') return '';
@@ -1997,7 +2067,11 @@ function CampaignBoardPage({
                       </div>
                       {previewUrls[it.id] && (
                         <div className="video-preview-wrap">
-                          <video className="video-preview" controls src={previewUrls[it.id]} />
+                          <video
+                            className={`video-preview${it.aspect_ratio === '16:9' || it.content_format === 'long_video' ? ' landscape' : ''}`}
+                            controls
+                            src={previewUrls[it.id]}
+                          />
                         </div>
                       )}
                     </div>
@@ -2049,6 +2123,8 @@ function LiveAiManagerPage({
   const [messages, setMessages] = useState([]);
   const [loadingChat, setLoadingChat] = useState(false);
   const [sending, setSending] = useState(false);
+  const [streamStatus, setStreamStatus] = useState('');
+  const [streamingText, setStreamingText] = useState('');
   const [inputText, setInputText] = useState('');
   const [speakReply, setSpeakReply] = useState(true);
   const [allowLivePublish, setAllowLivePublish] = useState(false);
@@ -2063,6 +2139,7 @@ function LiveAiManagerPage({
   const recognitionRef = useRef(null);
   const chatEndRef = useRef(null);
   const activeAudioRef = useRef(null);
+  const chatAbortRef = useRef(null);
 
   // Channel analytics + policy side panel state
   const [liveAnalytics, setLiveAnalytics] = useState(null);
@@ -2103,10 +2180,11 @@ function LiveAiManagerPage({
     } catch {
       // ignore
     }
-  }, [messages.length, sending]);
+  }, [messages.length, sending, streamingText]);
 
   useEffect(() => {
     return () => {
+      chatAbortRef.current?.abort();
       if (recTimerRef.current) clearInterval(recTimerRef.current);
       if (activeAudioRef.current) {
         activeAudioRef.current.pause();
@@ -2141,12 +2219,21 @@ function LiveAiManagerPage({
     speakWithBrowserTts(msg?.text);
   }
 
+  function stopChatGeneration() {
+    if (chatAbortRef.current) {
+      chatAbortRef.current.abort();
+      chatAbortRef.current = null;
+    }
+  }
+
   async function sendChatMessage(customText = null) {
     const textToSend = String(customText ?? inputText).trim();
     if (!textToSend || !selectedChannelId || sending) return;
 
     setError('');
     setInputText('');
+    setStreamStatus('Connecting to AI Manager…');
+    setStreamingText('');
     const optimisticUser = {
       id: `temp-${Date.now()}`,
       role: 'user',
@@ -2157,22 +2244,40 @@ function LiveAiManagerPage({
     setMessages((prev) => [...prev, optimisticUser]);
     setSending(true);
 
+    const ac = new AbortController();
+    chatAbortRef.current = ac;
+    let partialAccum = '';
+
     try {
-      const res = await api('/agent/chat', {
-        method: 'POST',
-        body: JSON.stringify({
-          channel_id: Number(selectedChannelId),
-          message: textToSend,
-          speak_reply: speakReply,
-          allow_live_publish: allowLivePublish,
-          allow_auto_approve: agentAutoApprove,
-        }),
-      });
+      const res = await streamApi(
+        '/agent/chat/stream',
+        {
+          method: 'POST',
+          signal: ac.signal,
+          body: JSON.stringify({
+            channel_id: Number(selectedChannelId),
+            message: textToSend,
+            speak_reply: speakReply,
+            allow_live_publish: allowLivePublish,
+            allow_auto_approve: agentAutoApprove,
+          }),
+        },
+        (ev) => {
+          if (ev?.type === 'status' || ev?.type === 'step') {
+            setStreamStatus(ev.message || 'Working…');
+          } else if (ev?.type === 'text_delta' && ev.delta) {
+            partialAccum += ev.delta;
+            setStreamingText(partialAccum);
+          }
+        },
+      );
+
+      if (!res) return;
 
       const agentMsg = {
         ...(res.agent_message || {}),
         role: 'agent',
-        text: res.reply || res.agent_message?.text || '',
+        text: res.reply || res.agent_message?.text || partialAccum || '',
         actions: res.actions || res.agent_message?.actions || [],
         analytics: res.analytics || res.agent_message?.analytics || null,
         audioBase64: res.audio_base64 || null,
@@ -2194,11 +2299,31 @@ function LiveAiManagerPage({
       }
       await load();
     } catch (err) {
-      setMessages((prev) => prev.filter((m) => m.id !== optimisticUser.id));
-      setInputText(textToSend);
-      setError(err.message);
+      if (err?.name === 'AbortError' || ac.signal.aborted) {
+        if (partialAccum.trim()) {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `stopped-${Date.now()}`,
+              role: 'agent',
+              text: `${partialAccum.trim()}\n\n[Generation stopped by user]`,
+              actions: [],
+              created_at: new Date().toISOString(),
+            },
+          ]);
+        } else {
+          showToast('AI Manager generation stopped.');
+        }
+      } else {
+        setMessages((prev) => prev.filter((m) => m.id !== optimisticUser.id));
+        setInputText(textToSend);
+        setError(err.message);
+      }
     } finally {
+      chatAbortRef.current = null;
       setSending(false);
+      setStreamStatus('');
+      setStreamingText('');
     }
   }
 
@@ -2467,10 +2592,18 @@ function LiveAiManagerPage({
 
           {(sending || isTranscribing) && (
             <div className="chat-msg agent">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <LoaderCircle size={15} className="spin" />
-                <span>{isTranscribing ? 'Listening to your voice message…' : 'Working on your channel…'}</span>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <LoaderCircle size={15} className="spin" />
+                  <span>{isTranscribing ? 'Listening to your voice message…' : streamStatus || 'Working on your channel…'}</span>
+                </div>
+                {sending && (
+                  <button type="button" className="stop-gen-btn" onClick={stopChatGeneration}>
+                    <Square size={12} /> Stop
+                  </button>
+                )}
               </div>
+              {streamingText && <div style={{ whiteSpace: 'pre-wrap' }}>{streamingText}</div>}
             </div>
           )}
           <div ref={chatEndRef} />
@@ -2514,20 +2647,39 @@ function LiveAiManagerPage({
                 </>
               )}
             </button>
-            <input
-              type="text"
+            <textarea
+              className="chat-textarea"
+              rows={3}
               value={inputText}
               disabled={sending || isTranscribing}
               onChange={(e) => setInputText(e.target.value)}
-              placeholder={`Message ${selectedChannel?.name}’s AI Manager…`}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  if (inputText.trim() && !sending && !isTranscribing) {
+                    void sendChatMessage();
+                  }
+                }
+              }}
+              placeholder={`Message ${selectedChannel?.name}’s AI Manager… (Enter to send, Shift+Enter for new line)`}
             />
-            <button
-              type="submit"
-              className="button primary"
-              disabled={!inputText.trim() || sending || isTranscribing}
-            >
-              <Send size={15} /> Send
-            </button>
+            {sending ? (
+              <button
+                type="button"
+                className="stop-gen-btn"
+                onClick={stopChatGeneration}
+              >
+                <Square size={14} /> Stop
+              </button>
+            ) : (
+              <button
+                type="submit"
+                className="button primary"
+                disabled={!inputText.trim() || isTranscribing}
+              >
+                <Send size={15} /> Send
+              </button>
+            )}
           </div>
         </form>
       </section>
@@ -2786,6 +2938,7 @@ function ChannelsAndInsightsPage({
             trends={trends}
             niches={niches}
             channels={channels}
+            settings={settings}
             act={act}
             busy={busy}
             setNotice={setNotice}
@@ -2806,14 +2959,30 @@ function ChannelManagerSection({ channels, niches, settings, trainingProfiles = 
   const [contentKind, setContentKind] = useState('Educational Explainer');
   const [contentBrief, setContentBrief] = useState('');
   const [trainingProfileId, setTrainingProfileId] = useState('');
-  const [timezone, setTimezone] = useState('Asia/Kolkata');
+  const [timezone, setTimezone] = useState(settings?.timezone || 'Asia/Kolkata');
   const [windowStart, setWindowStart] = useState('09:00');
   const [windowEnd, setWindowEnd] = useState('21:00');
+  const [scheduleTimerTime, setScheduleTimerTime] = useState('');
   const [postsPerDay, setPostsPerDay] = useState(1);
   const [contentFormat, setContentFormat] = useState('short');
   const [defaultPrivacyStatus, setDefaultPrivacyStatus] = useState('public');
   const [executionPreference, setExecutionPreference] = useState('auto');
   const [enableAutoPilotOnCreate, setEnableAutoPilotOnCreate] = useState(false);
+  const [fbAppIdInput, setFbAppIdInput] = useState(settings?.meta_fb_app_id || '');
+  const [fbConfigIdInput, setFbConfigIdInput] = useState(settings?.meta_fb_config_id || '');
+  const [fbSdkBusy, setFbSdkBusy] = useState(false);
+
+  useEffect(() => {
+    if (settings?.timezone) setTimezone(settings.timezone);
+  }, [settings?.timezone]);
+
+  useEffect(() => {
+    setFbAppIdInput(settings?.meta_fb_app_id || '');
+  }, [settings?.meta_fb_app_id]);
+
+  useEffect(() => {
+    setFbConfigIdInput(settings?.meta_fb_config_id || '');
+  }, [settings?.meta_fb_config_id]);
 
   useEffect(() => {
     if (niches.length && !niche) {
@@ -2863,6 +3032,7 @@ function ChannelManagerSection({ channels, niches, settings, trainingProfiles = 
           timezone,
           publish_window_start: windowStart,
           publish_window_end: windowEnd,
+          schedule_timer_time: scheduleTimerTime.trim(),
           posts_per_day: Number(postsPerDay),
           content_format: contentFormat,
           default_privacy_status: defaultPrivacyStatus,
@@ -2876,20 +3046,133 @@ function ChannelManagerSection({ channels, niches, settings, trainingProfiles = 
     }, 'Channel added');
     setName('');
     setContentBrief('');
+    setScheduleTimerTime('');
     setTrainingProfileId('');
   }
 
-  async function startOAuthPopup(channel) {
+  async function startOAuthPopup(channel, method = 'instagram') {
     setError('');
     try {
       const origin = encodeURIComponent(window.location.origin);
-      const data = await api(`/oauth/${channel.platform}/start?channel_id=${channel.id}&origin=${origin}`);
+      const methodQuery = channel.platform === 'instagram' && method === 'facebook' ? '&method=facebook' : '';
+      const data = await api(`/oauth/${channel.platform}/start?channel_id=${channel.id}&origin=${origin}${methodQuery}`);
       const popup = window.open(data.auth_url, `${channel.platform}_oauth`, 'width=600,height=720');
       if (!popup) {
         setError('Your browser blocked the sign-in popup window. Allow popups for this site and try again.');
       }
     } catch (err) {
       setError(err.message);
+    }
+  }
+
+  function loadFacebookSdk(appId, version = 'v23.0') {
+    return new Promise((resolve, reject) => {
+      const initSdk = () => {
+        try {
+          window.FB.init({
+            appId,
+            cookie: true,
+            xfbml: false,
+            version,
+          });
+          resolve(window.FB);
+        } catch (err) {
+          reject(err);
+        }
+      };
+
+      if (window.FB && typeof window.FB.init === 'function' && typeof window.FB.login === 'function') {
+        initSdk();
+        return;
+      }
+
+      const timeout = window.setTimeout(() => {
+        reject(new Error('Timed out loading Facebook JS SDK (connect.facebook.net). Check popup or script blockers and try again.'));
+      }, 10000);
+
+      window.fbAsyncInit = () => {
+        window.clearTimeout(timeout);
+        initSdk();
+      };
+
+      const existing = document.getElementById('facebook-jssdk');
+      if (!existing) {
+        const script = document.createElement('script');
+        script.id = 'facebook-jssdk';
+        script.async = true;
+        script.defer = true;
+        script.crossOrigin = 'anonymous';
+        script.src = 'https://connect.facebook.net/en_US/sdk.js';
+        script.onerror = () => {
+          window.clearTimeout(timeout);
+          reject(new Error('Failed to load Facebook JS SDK (connect.facebook.net). Disable script blockers and try again.'));
+        };
+        document.body.appendChild(script);
+      }
+    });
+  }
+
+  async function startFacebookSdkLogin(channel) {
+    setError('');
+    const effectiveAppId = (fbAppIdInput || settings?.meta_fb_app_id || '').trim();
+    const effectiveConfigId = (fbConfigIdInput || settings?.meta_fb_config_id || '').trim();
+    const apiVersion = settings?.meta_api_version || 'v23.0';
+    if (!effectiveAppId) {
+      setError('Enter and save your numeric Facebook App ID in Developer Setup below first.');
+      return;
+    }
+    if (!effectiveConfigId) {
+      setError('Enter and save your Facebook Login Config ID (config_id) in Developer Setup below first.');
+      return;
+    }
+
+    setFbSdkBusy(true);
+    try {
+      const FB = await loadFacebookSdk(effectiveAppId, apiVersion);
+      const authResponse = await new Promise((resolve, reject) => {
+        // Note: Meta JS SDK requires a non-async function passed directly to FB.login.
+        FB.login(
+          (resp) => {
+            if (resp && resp.authResponse && (resp.authResponse.code || resp.authResponse.accessToken)) {
+              resolve(resp.authResponse);
+              return;
+            }
+            reject(
+              new Error(
+                `Facebook Login did not complete. Add ${window.location.hostname} under Meta App -> Facebook Login for Business -> Allowed Domains for the JavaScript SDK, then approve your Instagram/Page asset.`,
+              ),
+            );
+          },
+          {
+            config_id: effectiveConfigId,
+            response_type: 'code',
+            override_default_response_type: true,
+            extras: {
+              setup: {},
+              featureType: '',
+              sessionInfoVersion: '3',
+            },
+          },
+        );
+      });
+
+      await act(
+        () =>
+          api('/oauth/instagram/facebook-sdk-complete', {
+            method: 'POST',
+            body: JSON.stringify({
+              channel_id: channel.id,
+              code: authResponse.code || undefined,
+              access_token: authResponse.accessToken || undefined,
+              app_id: effectiveAppId,
+            }),
+          }),
+        `Connected ${channel.name} via Facebook SDK (${apiVersion})`,
+      );
+    } catch (err) {
+      setError(err.message || 'Facebook SDK connection failed');
+    } finally {
+      setFbSdkBusy(false);
     }
   }
 
@@ -2903,6 +3186,10 @@ function ChannelManagerSection({ channels, niches, settings, trainingProfiles = 
 
   const youtubeRedirectUri = settings.youtube_redirect_uri || `${window.location.origin}/api/oauth/youtube/callback`;
   const metaRedirectUri = settings.meta_redirect_uri || `${window.location.origin}/api/oauth/instagram/callback`;
+  const jsSdkDomain = window.location.hostname;
+  const privacyPolicyUrl = `${window.location.origin}/privacy`;
+  const termsUrl = `${window.location.origin}/terms`;
+  const dataDeletionUrl = `${window.location.origin}/data-deletion`;
 
   return (
     <div style={{ display: 'grid', gap: 16 }}>
@@ -2963,13 +3250,25 @@ function ChannelManagerSection({ channels, niches, settings, trainingProfiles = 
           </label>
           <label>
             Timezone
-            <input value={timezone} onChange={(e) => setTimezone(e.target.value)} placeholder="Asia/Kolkata" />
+            <select value={timezone} onChange={(e) => setTimezone(e.target.value)}>
+              {buildTimezoneList(timezone).map((tz) => (
+                <option key={tz} value={tz}>
+                  {tz}
+                </option>
+              ))}
+            </select>
           </label>
           <label>
-            Daily posting hours &amp; max videos/day
+            Schedule Timer &amp; Daily Posting Hours
             <div className="inline-schedule-row">
-              <input type="time" value={windowStart} onChange={(e) => setWindowStart(e.target.value)} />
-              <input type="time" value={windowEnd} onChange={(e) => setWindowEnd(e.target.value)} />
+              <input type="time" value={windowStart} onChange={(e) => setWindowStart(e.target.value)} title="Window start" />
+              <input type="time" value={windowEnd} onChange={(e) => setWindowEnd(e.target.value)} title="Window end" />
+              <input
+                type="time"
+                value={scheduleTimerTime}
+                onChange={(e) => setScheduleTimerTime(e.target.value)}
+                title="Optional daily trigger timer (HH:MM)"
+              />
               <input
                 type="number"
                 className="posts-per-day-input"
@@ -3037,6 +3336,11 @@ function ChannelManagerSection({ channels, niches, settings, trainingProfiles = 
           {channels.map((c) => {
             const oauthConfigured =
               c.platform === 'youtube' ? settings.google_oauth_configured : settings.meta_oauth_configured;
+            const metaStatus = c.platform === 'instagram' ? settings.meta_oauth_status : null;
+            const oauthReady =
+              c.platform === 'youtube'
+                ? Boolean(oauthConfigured)
+                : Boolean(oauthConfigured && (metaStatus ? metaStatus.app_id_valid : true));
             return (
               <article className="channel-card" key={c.id}>
                 <div className="channel-card-top">
@@ -3058,6 +3362,17 @@ function ChannelManagerSection({ channels, niches, settings, trainingProfiles = 
                   <div className="error-banner" style={{ margin: 0 }}>
                     <AlertTriangle size={14} />
                     <span>{c.last_error}</span>
+                  </div>
+                )}
+
+                {c.platform === 'instagram' && !c.connected && (!metaStatus?.fb_sdk_ready || !metaStatus?.fb_secret_configured) && (
+                  <div className="callout" style={{ margin: 0, fontSize: 12 }}>
+                    <AlertTriangle size={14} />
+                    <span>
+                      {!metaStatus?.fb_sdk_ready
+                        ? 'Save your Facebook App ID and Login Config ID in Developer Setup below.'
+                        : 'Add META_APP_SECRET in AI Studio Secrets to complete Instagram authorization.'}
+                    </span>
                   </div>
                 )}
 
@@ -3167,18 +3482,80 @@ function ChannelManagerSection({ channels, niches, settings, trainingProfiles = 
                       <option value="cloud">Cloud</option>
                     </select>
                   </label>
+                  <label style={{ fontSize: 12 }}>
+                    Timezone
+                    <select
+                      value={c.timezone || settings?.timezone || 'Asia/Kolkata'}
+                      disabled={busy}
+                      onChange={(e) =>
+                        act(
+                          () =>
+                            api(`/channels/${c.id}`, {
+                              method: 'PATCH',
+                              body: JSON.stringify({ timezone: e.target.value }),
+                            }),
+                          `Timezone set to ${e.target.value} for ${c.name}`,
+                        )
+                      }
+                    >
+                      {buildTimezoneList(c.timezone, settings?.timezone).map((tz) => (
+                        <option key={tz} value={tz}>
+                          {tz}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label style={{ fontSize: 12 }}>
+                    Daily Schedule Timer
+                    <input
+                      type="time"
+                      value={c.schedule_timer_time || ''}
+                      disabled={busy}
+                      onChange={(e) =>
+                        act(
+                          () =>
+                            api(`/channels/${c.id}`, {
+                              method: 'PATCH',
+                              body: JSON.stringify({ schedule_timer_time: e.target.value }),
+                            }),
+                          e.target.value
+                            ? `Schedule timer set to ${e.target.value} (${c.timezone || 'UTC'})`
+                            : `Cleared daily timer for ${c.name}`,
+                        )
+                      }
+                    />
+                  </label>
                 </div>
 
                 <div className="draft-actions">
-                  <button
-                    type="button"
-                    className="button primary sm"
-                    disabled={busy || !oauthConfigured}
-                    onClick={() => startOAuthPopup(c)}
-                    title={!oauthConfigured ? 'OAuth app credentials are not configured on the server yet' : ''}
-                  >
-                    {c.connected ? 'Reconnect' : 'Connect Account'}
-                  </button>
+                  {c.platform === 'instagram' ? (
+                    <button
+                      type="button"
+                      className="button primary sm"
+                      disabled={
+                        busy ||
+                        fbSdkBusy ||
+                        !(metaStatus ? metaStatus.fb_sdk_ready : Boolean(fbAppIdInput.trim() && fbConfigIdInput.trim()))
+                      }
+                      onClick={() => startFacebookSdkLogin(c)}
+                      title={
+                        !(metaStatus ? metaStatus.fb_sdk_ready : Boolean(fbAppIdInput.trim() && fbConfigIdInput.trim()))
+                          ? 'Save your Facebook App ID and Facebook Login Config ID in Developer Setup below'
+                          : `Connect Instagram via Meta Facebook Login (${settings.meta_api_version || 'v23.0'})`
+                      }
+                    >
+                      {fbSdkBusy ? 'Connecting...' : c.connected ? 'Reconnect' : 'Connect Account'}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="button primary sm"
+                      disabled={busy || !oauthReady}
+                      onClick={() => startOAuthPopup(c)}
+                    >
+                      {c.connected ? 'Reconnect' : 'Connect Account'}
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="button secondary sm"
@@ -3238,9 +3615,9 @@ function ChannelManagerSection({ channels, niches, settings, trainingProfiles = 
         </div>
       )}
 
-      <details className="panel">
+      <details className="panel" open={channels.some((c) => c.platform === 'instagram' && !c.connected)}>
         <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
-          Developer Setup: Authorized OAuth Redirect URLs (click to view/copy)
+          Developer Setup: OAuth &amp; Meta App Configuration
         </summary>
         <div className="checklist" style={{ marginTop: 12 }}>
           <div className="checklist-item">
@@ -3253,11 +3630,78 @@ function ChannelManagerSection({ channels, niches, settings, trainingProfiles = 
           </div>
           <div className="checklist-item">
             <span>
-              <b>Instagram Callback:</b> <code>{metaRedirectUri}</code>
+              <b>Instagram / FB Redirect URI:</b> <code>{metaRedirectUri}</code>
             </span>
             <button type="button" className="button secondary sm" onClick={() => copyUri(metaRedirectUri, 'Instagram redirect URL')}>
               <Copy size={13} /> Copy
             </button>
+          </div>
+          <div className="checklist-item">
+            <span>
+              <b>Allowed JS SDK Domain:</b> <code>{jsSdkDomain}</code>
+            </span>
+            <button type="button" className="button secondary sm" onClick={() => copyUri(jsSdkDomain, 'Allowed JS SDK Domain')}>
+              <Copy size={13} /> Copy
+            </button>
+          </div>
+          <div className="checklist-item">
+            <span>
+              <b>Meta Privacy Policy URL:</b> <code>{privacyPolicyUrl}</code>
+            </span>
+            <button type="button" className="button secondary sm" onClick={() => copyUri(privacyPolicyUrl, 'Privacy Policy URL')}>
+              <Copy size={13} /> Copy
+            </button>
+          </div>
+          <div className="checklist-item">
+            <span>
+              <b>Terms / Data Deletion URL:</b> <code>{termsUrl}</code> · <code>{dataDeletionUrl}</code>
+            </span>
+            <button type="button" className="button secondary sm" onClick={() => copyUri(dataDeletionUrl, 'Data Deletion URL')}>
+              <Copy size={13} /> Copy
+            </button>
+          </div>
+          <div className="checklist-item" style={{ flexWrap: 'wrap', gap: 8 }}>
+            <span>
+              <b>Facebook App ID (<code>app_id</code>) &amp; Login Config ID (<code>config_id</code>):</b>
+            </span>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+              <input
+                type="text"
+                inputMode="numeric"
+                placeholder="App ID (e.g. 2182826355974603)"
+                value={fbAppIdInput}
+                onChange={(e) => setFbAppIdInput(e.target.value)}
+                style={{ width: 210 }}
+              />
+              <input
+                type="text"
+                inputMode="numeric"
+                placeholder="Config ID (e.g. 2580070375825742)"
+                value={fbConfigIdInput}
+                onChange={(e) => setFbConfigIdInput(e.target.value)}
+                style={{ width: 210 }}
+              />
+              <button
+                type="button"
+                className="button secondary sm"
+                disabled={busy}
+                onClick={() =>
+                  act(
+                    () =>
+                      api('/settings', {
+                        method: 'PATCH',
+                        body: JSON.stringify({
+                          meta_fb_app_id: fbAppIdInput.trim(),
+                          meta_fb_config_id: fbConfigIdInput.trim(),
+                        }),
+                      }),
+                    `Saved Meta App ID (${fbAppIdInput.trim() || 'cleared'}) & Config ID (${fbConfigIdInput.trim() || 'cleared'})`,
+                  )
+                }
+              >
+                Save FB Settings
+              </button>
+            </div>
           </div>
         </div>
       </details>
@@ -3349,7 +3793,7 @@ function AnalyticsSection({ channels, setError }) {
   );
 }
 
-function TopicDiscoverySection({ trends, niches, channels, act, busy, setNotice, onDraftFromTrend, onCampaignQueued }) {
+function TopicDiscoverySection({ trends, niches, channels, settings, act, busy, setNotice, onDraftFromTrend, onCampaignQueued }) {
   const [niche, setNiche] = useState('');
   const [topicQuery, setTopicQuery] = useState('');
   const [feedUrl, setFeedUrl] = useState('');
@@ -3360,6 +3804,8 @@ function TopicDiscoverySection({ trends, niches, channels, act, busy, setNotice,
 
   const [batchChannelId, setBatchChannelId] = useState('');
   const [batchKind, setBatchKind] = useState('News Breakdown');
+  const [batchFormat, setBatchFormat] = useState('short');
+  const [batchDurationSeconds, setBatchDurationSeconds] = useState(35);
   const [batchAudience, setBatchAudience] = useState('Everyday curious viewers & beginners');
   const [batchCta, setBatchCta] = useState('Follow for daily verified breakdowns');
   const [batchAngle, setBatchAngle] = useState('');
@@ -3378,6 +3824,9 @@ function TopicDiscoverySection({ trends, niches, channels, act, busy, setNotice,
       setBatchChannelId(String(channels[0].id));
       if (channels[0].content_kind) setBatchKind(channels[0].content_kind);
       if (channels[0].audience) setBatchAudience(channels[0].audience);
+      const chFmt = channels[0].content_format === 'long_video' || channels[0].content_format === 'long_form' ? 'long_video' : 'short';
+      setBatchFormat(chFmt);
+      setBatchDurationSeconds(chFmt === 'long_video' ? Math.max(180, Number(channels[0].duration_seconds || 480)) : Math.min(180, Number(channels[0].duration_seconds || 35)));
     }
   }, [channels, batchChannelId]);
 
@@ -3400,6 +3849,15 @@ function TopicDiscoverySection({ trends, niches, channels, act, busy, setNotice,
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   }
 
+  function handleBatchFormatChange(nextFmt) {
+    setBatchFormat(nextFmt);
+    if (nextFmt === 'long_video') {
+      setBatchDurationSeconds((prev) => (Number(prev) < 180 ? 480 : Math.min(2400, Number(prev))));
+    } else {
+      setBatchDurationSeconds((prev) => (Number(prev) > 180 ? 35 : Math.max(10, Number(prev))));
+    }
+  }
+
   async function runBatchReview(reviewStatus) {
     if (!selectedIds.length) return;
     await act(async () => {
@@ -3417,6 +3875,7 @@ function TopicDiscoverySection({ trends, niches, channels, act, busy, setNotice,
   async function submitBatchFromSources(e) {
     e.preventDefault();
     if (!selectedIds.length || !batchChannelId) return;
+    const targetCh = channels.find((c) => String(c.id) === String(batchChannelId));
     const queued = await act(async () => {
       const res = await api('/trends/create-batch', {
         method: 'POST',
@@ -3424,6 +3883,9 @@ function TopicDiscoverySection({ trends, niches, channels, act, busy, setNotice,
           channel_id: Number(batchChannelId),
           trend_ids: selectedIds,
           content_kind: batchKind,
+          content_format: batchFormat,
+          duration_seconds: Number(batchDurationSeconds),
+          timezone: targetCh?.timezone || settings?.timezone || undefined,
           audience: batchAudience,
           cta: batchCta,
           angle: batchAngle,
@@ -3433,7 +3895,7 @@ function TopicDiscoverySection({ trends, niches, channels, act, busy, setNotice,
       });
       setShowBatchForm(false);
       setSelectedIds([]);
-      setNotice(`Launched campaign with ${res.total_planned} videos across ${res.waves.length} wave(s).`);
+      setNotice(`Launched ${batchFormat === 'long_video' ? 'Long Video' : 'Shorts'} campaign with ${res.total_planned} videos across ${res.waves.length} wave(s).`);
       return res;
     });
     if (queued?.batch_id) {
@@ -3560,6 +4022,23 @@ function TopicDiscoverySection({ trends, niches, channels, act, busy, setNotice,
                   </option>
                 ))}
               </select>
+            </label>
+            <label>
+              Content plan format
+              <select value={batchFormat} onChange={(e) => handleBatchFormatChange(e.target.value)}>
+                <option value="short">Shorts / Reels (9:16 Vertical · 10–180s)</option>
+                <option value="long_video">Long Video (16:9 Widescreen · up to 40 min)</option>
+              </select>
+            </label>
+            <label>
+              Target duration (seconds)
+              <input
+                type="number"
+                min={10}
+                max={batchFormat === 'long_video' ? 2400 : 180}
+                value={batchDurationSeconds}
+                onChange={(e) => setBatchDurationSeconds(e.target.value)}
+              />
             </label>
             <label>
               Video style
@@ -3887,6 +4366,7 @@ function CreateAndPlanSection({
   const [ttsEffect, setTtsEffect] = useState(settings.tts_effect || 'studio');
 
   const [contentKind, setContentKind] = useState('Educational Explainer');
+  const [contentFormat, setContentFormat] = useState('short');
   const [audience, setAudience] = useState('General viewers & beginners');
   const [cta, setCta] = useState('Subscribe & comment your thoughts');
   const [angle, setAngle] = useState('');
@@ -3896,6 +4376,8 @@ function CreateAndPlanSection({
   const [planPostsPerDay, setPlanPostsPerDay] = useState(1);
   const [planRollingWindowDays, setPlanRollingWindowDays] = useState(3);
   const [planContentKind, setPlanContentKind] = useState('Educational Explainer');
+  const [planFormat, setPlanFormat] = useState('short');
+  const [planDurationSeconds, setPlanDurationSeconds] = useState(35);
   const [planBrief, setPlanBrief] = useState('');
   const [planAutoResearch, setPlanAutoResearch] = useState(true);
   const [planAutoRender, setPlanAutoRender] = useState(true);
@@ -3910,8 +4392,36 @@ function CreateAndPlanSection({
       if (channels[0].content_brief) setPlanBrief(channels[0].content_brief);
       if (channels[0].audience) setAudience(channels[0].audience);
       if (channels[0].subtitle_style) setSubtitleStyle(channels[0].subtitle_style);
+      const chFmt = channels[0].content_format === 'long_video' || channels[0].content_format === 'long_form' ? 'long_video' : 'short';
+      setContentFormat(chFmt);
+      setPlanFormat(chFmt);
+      if (chFmt === 'long_video') {
+        const dur = Math.max(180, Number(channels[0].duration_seconds || 480));
+        setDurationSeconds(dur);
+        setPlanDurationSeconds(dur);
+      }
     }
   }, [channels, channelId]);
+
+  function handleSingleFormatChange(nextFmt) {
+    setContentFormat(nextFmt);
+    if (nextFmt === 'long_video') {
+      setDurationSeconds((prev) => (Number(prev) < 180 ? 480 : Math.min(2400, Number(prev))));
+    } else if (nextFmt === 'storyteller') {
+      setDurationSeconds((prev) => Math.max(30, Math.min(300, Number(prev) || 60)));
+    } else {
+      setDurationSeconds((prev) => (Number(prev) > 180 ? 35 : Math.max(10, Number(prev))));
+    }
+  }
+
+  function handlePlanFormatChange(nextFmt) {
+    setPlanFormat(nextFmt);
+    if (nextFmt === 'long_video') {
+      setPlanDurationSeconds((prev) => (Number(prev) < 180 ? 480 : Math.min(2400, Number(prev))));
+    } else {
+      setPlanDurationSeconds((prev) => (Number(prev) > 180 ? 35 : Math.max(10, Number(prev))));
+    }
+  }
 
   useEffect(() => {
     if (preselectedTrend) {
@@ -3954,6 +4464,7 @@ function CreateAndPlanSection({
             trend_id: trendId ? Number(trendId) : null,
             topic,
             content_kind: contentKind,
+            content_format: contentFormat,
             audience,
             cta,
             angle,
@@ -3991,6 +4502,7 @@ function CreateAndPlanSection({
 
   async function submitWaveCampaign(e) {
     e.preventDefault();
+    const selectedCh = channels.find((c) => String(c.id) === String(channelId));
     const planned = await act(async () => {
       const res = await api(`/channels/${channelId}/plan-month`, {
         method: 'POST',
@@ -4000,13 +4512,15 @@ function CreateAndPlanSection({
           rolling_window_days: Number(planRollingWindowDays),
           wave_lead_days: 1,
           content_kind: planContentKind,
+          content_format: planFormat,
           content_brief: planBrief,
+          timezone: selectedCh?.timezone || settings?.timezone || undefined,
           audience,
           cta,
           angle,
           language,
           tone,
-          duration_seconds: Number(durationSeconds),
+          duration_seconds: Number(planDurationSeconds),
           subtitle_style: subtitleStyle,
           presenter_mode: presenterMode,
           training_profile_id: selectedTrainingId ? Number(selectedTrainingId) : undefined,
@@ -4017,7 +4531,7 @@ function CreateAndPlanSection({
           model: selectedModel || undefined,
         }),
       });
-      showToast(`Campaign queued (${res.total_planned} videos across ${res.waves.length} waves).`);
+      showToast(`Campaign queued (${res.total_planned} ${planFormat === 'long_video' ? 'long videos' : 'shorts'} across ${res.waves.length} waves).`);
       return res;
     });
     if (planned?.batch_id) {
@@ -4095,6 +4609,14 @@ function CreateAndPlanSection({
 
         <div className="form-grid">
           <label>
+            Content plan / Video format
+            <select value={contentFormat} onChange={(e) => handleSingleFormatChange(e.target.value)}>
+              <option value="short">Shorts / Reels (9:16 Vertical · 10–180s)</option>
+              <option value="long_video">Long Video (16:9 Widescreen · up to 40 min)</option>
+              <option value="storyteller">Storyteller Deep Dive</option>
+            </select>
+          </label>
+          <label>
             Video style
             <select value={contentKind} onChange={(e) => setContentKind(e.target.value)}>
               {CONTENT_KINDS.map((k) => (
@@ -4125,11 +4647,11 @@ function CreateAndPlanSection({
             </select>
           </label>
           <label>
-            Duration (seconds)
+            Duration (seconds{contentFormat === 'long_video' ? ' · up to 2400s / 40m' : ''})
             <input
               type="number"
               min={10}
-              max={180}
+              max={contentFormat === 'long_video' ? 2400 : contentFormat === 'storyteller' ? 300 : 180}
               value={durationSeconds}
               onChange={(e) => setDurationSeconds(e.target.value)}
             />
@@ -4305,6 +4827,23 @@ function CreateAndPlanSection({
 
           <div className="form-grid">
             <label>
+              Content plan / Video format
+              <select value={planFormat} onChange={(e) => handlePlanFormatChange(e.target.value)}>
+                <option value="short">Shorts / Reels (9:16 Vertical)</option>
+                <option value="long_video">Long Video (16:9 Widescreen · up to 40 min)</option>
+              </select>
+            </label>
+            <label>
+              Target duration per video (sec)
+              <input
+                type="number"
+                min={10}
+                max={planFormat === 'long_video' ? 2400 : 180}
+                value={planDurationSeconds}
+                onChange={(e) => setPlanDurationSeconds(e.target.value)}
+              />
+            </label>
+            <label>
               Video style
               <select value={planContentKind} onChange={(e) => setPlanContentKind(e.target.value)}>
                 {CONTENT_KINDS.map((k) => (
@@ -4458,6 +4997,19 @@ function ReviewAndUploadSection({
   const [regeneratingId, setRegeneratingId] = useState(null);
   const uploadBoxRef = useRef(null);
 
+  // Timezone-aware live schedule timer state
+  const [schedulerStatus, setSchedulerStatus] = useState(null);
+  const [timerTimezone, setTimerTimezone] = useState(settings?.timezone || 'Asia/Kolkata');
+  const [timerChannelId, setTimerChannelId] = useState('');
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const lastAutoTriggerKeyRef = useRef('');
+
+  // Dynamic character action/emotion/voice editing + live scene frame previews
+  const [sceneEditsByDraft, setSceneEditsByDraft] = useState({});
+  const [dirtySceneDraftIds, setDirtySceneDraftIds] = useState({});
+  const [sceneThumbUrls, setSceneThumbUrls] = useState({});
+  const [loadingSceneThumb, setLoadingSceneThumb] = useState('');
+
   useEffect(() => {
     const tracked = previewBlobUrlsRef.current;
     return () => {
@@ -4467,6 +5019,63 @@ function ReviewAndUploadSection({
       tracked.clear();
     };
   }, []);
+
+  useEffect(() => {
+    if (settings?.timezone) {
+      setTimerTimezone(settings.timezone);
+    }
+  }, [settings?.timezone]);
+
+  async function refreshSchedulerTimer(tz = timerTimezone, chId = timerChannelId) {
+    try {
+      const qs = new URLSearchParams();
+      if (tz) qs.set('timezone', tz);
+      if (chId) qs.set('channel_id', String(chId));
+      const res = await api(`/scheduler/status?${qs.toString()}`);
+      setSchedulerStatus(res);
+    } catch {
+      // ignore transient poll failures
+    }
+  }
+
+  useEffect(() => {
+    void refreshSchedulerTimer(timerTimezone, timerChannelId);
+    const pollId = setInterval(() => {
+      void refreshSchedulerTimer(timerTimezone, timerChannelId);
+    }, 15000);
+    const clockId = setInterval(() => {
+      setNowTick(Date.now());
+    }, 1000);
+    return () => {
+      clearInterval(pollId);
+      clearInterval(clockId);
+    };
+  }, [timerTimezone, timerChannelId, dashboard?.scheduler_paused, channels.length]);
+
+  const timerSnapshot = schedulerStatus?.timer || null;
+  const activeTimerTz = timerSnapshot?.timezone || timerTimezone || settings?.timezone || 'Asia/Kolkata';
+  const remainingTimerSeconds = useMemo(() => {
+    if (!timerSnapshot?.next_trigger_at) return null;
+    return Math.max(0, Math.floor((Date.parse(timerSnapshot.next_trigger_at) - nowTick) / 1000));
+  }, [timerSnapshot?.next_trigger_at, nowTick]);
+
+  useEffect(() => {
+    if (
+      remainingTimerSeconds === 0 &&
+      timerSnapshot?.next_trigger_at &&
+      schedulerStatus &&
+      !schedulerStatus.paused &&
+      lastAutoTriggerKeyRef.current !== timerSnapshot.next_trigger_at
+    ) {
+      lastAutoTriggerKeyRef.current = timerSnapshot.next_trigger_at;
+      void api('/scheduler/resume', { method: 'POST' })
+        .then(() => {
+          showToast?.(`Schedule timer triggered (${activeTimerTz})`);
+          return refreshSchedulerTimer(timerTimezone, timerChannelId);
+        })
+        .catch(() => {});
+    }
+  }, [remainingTimerSeconds, timerSnapshot?.next_trigger_at, schedulerStatus?.paused, activeTimerTz]);
 
   const selectedDraft = drafts.find((d) => String(d.id) === selectedDraftId) || null;
   const selectedChannel = selectedDraft ? channels.find((c) => c.id === selectedDraft.channel_id) : null;
@@ -4573,6 +5182,64 @@ function ReviewAndUploadSection({
     } catch (err) {
       setError(err.message);
     }
+  }
+
+  async function loadScenePreview(draftId, sceneIdx, emotion, action) {
+    const key = `${draftId}:${sceneIdx}`;
+    setLoadingSceneThumb(key);
+    try {
+      const qs = new URLSearchParams();
+      if (emotion) qs.set('emotion', emotion);
+      if (action) qs.set('action', action);
+      const blobUrl = await fetchAuthenticatedBlobUrl(`/api/content/${draftId}/scenes/${sceneIdx}/preview?${qs.toString()}`);
+      setSceneThumbUrls((prev) => {
+        const old = prev[key];
+        if (old && old.startsWith('blob:')) {
+          URL.revokeObjectURL(old);
+          previewBlobUrlsRef.current.delete(old);
+        }
+        previewBlobUrlsRef.current.add(blobUrl);
+        return { ...prev, [key]: blobUrl };
+      });
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoadingSceneThumb('');
+    }
+  }
+
+  function updateDraftSceneField(draft, sceneIdx, field, value) {
+    const baseScenes = Array.isArray(sceneEditsByDraft[draft.id])
+      ? sceneEditsByDraft[draft.id]
+      : Array.isArray(draft.suggested_scenes)
+        ? draft.suggested_scenes
+        : [];
+    const nextScenes = baseScenes.map((sc, i) => (i === sceneIdx ? { ...sc, [field]: value } : sc));
+    setSceneEditsByDraft((prev) => ({ ...prev, [draft.id]: nextScenes }));
+    setDirtySceneDraftIds((prev) => ({ ...prev, [draft.id]: true }));
+    const key = `${draft.id}:${sceneIdx}`;
+    if (sceneThumbUrls[key] && (field === 'emotion' || field === 'action')) {
+      const target = nextScenes[sceneIdx] || {};
+      void loadScenePreview(draft.id, sceneIdx, target.emotion, target.action);
+    }
+  }
+
+  async function saveDraftScenes(draft) {
+    const updatedScenes = sceneEditsByDraft[draft.id];
+    if (!updatedScenes) return;
+    await act(
+      () =>
+        api(`/content/${draft.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ suggested_scenes: updatedScenes }),
+        }),
+      'Saved character emotions, actions & voice styles — click Render Video to apply',
+    );
+    setDirtySceneDraftIds((prev) => {
+      const next = { ...prev };
+      delete next[draft.id];
+      return next;
+    });
   }
 
   async function runQualityCheckForDraft(draftId) {
@@ -4703,7 +5370,12 @@ function ReviewAndUploadSection({
   }
 
   const ytHasUploadScope = Boolean(selectedChannel?.granted_scopes?.includes('youtube.upload'));
-  const igHasPublishScope = Boolean(selectedChannel?.granted_scopes?.includes('instagram_business_content_publish'));
+  const igHasPublishScope = Boolean(
+    selectedChannel?.granted_scopes?.includes('instagram_business_content_publish') ||
+      selectedChannel?.granted_scopes?.includes('instagram_business_content_publishing') ||
+      selectedChannel?.granted_scopes?.includes('instagram_content_publish') ||
+      selectedChannel?.granted_scopes?.includes('webhook_publish'),
+  );
   const draftHasMp4 = Boolean(selectedDraft?.rendered_url || selectedDraft?.staged_video_url);
 
   return (
@@ -4917,8 +5589,60 @@ function ReviewAndUploadSection({
                   <Send size={15} />
                   {settings.simulation_mode
                     ? `Test Upload (${selectedChannel?.platform || 'Channel'})`
-                    : `Publish Live to ${selectedChannel?.platform === 'youtube' ? 'YouTube' : 'Instagram'}`}
+                    : `Publish Live to ${
+                        selectedChannel?.platform === 'youtube'
+                          ? 'YouTube'
+                          : selectedChannel?.account_type === 'WEBHOOK_BRIDGE'
+                            ? 'Instagram (Webhook Bridge)'
+                            : selectedChannel?.account_type === 'FACEBOOK_GRAPH_IG'
+                              ? 'Instagram (Facebook Graph)'
+                              : 'Instagram'
+                      }`}
                 </button>
+
+                {selectedChannel?.platform === 'instagram' && draftHasMp4 && (
+                  <div className="checklist-item" style={{ marginTop: 4 }}>
+                    <span style={{ fontSize: 12 }}>
+                      <b>Manual Share Fallback:</b> Download Reel MP4 &amp; copy caption
+                    </span>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className="button secondary sm"
+                        onClick={async () => {
+                          try {
+                            const url = selectedDraft.rendered_url
+                              ? await fetchAuthenticatedBlobUrl(`${selectedDraft.rendered_url}${selectedDraft.rendered_url.includes('?') ? '&' : '?'}download=1`)
+                              : selectedDraft.staged_video_url;
+                            const a = document.createElement('a');
+                            a.href = url;
+                            a.download = `reel-${selectedDraft.id}.mp4`;
+                            document.body.appendChild(a);
+                            a.click();
+                            a.remove();
+                            showToast?.('Reel MP4 download started');
+                          } catch (err) {
+                            setPublishError(err?.message || 'Failed to download MP4');
+                          }
+                        }}
+                      >
+                        <Download size={13} /> Download MP4
+                      </button>
+                      <button
+                        type="button"
+                        className="button secondary sm"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(uploadCaption || selectedDraft.caption_text || selectedDraft.description || '').then(
+                            () => showToast?.('Reel caption & hashtags copied'),
+                            () => setPublishError('Could not copy caption'),
+                          );
+                        }}
+                      >
+                        <Copy size={13} /> Copy Caption
+                      </button>
+                    </div>
+                  </div>
+                )}
               </>
             )}
           </div>
@@ -4947,6 +5671,70 @@ function ReviewAndUploadSection({
               >
                 <Play size={13} /> Resume
               </button>
+            </div>
+          </div>
+
+          <div className="schedule-timer-card">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Clock size={16} />
+                <div>
+                  <b style={{ fontSize: 13 }}>Timezone Schedule Timer</b>
+                  <div className="meta-line">
+                    {activeTimerTz} · Trigger target: {timerSnapshot?.schedule_timer_time || '09:00'} (window {timerSnapshot?.window_start || '09:00'}–{timerSnapshot?.window_end || '21:00'})
+                  </div>
+                </div>
+              </div>
+              <span className={`status-text ${timerSnapshot?.within_window ? 'ok' : 'warn'}`}>
+                {timerSnapshot?.within_window ? 'Publish Window Active' : 'Waiting for Window'}
+              </span>
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+              <div>
+                <div className="meta-line">Current Local Time ({activeTimerTz})</div>
+                <div className="schedule-timer-clock">{formatLocalClockInTimezone(new Date(nowTick), activeTimerTz)}</div>
+              </div>
+              <div>
+                <div className="meta-line">Next Auto-Trigger Countdown</div>
+                <div className="schedule-timer-clock">
+                  {remainingTimerSeconds !== null ? formatCountdownClock(remainingTimerSeconds) : '--:--:--'}
+                </div>
+              </div>
+            </div>
+
+            <div className="form-grid" style={{ margin: 0 }}>
+              <label>
+                Timezone
+                <select value={timerTimezone} onChange={(e) => setTimerTimezone(e.target.value)}>
+                  {buildTimezoneList(settings?.timezone, timerTimezone).map((tz) => (
+                    <option key={tz} value={tz}>
+                      {tz}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {channels.length > 0 && (
+                <label>
+                  Channel schedule target
+                  <select
+                    value={timerChannelId}
+                    onChange={(e) => {
+                      const nextChId = e.target.value;
+                      setTimerChannelId(nextChId);
+                      const chObj = channels.find((c) => String(c.id) === nextChId);
+                      if (chObj?.timezone) setTimerTimezone(chObj.timezone);
+                    }}
+                  >
+                    <option value="">Studio Default / First Channel</option>
+                    {channels.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name} ({c.schedule_timer_time || c.publish_window_start || '09:00'} · {c.timezone || 'Asia/Kolkata'})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
             </div>
           </div>
 
@@ -5076,34 +5864,116 @@ function ReviewAndUploadSection({
                       </div>
                     </div>
                   )}
-                  {d.suggested_scenes?.length > 0 && (
-                    <div>
-                      <h4>Synced Scenes ({d.suggested_scenes.length})</h4>
-                      <ul style={{ display: 'grid', gap: 8 }}>
-                        {d.suggested_scenes.map((sc, idx) => (
-                          <li key={idx}>
-                            <b>{sc.timestamp_range || `Scene ${idx + 1}`}:</b> {sc.narration_line || sc.visual_cue}{' '}
-                            <span className="status-text" style={{ fontSize: 11, padding: '1px 6px' }}>
-                              {sc.visual_mode === 'character' ? 'Character Explainer' : 'Relevant Photo + Character Backup'}
-                            </span>
-                            {(sc.key_term || sc.term_explanation || sc.relevant_example) && (
-                              <div className="meta-line" style={{ marginTop: 3 }}>
-                                {sc.key_term ? <strong>Term: {sc.key_term}</strong> : null}
-                                {sc.term_explanation ? ` — ${sc.term_explanation}` : ''}
-                                {sc.relevant_example ? ` · Example: ${sc.relevant_example}` : ''}
+                  {(() => {
+                    const activeScenes = Array.isArray(sceneEditsByDraft[d.id])
+                      ? sceneEditsByDraft[d.id]
+                      : Array.isArray(d.suggested_scenes)
+                        ? d.suggested_scenes
+                        : [];
+                    if (!activeScenes.length) return null;
+                    return (
+                      <div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <h4 style={{ margin: 0 }}>Synced Scenes &amp; Dynamic Character Actions ({activeScenes.length})</h4>
+                          {dirtySceneDraftIds[d.id] && (
+                            <button
+                              type="button"
+                              className="button primary sm"
+                              disabled={busy}
+                              onClick={() => saveDraftScenes(d)}
+                            >
+                              Save Scene Expressions &amp; Voices
+                            </button>
+                          )}
+                        </div>
+                        <div className="scene-editor-list">
+                          {activeScenes.map((sc, idx) => {
+                            const thumbKey = `${d.id}:${idx}`;
+                            const curEmotion = sc.emotion || 'confident';
+                            const curAction = sc.action || 'explaining';
+                            return (
+                              <div className="scene-editor-card" key={idx}>
+                                <div>
+                                  <div>
+                                    <b>{sc.timestamp_range || `Scene ${idx + 1}`}:</b> {sc.narration_line || sc.visual_cue}{' '}
+                                    <span className="status-text" style={{ fontSize: 11, padding: '1px 6px' }}>
+                                      {sc.visual_mode === 'character' ? 'Character Explainer' : 'Photo + Character Backup'}
+                                    </span>
+                                  </div>
+                                  {(sc.key_term || sc.term_explanation || sc.relevant_example) && (
+                                    <div className="meta-line" style={{ marginTop: 3 }}>
+                                      {sc.key_term ? <strong>Term: {sc.key_term}</strong> : null}
+                                      {sc.term_explanation ? ` — ${sc.term_explanation}` : ''}
+                                      {sc.relevant_example ? ` · Example: ${sc.relevant_example}` : ''}
+                                    </div>
+                                  )}
+                                  {sc.visual_cue && sc.narration_line && (
+                                    <div className="meta-line">Visual: {sc.visual_cue}</div>
+                                  )}
+                                  {sc.image_search_query && sc.visual_mode !== 'character' && (
+                                    <div className="scene-query-hint">Photo query: {sc.image_search_query}</div>
+                                  )}
+                                  <div className="scene-controls-row">
+                                    <label>
+                                      Emotion
+                                      <select
+                                        value={curEmotion}
+                                        onChange={(e) => updateDraftSceneField(d, idx, 'emotion', e.target.value)}
+                                      >
+                                        {SCENE_EMOTION_OPTIONS.map((em) => (
+                                          <option key={em.id} value={em.id}>
+                                            {em.label}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    </label>
+                                    <label>
+                                      Character Action
+                                      <select
+                                        value={curAction}
+                                        onChange={(e) => updateDraftSceneField(d, idx, 'action', e.target.value)}
+                                      >
+                                        {CHARACTER_ACTION_OPTIONS.map((ac) => (
+                                          <option key={ac.id} value={ac.id}>
+                                            {ac.label}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    </label>
+                                    <label>
+                                      Voice Style Cue
+                                      <input
+                                        value={sc.voice_style || ''}
+                                        placeholder="e.g. warm confident"
+                                        onChange={(e) => updateDraftSceneField(d, idx, 'voice_style', e.target.value)}
+                                      />
+                                    </label>
+                                  </div>
+                                </div>
+                                <div style={{ display: 'grid', gap: 6, justifyItems: 'center' }}>
+                                  {sceneThumbUrls[thumbKey] && (
+                                    <img
+                                      className={`scene-preview-thumb ${d.aspect_ratio === '16:9' || d.content_format === 'long_video' ? 'landscape' : ''}`}
+                                      src={sceneThumbUrls[thumbKey]}
+                                      alt={`Scene ${idx + 1} preview`}
+                                    />
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="button secondary sm"
+                                    disabled={loadingSceneThumb === thumbKey}
+                                    onClick={() => loadScenePreview(d.id, idx, curEmotion, curAction)}
+                                  >
+                                    {loadingSceneThumb === thumbKey ? 'Loading…' : sceneThumbUrls[thumbKey] ? 'Refresh Frame' : 'Preview Frame'}
+                                  </button>
+                                </div>
                               </div>
-                            )}
-                            {sc.visual_cue && sc.narration_line && (
-                              <div className="meta-line">Visual: {sc.visual_cue}</div>
-                            )}
-                            {sc.image_search_query && sc.visual_mode !== 'character' && (
-                              <div className="scene-query-hint">Photo query: {sc.image_search_query}</div>
-                            )}
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()}
                   {d.creative_suggestions?.length > 0 && (
                     <div>
                       <h4>Creative Tips</h4>
@@ -5330,7 +6200,11 @@ function ReviewAndUploadSection({
 
                 {previewUrls[d.id] && (
                   <div className="video-preview-wrap">
-                    <video className="video-preview" controls src={previewUrls[d.id]} />
+                    <video
+                      className={`video-preview ${d.aspect_ratio === '16:9' || d.content_format === 'long_video' ? 'landscape' : ''}`}
+                      controls
+                      src={previewUrls[d.id]}
+                    />
                   </div>
                 )}
               </article>
@@ -5706,6 +6580,42 @@ function AccountSettingsPage({
               </select>
             </div>
             <div className="checklist-item">
+              <span>Studio Default Timezone</span>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                <select
+                  style={{ width: 'auto' }}
+                  value={settings.timezone || 'Asia/Kolkata'}
+                  disabled={busy}
+                  onChange={(e) =>
+                    act(
+                      () => api('/settings', { method: 'PATCH', body: JSON.stringify({ timezone: e.target.value }) }),
+                      `Timezone updated to ${e.target.value}`,
+                    )
+                  }
+                >
+                  {buildTimezoneList(settings.timezone).map((tz) => (
+                    <option key={tz} value={tz}>
+                      {tz}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="button secondary sm"
+                  disabled={busy}
+                  onClick={() => {
+                    const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Kolkata';
+                    void act(
+                      () => api('/settings', { method: 'PATCH', body: JSON.stringify({ timezone: browserTz }) }),
+                      `Timezone set to ${browserTz}`,
+                    );
+                  }}
+                >
+                  Use Browser Timezone
+                </button>
+              </div>
+            </div>
+            <div className="checklist-item">
               <span>Test Mode (Blocks live platform uploads)</span>
               <button
                 type="button"
@@ -5933,8 +6843,8 @@ function AccountSettingsPage({
             </div>
             <div className="checklist-item">
               <span>Instagram OAuth</span>
-              <span className={`status-text ${settings.meta_oauth_configured ? 'ok' : 'warn'}`}>
-                {settings.meta_oauth_configured ? 'Ready' : 'Not configured'}
+              <span className={`status-text ${(settings.meta_oauth_status?.fb_oauth_ready || settings.meta_oauth_configured) ? 'ok' : 'warn'}`}>
+                {(settings.meta_oauth_status?.fb_oauth_ready || settings.meta_oauth_configured) ? 'Ready' : 'Not configured'}
               </span>
             </div>
             <div className="checklist-item">
@@ -7637,16 +8547,72 @@ function WorkersAndAiRouterPage({ workers, settings, act, busy, setError, showTo
   }
 
   const originUrl = typeof window !== 'undefined' ? window.location.origin : 'https://your-cloud-run-url';
+  const publicStudioUrl = originUrl.replace('://ais-dev-', '://ais-pre-');
+
+  const kaggleBootstrapCell = createdTokenInfo?.worker_token
+    ? `# Run inside a Kaggle Notebook (Accelerator: GPU T4 x2 or P100, Internet: ON)
+import os, json, subprocess, time, requests, pathlib
+
+CLOUD_API_URL = "${publicStudioUrl}"
+WORKER_TOKEN = "${createdTokenInfo.worker_token}"
+WORKER_DEVICE_ID = "${createdTokenInfo.device_id}"
+
+# 0. Verify Studio endpoint is reachable publicly (avoid 404 unpublished or ais-dev login redirect)
+probe = requests.get(f"{CLOUD_API_URL}/v1/worker/bundle", headers={"Authorization": f"Bearer {WORKER_TOKEN}"}, timeout=30)
+if probe.status_code == 404:
+    raise RuntimeError(f"404 from {CLOUD_API_URL}. Click Publish in AI Studio so the public URL is live.")
+if "text/html" in probe.headers.get("content-type", "").lower():
+    raise RuntimeError(f"Got HTML login redirect from {CLOUD_API_URL}. Do not use ais-dev-*; use the Published public URL.")
+if probe.status_code == 401:
+    raise RuntimeError("Worker token rejected (401). Generate a fresh token on the Published app URL.")
+probe.raise_for_status()
+bundle_files = probe.json()["files"]
+
+# 1. Install FFmpeg, DejaVu fonts, Ollama & Python dependencies
+!apt-get -qq update && apt-get -qq install -y ffmpeg zstd fonts-dejavu-core > /dev/null
+!curl -fsSL https://ollama.com/install.sh | sh
+!pip -q install requests psutil pillow edge-tts faster-whisper
+
+# 2. Start Ollama locally inside Kaggle, wait for readiness & pull models
+subprocess.Popen(["ollama", "serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+for _ in range(25):
+    try:
+        if requests.get("http://127.0.0.1:11434/api/tags", timeout=2).ok:
+            break
+    except Exception:
+        pass
+    time.sleep(1)
+!ollama pull qwen3:8b
+!ollama pull qwen3:4b
+
+# 3. Write outbound worker bundle & start polling
+wdir = pathlib.Path("/kaggle/working/ai_worker")
+wdir.mkdir(parents=True, exist_ok=True)
+for fname, content in bundle_files.items():
+    (wdir / fname).write_text(content, encoding="utf-8")
+
+(wdir / ".env").write_text(f"""CLOUD_API_URL={CLOUD_API_URL}
+WORKER_TOKEN={WORKER_TOKEN}
+WORKER_DEVICE_ID={WORKER_DEVICE_ID}
+WORKER_DEVICE_NAME=${createdTokenInfo.device_name || 'Kaggle-GPU-Worker'}
+OLLAMA_URL=http://127.0.0.1:11434
+OLLAMA_PRIMARY_MODEL=qwen3:8b
+OLLAMA_FALLBACK_MODEL=qwen3:4b
+PREFER_NVENC=true
+""", encoding="utf-8")
+
+!python /kaggle/working/ai_worker/worker.py`
+    : '';
 
   return (
     <div style={{ display: 'grid', gap: 18 }}>
       <section className="panel">
         <div className="panel-header">
           <div>
-            <h2>Windows 11 Local AI Workers (Outbound HTTPS Polling)</h2>
+            <h2>GPU AI Workers — Windows RTX &amp; Kaggle Free GPU (Outbound HTTPS)</h2>
             <p>
-              Connects your PC (RTX 3060 · 16 GB RAM · Ollama · Whisper · FFmpeg) over outbound HTTPS without exposing
-              port 11434 or using Cloudflare Tunnel.
+              Connect either your Windows 11 PC (RTX 3060) or a free Kaggle GPU Notebook (T4 / P100 · 30 hrs/week) over
+              outbound HTTPS — zero tunnels, zero open ports.
             </p>
           </div>
         </div>
@@ -7655,7 +8621,7 @@ function WorkersAndAiRouterPage({ workers, settings, act, busy, setError, showTo
           <input
             value={deviceName}
             onChange={(e) => setDeviceName(e.target.value)}
-            placeholder="Device label (e.g. Windows-RTX3060)"
+            placeholder="Device label (e.g. Kaggle-T4-GPU or Windows-RTX3060)"
             style={{ flex: 1, minWidth: 220 }}
           />
           <button type="submit" className="button primary" disabled={busy}>
@@ -7664,27 +8630,74 @@ function WorkersAndAiRouterPage({ workers, settings, act, busy, setError, showTo
         </form>
 
         {createdTokenInfo?.worker_token && (
-          <div className="callout" style={{ marginTop: 14, flexDirection: 'column', alignItems: 'stretch', background: '#f0fdf4', borderColor: '#86efac', color: '#14532d' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-              <b>Save C:\AIChannelWorker\.env (shown once):</b>
-              <button
-                type="button"
-                className="button secondary sm"
-                onClick={() => {
-                  const envSnippet = `STUDIO_API_BASE=${originUrl}\nWORKER_TOKEN=${createdTokenInfo.worker_token}\nWORKER_DEVICE_ID=${createdTokenInfo.device_id}\nOLLAMA_HOST=http://127.0.0.1:11434\nOLLAMA_DEFAULT_MODEL=qwen3:8b\nOLLAMA_FALLBACK_MODEL=qwen3:4b`;
-                  navigator.clipboard?.writeText(envSnippet);
-                  showToast?.('Copied C:\\AIChannelWorker\\.env config!');
-                }}
-              >
-                <Copy size={13} /> Copy .env Config
-              </button>
+          <div style={{ display: 'grid', gap: 12, marginTop: 14 }}>
+            {originUrl.includes('ais-dev-') && (
+              <div className="callout warn" style={{ fontSize: 13 }}>
+                <span>
+                  <b>External Workers (Kaggle / Windows):</b> The <code>ais-dev-*</code> preview URL requires a browser login cookie. Click <b>Publish</b> in AI Studio and use your public Cloud Run / <code>ais-pre-*</code> URL as <code>STUDIO_URL</code>.
+                </span>
+              </div>
+            )}
+
+            <div className="callout" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                <b>Quick Shell Exports (Bash / Kaggle Terminal — shown once):</b>
+                <button
+                  type="button"
+                  className="button secondary sm"
+                  onClick={() => {
+                    const publicStudioUrl = originUrl.replace('://ais-dev-', '://ais-pre-');
+                    navigator.clipboard?.writeText(`export STUDIO_URL="${publicStudioUrl}"\nexport WORKER_TOKEN="${createdTokenInfo.worker_token}"`);
+                    showToast?.('Copied STUDIO_URL & WORKER_TOKEN exports!');
+                  }}
+                >
+                  <Copy size={13} /> Copy Exports
+                </button>
+              </div>
+              <pre className="mono-snippet">{`export STUDIO_URL="${originUrl.replace('://ais-dev-', '://ais-pre-')}"
+export WORKER_TOKEN="${createdTokenInfo.worker_token}"`}</pre>
             </div>
-            <pre className="mono-snippet">{`STUDIO_API_BASE=${originUrl}
+
+            <div className="callout" style={{ flexDirection: 'column', alignItems: 'stretch', background: '#f0fdf4', borderColor: '#86efac', color: '#14532d' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                <b>Option A — Kaggle Free GPU Notebook Cell (T4 / P100 — No PC needed):</b>
+                <button
+                  type="button"
+                  className="button primary sm"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(kaggleBootstrapCell);
+                    showToast?.('Copied Kaggle Notebook setup cell!');
+                  }}
+                >
+                  <Copy size={13} /> Copy Kaggle Cell
+                </button>
+              </div>
+              <pre className="mono-snippet" style={{ maxHeight: 210, overflow: 'auto' }}>{kaggleBootstrapCell}</pre>
+            </div>
+
+            <div className="callout" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                <b>Option B — Windows C:\AIChannelWorker\.env (shown once):</b>
+                <button
+                  type="button"
+                  className="button secondary sm"
+                  onClick={() => {
+                    const envSnippet = `CLOUD_API_URL=${originUrl.replace('://ais-dev-', '://ais-pre-')}\nWORKER_TOKEN=${createdTokenInfo.worker_token}\nWORKER_DEVICE_ID=${createdTokenInfo.device_id}\nWORKER_DEVICE_NAME=${deviceName.trim() || 'Windows-RTX3060'}\nOLLAMA_URL=http://127.0.0.1:11434\nOLLAMA_PRIMARY_MODEL=qwen3:8b\nOLLAMA_FALLBACK_MODEL=qwen3:4b`;
+                    navigator.clipboard?.writeText(envSnippet);
+                    showToast?.('Copied C:\\AIChannelWorker\\.env config!');
+                  }}
+                >
+                  <Copy size={13} /> Copy .env Config
+                </button>
+              </div>
+              <pre className="mono-snippet">{`CLOUD_API_URL=${originUrl.replace('://ais-dev-', '://ais-pre-')}
 WORKER_TOKEN=${createdTokenInfo.worker_token}
 WORKER_DEVICE_ID=${createdTokenInfo.device_id}
-OLLAMA_HOST=http://127.0.0.1:11434
-OLLAMA_DEFAULT_MODEL=qwen3:8b
+WORKER_DEVICE_NAME=${deviceName.trim() || 'Windows-RTX3060'}
+OLLAMA_URL=http://127.0.0.1:11434
+OLLAMA_PRIMARY_MODEL=qwen3:8b
 OLLAMA_FALLBACK_MODEL=qwen3:4b`}</pre>
+            </div>
           </div>
         )}
 

@@ -64,6 +64,11 @@ class JobManager:
         )
 
         capabilities = [
+            "generate_local",
+            "render_local",
+            "transcribe_local",
+            "embed_local",
+            "tts_local",
             "ollama_script",
             "ollama_embed",
             "whisper_srt",
@@ -89,14 +94,19 @@ class JobManager:
                 self._stop_event.wait(min(30, self.cfg.poll_interval_seconds * 2))
 
     def execute_job(self, job: Dict[str, Any]) -> None:
-        job_id = int(job["id"])
+        job_id = int(job.get("job_id") or job["id"])
         lease_token = str(job["lease_token"])
-        job_type = str(job.get("job_type") or "local_render")
+        job_type = str(job.get("job_type") or "render_local")
         payload = job.get("payload") or {}
         idempotency_key = str(job.get("idempotency_key") or f"wkr_{job_id}_{uuid.uuid4().hex[:12]}")
 
         self._save_state({"active_job_id": job_id, "job_type": job_type, "idempotency_key": idempotency_key})
-        self.log.info("Leased job #%s (type=%s, channel=%s)", job_id, job_type, payload.get("channel_id"))
+        self.log.info(
+            "Leased job #%s (type=%s, channel=%s)",
+            job_id,
+            job_type,
+            job.get("channel_id") or payload.get("channel_id"),
+        )
 
         progress_state = {"progress": 10, "stage": "leased"}
         hb_stop = threading.Event()
@@ -119,12 +129,14 @@ class JobManager:
         hb_thread.start()
 
         try:
-            if job_type in ("ollama_script", "script_rewrite"):
-                result = self._handle_ollama_script(payload, progress_state)
-            elif job_type == "ollama_embed":
+            if job_type in ("ollama_script", "script_rewrite", "generate_local"):
+                result = self._handle_ollama_script(job, payload, progress_state)
+            elif job_type in ("ollama_embed", "embed_local"):
                 result = self._handle_ollama_embed(payload, progress_state)
+            elif job_type in ("transcribe_local", "whisper_srt"):
+                result = self._handle_transcribe_job(job_id, job, payload, progress_state)
             else:
-                result = self._handle_render_job(job_id, lease_token, payload, progress_state)
+                result = self._handle_render_job(job_id, lease_token, job, payload, progress_state)
 
             progress_state["progress"] = 100
             progress_state["stage"] = "completed"
@@ -152,12 +164,14 @@ class JobManager:
             hb_thread.join(timeout=2)
             self._clear_state()
 
-    def _handle_ollama_script(self, payload: Dict[str, Any], state: Dict[str, Any]) -> Dict[str, Any]:
+    def _handle_ollama_script(self, job: Dict[str, Any], payload: Dict[str, Any], state: Dict[str, Any]) -> Dict[str, Any]:
         state["progress"] = 25
         state["stage"] = "ollama_generating"
-        topic = str(payload.get("topic") or "Creator Insight")
-        language = str(payload.get("language") or "English")
-        format_mode = str(payload.get("format_mode") or "shorts")
+        project = job.get("project") or {}
+        channel = job.get("channel") or {}
+        topic = str(payload.get("topic") or project.get("topic") or project.get("title") or "Creator Insight")
+        language = str(payload.get("language") or project.get("language") or channel.get("language") or "English")
+        format_mode = str(payload.get("format_mode") or project.get("content_format") or channel.get("content_format") or "shorts")
         requested_model = payload.get("model")
 
         system_prompt = (
@@ -166,19 +180,24 @@ class JobManager:
         )
         user_prompt = (
             f"Topic: {topic}\nLanguage: {language}\nFormat: {format_mode}\n"
-            f"Channel Style: {payload.get('style_notes', 'Crisp educational creator')}\n"
+            f"Channel Style: {payload.get('style_notes') or channel.get('style') or 'Crisp educational creator'}\n"
             f"RAG Context: {payload.get('rag_context', '')}\n"
             f"Rewrite/Notes: {payload.get('instructions', 'Write engaging spoken lines with concrete examples.')}"
         )
         res = self.ollama.generate_json(system_prompt=system_prompt, user_prompt=user_prompt, model=requested_model)
+        draft = res["data"] if isinstance(res["data"], dict) else {}
         state["progress"] = 90
         state["stage"] = "script_ready"
         return {
             "provider": "ollama",
             "model": res["model"],
+            "duration_ms": res["latency_ms"],
             "latency_ms": res["latency_ms"],
             "fallback_used": res["fallback_used"],
-            "draft": res["data"],
+            "title": draft.get("title"),
+            "hook": draft.get("hook"),
+            "script": draft.get("script"),
+            "draft": draft,
         }
 
     def _handle_ollama_embed(self, payload: Dict[str, Any], state: Dict[str, Any]) -> Dict[str, Any]:
@@ -195,24 +214,63 @@ class JobManager:
             "embeddings": vectors,
         }
 
+    def _handle_transcribe_job(
+        self,
+        job_id: int,
+        job: Dict[str, Any],
+        payload: Dict[str, Any],
+        state: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        job_dir = self.cfg.work_dir / f"job_{job_id}"
+        job_dir.mkdir(parents=True, exist_ok=True)
+        project = job.get("project") or {}
+        script_text = str(payload.get("script") or project.get("script") or project.get("title") or "Watch this breakdown.")
+        duration_seconds = float(payload.get("duration_seconds") or project.get("duration_seconds") or 35)
+        job_assets = job.get("assets") or []
+        asset_ids = [int(a) for a in (payload.get("asset_ids") or [x.get("id") for x in job_assets]) if str(a).isdigit()]
+
+        state["progress"] = 35
+        state["stage"] = "transcribing_subtitles"
+        downloaded = self.storage.fetch_authorized_assets(job_id, asset_ids[:1], self.cfg.work_dir)
+        audio_input = downloaded[0] if downloaded else (job_dir / "missing.mp3")
+        srt_path = self.audio.transcribe_to_srt(
+            audio_path=audio_input,
+            output_srt_path=job_dir / "captions.srt",
+            fallback_script=script_text,
+            duration_seconds=duration_seconds,
+        )
+        srt_content = srt_path.read_text(encoding="utf-8") if srt_path.exists() else ""
+        state["progress"] = 92
+        state["stage"] = "subtitles_ready"
+        return {
+            "srt_content": srt_content,
+            "subtitles_generated": bool(srt_content),
+            "model": f"whisper-{self.cfg.whisper_model}",
+        }
+
     def _handle_render_job(
         self,
         job_id: int,
         lease_token: str,
+        job: Dict[str, Any],
         payload: Dict[str, Any],
         state: Dict[str, Any],
     ) -> Dict[str, Any]:
         job_dir = self.cfg.work_dir / f"job_{job_id}"
         job_dir.mkdir(parents=True, exist_ok=True)
 
-        title = str(payload.get("title") or payload.get("topic") or f"Content #{job_id}")
-        script_text = str(payload.get("script") or title)
-        language = str(payload.get("language") or "English")
+        project = job.get("project") or {}
+        channel = job.get("channel") or {}
+        job_assets = job.get("assets") or []
+
+        title = str(payload.get("title") or project.get("title") or payload.get("topic") or project.get("topic") or f"Content #{job_id}")
+        script_text = str(payload.get("script") or project.get("script") or title)
+        language = str(payload.get("language") or project.get("language") or channel.get("language") or "English")
         voice_name = str(payload.get("voice_name") or "en-US-AndrewNeural")
-        format_mode = str(payload.get("format_mode") or "shorts")
-        target_dur = float(payload.get("duration_seconds") or (480 if format_mode == "long_form" else 35))
-        scenes = payload.get("suggested_scenes") or []
-        asset_ids = [int(a) for a in (payload.get("asset_ids") or []) if str(a).isdigit()]
+        format_mode = str(payload.get("format_mode") or project.get("content_format") or channel.get("content_format") or "shorts")
+        target_dur = float(payload.get("duration_seconds") or project.get("duration_seconds") or (480 if format_mode == "long_form" else 35))
+        scenes = payload.get("suggested_scenes") or project.get("scenes") or []
+        asset_ids = [int(a) for a in (payload.get("asset_ids") or [x.get("id") for x in job_assets]) if str(a).isdigit()]
 
         state["progress"] = 18
         state["stage"] = "fetching_assets"
@@ -275,6 +333,8 @@ class JobManager:
         )
 
         return {
+            "encoder": render_info.get("encoder"),
+            "duration_seconds": render_info.get("duration_seconds"),
             "render": render_info,
             "uploads": uploads,
             "voice_generated": bool(audio_path),

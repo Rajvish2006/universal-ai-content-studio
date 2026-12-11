@@ -31,6 +31,7 @@ class CloudWorkerClient:
                 "device_id": self.cfg.worker_device_id,
                 "device_name": self.cfg.worker_device_name,
                 "capabilities": capabilities,
+                "supported_job_types": capabilities,
                 "telemetry": telemetry,
             },
             timeout=25,
@@ -144,12 +145,13 @@ class CloudWorkerClient:
                 up_resp.raise_for_status()
             return {"storage_url": signed_upload_url.split("?", 1)[0], "kind": kind}
 
+        file_kind = "subtitle" if kind in ("subtitle", "subtitles_srt") else ("thumbnail" if kind == "thumbnail" else "video")
         url = f"{self.cfg.cloud_api_url}/v1/worker/jobs/{job_id}/upload"
         with open(file_path, "rb") as fh:
             resp = self.session.post(
                 url,
                 headers=self._headers(),
-                data={"device_id": self.cfg.worker_device_id, "lease_token": lease_token, "kind": kind},
+                data={"device_id": self.cfg.worker_device_id, "lease_token": lease_token, "kind": kind, "file_kind": file_kind},
                 files={"file": (file_path.name, fh)},
                 timeout=300,
             )

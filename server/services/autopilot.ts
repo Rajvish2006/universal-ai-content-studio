@@ -5,6 +5,51 @@ import { addOwnerLog, getOrInitUserSettings, nowIso } from '../db.ts';
 import { isPaidOnlyGeminiModel, ProviderError } from './llm.ts';
 import { discoverNicheTrends, filterAndScoreTrendsForChannel } from './research.ts';
 import { createDeterministicIdempotencyKey } from './publishing.ts';
+import {
+  addDaysToCalendarDate,
+  getLocalDatePartsInTimezone,
+  normalizeTimezone,
+  parseHHMM,
+  zonedLocalTimeToUtcDate,
+} from './timezone.ts';
+
+export type ContentFormatInput = 'short' | 'shorts' | 'long_video' | 'long_form' | 'storyteller';
+
+export function resolveContentFormatSpec(params: {
+  contentFormat?: string | null;
+  channelFormat?: string | null;
+  durationSeconds?: number | null;
+  channelDurationSeconds?: number | null;
+}): {
+  contentFormat: 'shorts' | 'long_form' | 'storyteller';
+  aspectRatio: '9:16' | '16:9';
+  durationSeconds: number;
+} {
+  const raw = String(params.contentFormat || '').trim().toLowerCase();
+  const chRaw = String(params.channelFormat || '').trim().toLowerCase();
+  const reqDur = Number(params.durationSeconds || 0);
+  let contentFormat: 'shorts' | 'long_form' | 'storyteller' = 'shorts';
+  if (raw === 'long_video' || raw === 'long_form') {
+    contentFormat = 'long_form';
+  } else if (raw === 'storyteller') {
+    contentFormat = 'storyteller';
+  } else if (raw === 'short' || raw === 'shorts') {
+    contentFormat = 'shorts';
+  } else if (reqDur > 180) {
+    contentFormat = 'long_form';
+  } else if (chRaw === 'long_video' || chRaw === 'long_form') {
+    contentFormat = 'long_form';
+  } else if (chRaw === 'storyteller') {
+    contentFormat = 'storyteller';
+  }
+
+  const aspectRatio: '9:16' | '16:9' = contentFormat === 'long_form' ? '16:9' : '9:16';
+  const maxAllowed = contentFormat === 'shorts' ? 180 : 2400;
+  const fallbackDur = contentFormat === 'long_form' ? 480 : Number(params.channelDurationSeconds || 35);
+  const effectiveDur = reqDur > 0 ? reqDur : fallbackDur;
+  const durationSeconds = Math.min(maxAllowed, Math.max(10, Math.round(effectiveDur)));
+  return { contentFormat, aspectRatio, durationSeconds };
+}
 
 export interface PlanMonthInput {
   channelId: number;
@@ -14,6 +59,8 @@ export interface PlanMonthInput {
   waveLeadDays?: number;
   contentKind: string;
   contentBrief: string;
+  contentFormat?: ContentFormatInput;
+  timezone?: string;
   audience?: string;
   cta?: string;
   angle?: string;
@@ -38,6 +85,8 @@ export interface CreateBatchFromTrendsInput {
   rollingWindowDays?: number;
   waveLeadDays?: number;
   contentKind: string;
+  contentFormat?: ContentFormatInput;
+  timezone?: string;
   audience?: string;
   cta?: string;
   angle?: string;
@@ -64,6 +113,7 @@ export function buildMonthScheduleSlots(params: {
   postsPerDay: number;
   publishWindowStart: string;
   publishWindowEnd: string;
+  timezone?: string;
   startAt?: Date;
 }): string[] {
   return buildRollingWaveSlots({
@@ -80,6 +130,7 @@ export function buildRollingWaveSlots(params: {
   waveLeadDays?: number;
   publishWindowStart: string;
   publishWindowEnd: string;
+  timezone?: string;
   startAt?: Date;
 }): PlannedWaveSlot[] {
   const days = Math.min(30, Math.max(1, Math.round(params.days || 30)));
@@ -87,15 +138,18 @@ export function buildRollingWaveSlots(params: {
   const rollingWindowDays = Math.min(7, Math.max(1, Math.round(params.rollingWindowDays || 3)));
   const waveLeadDays = Math.min(3, Math.max(1, Math.round(params.waveLeadDays || 1)));
   const maxItems = Math.min(30, days * postsPerDay);
+  const timeZone = normalizeTimezone(params.timezone || 'UTC', 'UTC');
 
-  const [startH, startM] = (params.publishWindowStart || '09:00').split(':').map((n) => Number(n) || 0);
-  const [endH, endM] = (params.publishWindowEnd || '21:00').split(':').map((n) => Number(n) || 0);
-  const startMinutes = startH * 60 + startM;
-  const endMinutes = endH * 60 + endM > startMinutes ? endH * 60 + endM : startMinutes + 600;
+  const startClock = parseHHMM(params.publishWindowStart || '09:00', 9, 0);
+  const endClock = parseHHMM(params.publishWindowEnd || '21:00', 21, 0);
+  const startMinutes = startClock.hours * 60 + startClock.minutes;
+  const endTotal = endClock.hours * 60 + endClock.minutes;
+  const endMinutes = endTotal > startMinutes ? endTotal : startMinutes + 600;
   const span = Math.max(60, endMinutes - startMinutes);
 
   const base = params.startAt ? new Date(params.startAt) : new Date();
   const baseMs = base.getTime();
+  const baseLocal = getLocalDatePartsInTimezone(base, timeZone);
   const slots: PlannedWaveSlot[] = [];
 
   for (let d = 0; d < days && slots.length < maxItems; d++) {
@@ -103,12 +157,23 @@ export function buildRollingWaveSlots(params: {
     const waveStartDay = waveIndex * rollingWindowDays;
     // Wave 0 runs immediately; Wave 1 (Days 4..6) triggers after 2 days (waveStartDay - waveLeadDays), etc.
     const triggerDelayDays = waveIndex === 0 ? 0 : Math.max(1, waveStartDay - waveLeadDays);
+    const localCal = addDaysToCalendarDate(baseLocal.year, baseLocal.month, baseLocal.day, d);
 
     for (let p = 0; p < postsPerDay && slots.length < maxItems; p++) {
-      const slotDate = new Date(base);
-      slotDate.setUTCDate(base.getUTCDate() + d);
       const offsetMinutes = startMinutes + Math.round(((p + 0.5) / postsPerDay) * span);
-      slotDate.setUTCHours(Math.floor(offsetMinutes / 60) % 24, offsetMinutes % 60, 0, 0);
+      const slotHour = Math.floor(offsetMinutes / 60) % 24;
+      const slotMinute = offsetMinutes % 60;
+      const slotDate = zonedLocalTimeToUtcDate(
+        {
+          year: localCal.year,
+          month: localCal.month,
+          day: localCal.day,
+          hour: slotHour,
+          minute: slotMinute,
+          second: 0,
+        },
+        timeZone,
+      );
       if (slotDate.getTime() <= baseMs + 120_000) {
         slotDate.setTime(baseMs + (slots.length + 1) * 3_600_000);
       }
@@ -228,6 +293,7 @@ export async function planChannelMonth(
         style: string;
         tone: string;
         duration_seconds: number;
+        timezone?: string;
         publish_window_start: string;
         publish_window_end: string;
         posts_per_day: number;
@@ -236,6 +302,7 @@ export async function planChannelMonth(
         automation_mode?: string;
         agent_auto_approve?: number;
         training_profile_id?: number | null;
+        content_format?: string;
       }
     | undefined;
 
@@ -245,6 +312,21 @@ export async function planChannelMonth(
 
   const userSettings = getOrInitUserSettings(db, ownerUid);
   const { providerName, modelId } = validateProviderConfigForBatch(userSettings, input.provider, input.model);
+
+  const effectiveTimezone = normalizeTimezone(input.timezone || channel.timezone || userSettings.timezone || 'UTC', 'UTC');
+  const formatSpec = resolveContentFormatSpec({
+    contentFormat: input.contentFormat,
+    channelFormat: channel.content_format,
+    durationSeconds: input.durationSeconds,
+    channelDurationSeconds: channel.duration_seconds,
+  });
+
+  const storedContentFormat =
+    formatSpec.contentFormat === 'long_form'
+      ? 'long_video'
+      : formatSpec.contentFormat === 'storyteller'
+        ? 'storyteller'
+        : 'short';
 
   const contentKind = input.contentKind.trim().slice(0, 80) || 'Educational Explainer';
   const contentBrief = input.contentBrief.trim().slice(0, 300);
@@ -260,13 +342,14 @@ export async function planChannelMonth(
     input.trainingProfileId !== undefined ? input.trainingProfileId : channel.training_profile_id ?? null;
 
   db.prepare(
-    'UPDATE channels SET content_kind = ?, content_brief = ?, style = ?, subtitle_style = ?, posts_per_day = ?, updated_at = ? WHERE id = ? AND owner_uid = ?',
+    'UPDATE channels SET content_kind = ?, content_brief = ?, style = ?, subtitle_style = ?, posts_per_day = ?, content_format = ?, updated_at = ? WHERE id = ? AND owner_uid = ?',
   ).run(
     contentKind,
     contentBrief,
     contentKind,
     subtitleStyle,
     Math.min(3, Math.max(1, Math.round(input.postsPerDay || 1))),
+    storedContentFormat,
     nowIso(),
     channel.id,
     ownerUid,
@@ -323,12 +406,16 @@ export async function planChannelMonth(
     waveLeadDays,
     publishWindowStart: channel.publish_window_start,
     publishWindowEnd: channel.publish_window_end,
+    timezone: effectiveTimezone,
   });
 
   const batchId = `batch_${crypto.randomBytes(5).toString('hex')}`;
   const now = nowIso();
   const briefJson = JSON.stringify({
     content_kind: contentKind,
+    content_format: formatSpec.contentFormat,
+    aspect_ratio: formatSpec.aspectRatio,
+    timezone: effectiveTimezone,
     audience: (input.audience || channel.audience || '').trim().slice(0, 200),
     cta: (input.cta || '').trim().slice(0, 200),
     angle: (input.angle || contentBrief || '').trim().slice(0, 300),
@@ -341,8 +428,8 @@ export async function planChannelMonth(
       owner_uid, channel_id, trend_id, title, hook, topic, language, duration_seconds, tone,
       script, description, hashtags_json, provider_name, model_id,
       approval_status, status, batch_id, scheduled_publish_at, auto_render, include_narration, auto_publish,
-      subtitle_style, wave_index, generate_at, presenter_mode, training_profile_id, production_brief_json, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, '', '', '[]', ?, ?, 'pending_review', 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      subtitle_style, wave_index, generate_at, presenter_mode, training_profile_id, production_brief_json, content_format, aspect_ratio, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, '', '', '[]', ?, ?, 'pending_review', 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   const insertJob = db.prepare(`
@@ -368,7 +455,7 @@ export async function planChannelMonth(
         `Wave ${slot.waveIndex + 1} · Day ${slot.dayOffset + 1}: ${topic.slice(0, 80)}`,
         topic,
         (input.language || channel.language).slice(0, 40),
-        Math.min(180, Math.max(10, Number(input.durationSeconds || channel.duration_seconds || 35))),
+        formatSpec.durationSeconds,
         (input.tone || channel.tone || 'Clear and informative').slice(0, 80),
         providerName,
         modelId,
@@ -383,6 +470,8 @@ export async function planChannelMonth(
         presenterMode,
         effectiveTrainingProfileId,
         briefJson,
+        storedContentFormat,
+        formatSpec.aspectRatio,
         now,
         now,
       );
@@ -412,7 +501,7 @@ export async function planChannelMonth(
     db,
     ownerUid,
     'autopilot',
-    `Planned ${plannedItems.length} ${contentKind} video(s) across ${input.days} days in ${waves.length} rolling ${rollingWindowDays}-day wave(s) for "${channel.name}" (batch ${batchId}).`,
+    `Planned ${plannedItems.length} ${formatSpec.contentFormat} ${contentKind} video(s) across ${input.days} days in ${waves.length} rolling ${rollingWindowDays}-day wave(s) for "${channel.name}" (batch ${batchId}, tz=${effectiveTimezone}).`,
     channel.id,
   );
 
@@ -420,6 +509,9 @@ export async function planChannelMonth(
     batch_id: batchId,
     channel_id: channel.id,
     content_kind: contentKind,
+    content_format: formatSpec.contentFormat,
+    aspect_ratio: formatSpec.aspectRatio,
+    timezone: effectiveTimezone,
     rolling_window_days: rollingWindowDays,
     total_planned: plannedItems.length,
     immediate_wave_count: waves[0]?.count || 0,
@@ -455,12 +547,14 @@ export async function createRollingBatchFromTrends(
         style: string;
         tone: string;
         duration_seconds: number;
+        timezone?: string;
         publish_window_start: string;
         publish_window_end: string;
         posts_per_day: number;
         subtitle_style?: string;
         automation_mode?: string;
         agent_auto_approve?: number;
+        content_format?: string;
       }
     | undefined;
   if (!channel) {
@@ -480,6 +574,21 @@ export async function createRollingBatchFromTrends(
   const userSettings = getOrInitUserSettings(db, ownerUid);
   const { providerName, modelId } = validateProviderConfigForBatch(userSettings, input.provider, input.model);
 
+  const effectiveTimezone = normalizeTimezone(input.timezone || channel.timezone || userSettings.timezone || 'UTC', 'UTC');
+  const formatSpec = resolveContentFormatSpec({
+    contentFormat: input.contentFormat,
+    channelFormat: channel.content_format,
+    durationSeconds: input.durationSeconds,
+    channelDurationSeconds: channel.duration_seconds,
+  });
+
+  const storedContentFormat =
+    formatSpec.contentFormat === 'long_form'
+      ? 'long_video'
+      : formatSpec.contentFormat === 'storyteller'
+        ? 'storyteller'
+        : 'short';
+
   const postsPerDay = Math.min(3, Math.max(1, Math.round(input.postsPerDay || channel.posts_per_day || 1)));
   const rollingWindowDays = Math.min(7, Math.max(1, Math.round(input.rollingWindowDays || 3)));
   const waveLeadDays = Math.min(3, Math.max(1, Math.round(input.waveLeadDays || 1)));
@@ -492,6 +601,7 @@ export async function createRollingBatchFromTrends(
     waveLeadDays,
     publishWindowStart: channel.publish_window_start,
     publishWindowEnd: channel.publish_window_end,
+    timezone: effectiveTimezone,
   }).slice(0, validTrends.length);
 
   const contentKind = input.contentKind.trim().slice(0, 80) || 'News Breakdown';
@@ -500,6 +610,9 @@ export async function createRollingBatchFromTrends(
   const now = nowIso();
   const briefJson = JSON.stringify({
     content_kind: contentKind,
+    content_format: storedContentFormat,
+    aspect_ratio: formatSpec.aspectRatio,
+    timezone: effectiveTimezone,
     audience: (input.audience || channel.audience || '').trim().slice(0, 200),
     cta: (input.cta || '').trim().slice(0, 200),
     angle: (input.angle || '').trim().slice(0, 300),
@@ -512,8 +625,8 @@ export async function createRollingBatchFromTrends(
       owner_uid, channel_id, trend_id, title, hook, topic, language, duration_seconds, tone,
       script, description, hashtags_json, provider_name, model_id,
       approval_status, status, batch_id, scheduled_publish_at, auto_render, include_narration, auto_publish,
-      subtitle_style, wave_index, generate_at, production_brief_json, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, '', '', '[]', ?, ?, 'pending_review', 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      subtitle_style, wave_index, generate_at, production_brief_json, content_format, aspect_ratio, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, '', '', '[]', ?, ?, 'pending_review', 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   const insertJob = db.prepare(`
@@ -541,7 +654,7 @@ export async function createRollingBatchFromTrends(
         `Wave ${slot.waveIndex + 1} · ${topic.slice(0, 90)}`,
         topic,
         (input.language || channel.language).slice(0, 40),
-        Math.min(180, Math.max(10, Number(input.durationSeconds || channel.duration_seconds || 35))),
+        formatSpec.durationSeconds,
         (input.tone || channel.tone || 'Clear and informative').slice(0, 80),
         providerName,
         modelId,
@@ -554,6 +667,8 @@ export async function createRollingBatchFromTrends(
         slot.waveIndex,
         slot.generateAt,
         briefJson,
+        storedContentFormat,
+        formatSpec.aspectRatio,
         now,
         now,
       );
@@ -583,7 +698,7 @@ export async function createRollingBatchFromTrends(
     db,
     ownerUid,
     'research_batch',
-    `Created batch ${batchId} (${plannedItems.length} video(s) in ${waves.length} rolling ${rollingWindowDays}-day wave(s)) from approved research sources.`,
+    `Created batch ${batchId} (${plannedItems.length} ${formatSpec.contentFormat} video(s) in ${waves.length} rolling ${rollingWindowDays}-day wave(s)) from approved research sources.`,
     channel.id,
   );
 
@@ -591,6 +706,9 @@ export async function createRollingBatchFromTrends(
     batch_id: batchId,
     channel_id: channel.id,
     content_kind: contentKind,
+    content_format: formatSpec.contentFormat,
+    aspect_ratio: formatSpec.aspectRatio,
+    timezone: effectiveTimezone,
     rolling_window_days: rollingWindowDays,
     total_planned: plannedItems.length,
     immediate_wave_count: waves[0]?.count || 0,

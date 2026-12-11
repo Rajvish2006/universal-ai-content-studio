@@ -715,6 +715,28 @@ const MIGRATIONS: Migration[] = [
       ALTER TABLE user_settings ADD COLUMN emergency_stop INTEGER NOT NULL DEFAULT 0;
     `,
   },
+  {
+    version: 14,
+    name: 'meta_fb_config_id_in_user_settings',
+    sql: `
+      ALTER TABLE user_settings ADD COLUMN meta_fb_config_id TEXT NOT NULL DEFAULT '';
+    `,
+  },
+  {
+    version: 15,
+    name: 'meta_fb_app_id_in_user_settings',
+    sql: `
+      ALTER TABLE user_settings ADD COLUMN meta_fb_app_id TEXT NOT NULL DEFAULT '';
+    `,
+  },
+  {
+    version: 16,
+    name: 'timezone_and_schedule_timer_columns',
+    sql: `
+      ALTER TABLE user_settings ADD COLUMN timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata';
+      ALTER TABLE channels ADD COLUMN schedule_timer_time TEXT NOT NULL DEFAULT '';
+    `,
+  },
 ];
 
 export function createCloudId(prefix: 'ch' | 'tr' | 'dr' | 'pub'): string {
@@ -1027,6 +1049,9 @@ export function getOrInitUserSettings(db: Database.Database, ownerUid: string) {
         report_email?: string;
         daily_report_enabled?: number;
         emergency_stop?: number;
+        meta_fb_config_id?: string;
+        meta_fb_app_id?: string;
+        timezone?: string;
         updated_at: string;
       }
     | undefined;
@@ -1034,8 +1059,8 @@ export function getOrInitUserSettings(db: Database.Database, ownerUid: string) {
   if (!row) {
     const now = nowIso();
     db.prepare(
-      `INSERT INTO user_settings (owner_uid, simulation_mode, automation_enabled, free_tier_only, llm_provider, gemini_model, ollama_url, ollama_model, tts_provider, tts_voice, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO user_settings (owner_uid, simulation_mode, automation_enabled, free_tier_only, llm_provider, gemini_model, ollama_url, ollama_model, tts_provider, tts_voice, timezone, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       ownerUid,
       config.simulationMode ? 1 : 0,
@@ -1047,6 +1072,7 @@ export function getOrInitUserSettings(db: Database.Database, ownerUid: string) {
       config.ollamaModel,
       config.ttsProvider,
       config.geminiTtsVoice || 'Kore',
+      config.timezone || 'Asia/Kolkata',
       now,
     );
     row = db.prepare('SELECT * FROM user_settings WHERE owner_uid = ?').get(ownerUid) as typeof row;
