@@ -359,6 +359,7 @@ export async function generateTrainedCharacterBlueprint(params: {
     };
   };
 
+  let geminiErr: unknown = null;
   if (preferredProvider === 'gemini' && config.geminiApiKey) {
     const ai = new GoogleGenAI({
       apiKey: config.geminiApiKey,
@@ -423,6 +424,7 @@ export async function generateTrainedCharacterBlueprint(params: {
         lastErr = err;
       }
     }
+    geminiErr = lastErr;
     if (!params.ollamaUrl) {
       throw new ProviderError(
         `Could not auto-generate training profile: ${redactSecrets(lastErr)}`,
@@ -435,30 +437,56 @@ export async function generateTrainedCharacterBlueprint(params: {
 
   // Ollama path (primary when selected, or fallback when Gemini unavailable)
   const rawOllamaUrl = (params.ollamaUrl || config.ollamaUrl || '').trim();
-  const baseUrl = validateOllamaUrl(rawOllamaUrl);
-  const modelName = (params.ollamaModel || params.model || config.ollamaModel || 'llama3.2:latest').trim();
-  if (!baseUrl) {
+  if (!rawOllamaUrl) {
+    if (geminiErr) {
+      throw new ProviderError(
+        `Could not auto-generate training profile: ${redactSecrets(geminiErr)}`,
+        502,
+        'TRAINING_GENERATION_FAILED',
+        true,
+      );
+    }
     throw new ProviderError('No Gemini API key or Ollama URL is configured to auto-build a training profile.', 422, 'NO_PROVIDER', false);
   }
-  const resp = await fetch(`${baseUrl}/api/chat`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      model: modelName,
-      stream: false,
-      format: 'json',
-      messages: [
-        { role: 'system', content: 'Output only valid JSON matching the requested schema.' },
-        { role: 'user', content: prompt },
-      ],
-    }),
-  });
-  if (!resp.ok) {
-    throw new ProviderError(`Ollama training blueprint failed (HTTP ${resp.status}).`, 502, 'OLLAMA_ERROR', true);
+  try {
+    const baseUrl = validateOllamaUrl(rawOllamaUrl);
+    const modelName = (params.ollamaModel || params.model || config.ollamaModel || 'llama3.2:latest').trim();
+    const resp = await fetch(`${baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: modelName,
+        stream: false,
+        format: 'json',
+        messages: [
+          { role: 'system', content: 'Output only valid JSON matching the requested schema.' },
+          { role: 'user', content: prompt },
+        ],
+      }),
+    });
+    if (!resp.ok) {
+      throw new ProviderError(`Ollama training blueprint failed (HTTP ${resp.status}).`, 502, 'OLLAMA_ERROR', true);
+    }
+    const data = (await resp.json()) as { message?: { content?: string } };
+    const parsed = extractJsonFromModelText(data.message?.content || '');
+    return parseBlueprint(parsed, 'ollama', modelName);
+  } catch (ollamaErr) {
+    if (geminiErr) {
+      throw new ProviderError(
+        `Could not auto-generate training profile: ${redactSecrets(geminiErr)}`,
+        502,
+        'TRAINING_GENERATION_FAILED',
+        true,
+      );
+    }
+    if (ollamaErr instanceof ProviderError) throw ollamaErr;
+    throw new ProviderError(
+      `Ollama training blueprint failed (${redactSecrets(ollamaErr)}). Verify Ollama and your tunnel URL.`,
+      503,
+      'OLLAMA_OUTAGE',
+      true,
+    );
   }
-  const data = (await resp.json()) as { message?: { content?: string } };
-  const parsed = extractJsonFromModelText(data.message?.content || '');
-  return parseBlueprint(parsed, 'ollama', modelName);
 }
 
 export async function createOllamaTrainedModel(params: {

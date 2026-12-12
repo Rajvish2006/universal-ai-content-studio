@@ -52,13 +52,15 @@ import {
   buildSrtSubtitles,
   cancelRenderJobProcess,
   detectMediaToolchain,
+  extractCaptionSegments,
   getOwnerAssetDir,
   probeMediaDuration,
   runPersistentRenderJob,
+  srtToWebVtt,
   synthesizeVoiceoverPreview,
   transcribeAudioBuffer,
 } from './services/media.ts';
-import { generateScenePreviewPngBuffer } from './services/visuals.ts';
+import { deriveSceneTeachingContent, generateScenePreviewPngBuffer } from './services/visuals.ts';
 import {
   CHARACTER_PRESETS,
   buildTrainedPromptBlock,
@@ -1246,7 +1248,8 @@ export function createStudioApp(
         duration_seconds: result.durationSeconds,
       });
     } catch (err) {
-      res.status(422).json({ detail: redactSecrets(err) });
+      const status = (err as { status?: number })?.status || 422;
+      res.status(status).json({ detail: redactSecrets(err) });
     }
   });
 
@@ -3386,21 +3389,30 @@ export function createStudioApp(
     const contentId = Number(req.params.content_id);
     const project = db
       .prepare(
-        'SELECT id, title, hook, duration_seconds, script, scenes_json, subtitle_path FROM content_projects WHERE id = ? AND channel_id = ? AND owner_uid = ?',
+        'SELECT id, title, topic, hook, duration_seconds, script, scenes_json, subtitle_path, subtitle_style FROM content_projects WHERE id = ? AND channel_id = ? AND owner_uid = ?',
       )
       .get(contentId, channelId, uid) as
       | {
           id: number;
           title: string;
+          topic: string;
           hook: string;
           duration_seconds: number;
           script: string;
           scenes_json: string;
           subtitle_path: string | null;
+          subtitle_style: string | null;
         }
       | undefined;
     if (!project) {
       return res.status(404).json({ detail: 'Content subtitles not found for this user' });
+    }
+
+    let suggestedScenes: Array<Record<string, unknown>> = [];
+    try {
+      suggestedScenes = JSON.parse(project.scenes_json || '[]') as Array<Record<string, unknown>>;
+    } catch {
+      suggestedScenes = [];
     }
 
     let srtContent = '';
@@ -3421,8 +3433,48 @@ export function createStudioApp(
         title: project.title,
         hook: project.hook,
         scriptText: project.script,
-        suggestedScenes: JSON.parse(project.scenes_json || '[]'),
+        suggestedScenes,
       });
+    }
+
+    const fmt = String(req.query.format || '').trim().toLowerCase();
+    if (fmt === 'json') {
+      const segments = extractCaptionSegments({
+        duration: project.duration_seconds || 35,
+        title: project.title,
+        hook: project.hook,
+        scriptText: project.script,
+        suggestedScenes,
+      }).map((seg) => {
+        const teaching = deriveSceneTeachingContent(seg, project.topic || project.title || 'Key Insight');
+        return {
+          index: seg.index,
+          start: seg.start,
+          end: seg.end,
+          text: seg.main,
+          header_badge: teaching.headerBadge,
+          key_term: teaching.keyTerm,
+          term_explanation: teaching.termExplanation,
+          relevant_example: teaching.relevantExample,
+          emotion: seg.emotion || 'confident',
+          action: seg.action || 'explaining',
+        };
+      });
+      return res.json({
+        content_id: project.id,
+        subtitle_style: project.subtitle_style || 'Bold',
+        vtt: srtToWebVtt(srtContent),
+        srt: srtContent,
+        segments,
+      });
+    }
+
+    if (fmt === 'vtt') {
+      res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
+      if (req.query.download === '1') {
+        res.setHeader('Content-Disposition', `attachment; filename="content-${contentId}.vtt"`);
+      }
+      return res.send(srtToWebVtt(srtContent));
     }
 
     res.setHeader('Content-Type', 'application/x-subrip; charset=utf-8');
@@ -3437,7 +3489,8 @@ export function createStudioApp(
     const uid = req.authUser!.uid;
     const rows = db
       .prepare(
-        `SELECT cp.id, cp.channel_id, cp.batch_id, cp.title, cp.topic, cp.status, cp.approval_status,
+        `SELECT cp.id, cp.channel_id, cp.batch_id, cp.title, cp.topic, cp.hook, cp.duration_seconds,
+                cp.content_format, cp.aspect_ratio, cp.scenes_json, cp.status, cp.approval_status,
                 cp.script, cp.rendered_path, cp.staged_video_url, cp.subtitle_path, cp.subtitle_style, cp.caption_text,
                 cp.auto_render, cp.wave_index, cp.generate_at, cp.scheduled_publish_at, cp.production_brief_json,
                 cp.created_at, cp.updated_at,
@@ -3583,8 +3636,21 @@ export function createStudioApp(
           waves: Array.from(waveMap.values()).sort((a, b) => a.wave_index - b.wave_index),
           items: sortedItems.map((it) => ({
             id: Number(it.id),
+            channel_id: Number(it.channel_id),
             title: String(it.title || ''),
             topic: String(it.topic || ''),
+            hook: String(it.hook || ''),
+            script: String(it.script || ''),
+            duration_seconds: Number(it.duration_seconds || 35),
+            content_format: String(it.content_format || 'short'),
+            aspect_ratio: String(it.aspect_ratio || '9:16'),
+            suggested_scenes: (() => {
+              try {
+                return JSON.parse(String(it.scenes_json || '[]'));
+              } catch {
+                return [];
+              }
+            })(),
             status: String(it.status || ''),
             approval_status: String(it.approval_status || ''),
             wave_index: Number(it.wave_index || 0),

@@ -1680,10 +1680,14 @@ export async function runChannelAutomationAgent(
         const fallbackOllamaUrl = (userSettings.ollama_url || config.ollamaUrl || '').trim();
         const fallbackOllamaModel = (userSettings.ollama_model || config.ollamaModel || 'llama3.2').trim();
         if (!fallbackOllamaUrl || !fallbackOllamaModel) throw gemErr;
-        const res = await runOllamaAutomation(validateOllamaUrl(fallbackOllamaUrl), fallbackOllamaModel);
-        finalSummary = res.text;
-        finalProvider = 'ollama';
-        finalModel = res.model;
+        try {
+          const res = await runOllamaAutomation(validateOllamaUrl(fallbackOllamaUrl), fallbackOllamaModel);
+          finalSummary = res.text;
+          finalProvider = 'ollama';
+          finalModel = res.model;
+        } catch {
+          throw gemErr;
+        }
       }
     } else {
       const ollamaUrl = validateOllamaUrl(userSettings.ollama_url || config.ollamaUrl);
@@ -1698,10 +1702,14 @@ export async function runChannelAutomationAgent(
         }
         if (!config.geminiApiKey) throw ollamaErr;
         const fallbackGeminiModel = (userSettings.gemini_model || config.geminiAgentModel || 'gemini-4-hydrogen').trim();
-        const res = await runGeminiAutomationWithFallback(fallbackGeminiModel);
-        finalSummary = res.text;
-        finalProvider = 'gemini';
-        finalModel = res.model;
+        try {
+          const res = await runGeminiAutomationWithFallback(fallbackGeminiModel);
+          finalSummary = res.text;
+          finalProvider = 'gemini';
+          finalModel = res.model;
+        } catch {
+          throw ollamaErr;
+        }
       }
     }
 
@@ -2207,10 +2215,17 @@ export async function converseWithChannelAgent(
       const fallbackOllamaUrl = (userSettings.ollama_url || config.ollamaUrl || '').trim();
       const fallbackOllamaModel = (userSettings.ollama_model || config.ollamaModel || 'llama3.2').trim();
       if (!fallbackOllamaUrl || !fallbackOllamaModel) throw gemErr;
-      const res = await runOllamaChat(validateOllamaUrl(fallbackOllamaUrl), fallbackOllamaModel);
-      replyText = res.text;
-      finalChatProvider = 'ollama';
-      finalChatModel = res.model;
+      try {
+        const res = await runOllamaChat(validateOllamaUrl(fallbackOllamaUrl), fallbackOllamaModel);
+        replyText = res.text;
+        finalChatProvider = 'ollama';
+        finalChatModel = res.model;
+      } catch (fallbackErr) {
+        if (params.signal?.aborted || (fallbackErr as { name?: string })?.name === 'AbortError') {
+          throw fallbackErr;
+        }
+        throw gemErr;
+      }
     }
   } else {
     const ollamaUrl = validateOllamaUrl(userSettings.ollama_url || config.ollamaUrl);
@@ -2226,10 +2241,17 @@ export async function converseWithChannelAgent(
       }
       if (!config.geminiApiKey) throw ollamaErr;
       const fallbackGeminiModel = (userSettings.gemini_model || config.geminiAgentModel || 'gemini-4-hydrogen').trim();
-      const res = await runGeminiChatWithFallback(fallbackGeminiModel);
-      replyText = res.text;
-      finalChatProvider = 'gemini';
-      finalChatModel = res.model;
+      try {
+        const res = await runGeminiChatWithFallback(fallbackGeminiModel);
+        replyText = res.text;
+        finalChatProvider = 'gemini';
+        finalChatModel = res.model;
+      } catch (fallbackErr) {
+        if (params.signal?.aborted || (fallbackErr as { name?: string })?.name === 'AbortError') {
+          throw fallbackErr;
+        }
+        throw ollamaErr;
+      }
     }
   }
 

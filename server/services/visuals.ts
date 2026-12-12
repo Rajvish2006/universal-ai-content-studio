@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Resvg } from '@resvg/resvg-js';
 import { assertSafeExternalHttpUrl } from '../security.ts';
 import {
@@ -54,6 +55,83 @@ const STOP_WORDS = new Set([
   'innovation', 'innovative', 'success', 'successful', 'growth', 'solution', 'solutions', 'blue',
 ]);
 
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+let cachedFontsDir: string | null | undefined;
+let cachedFontFiles: string[] | null = null;
+
+export function resolveBundledFontsDir(): string | null {
+  if (cachedFontsDir !== undefined) return cachedFontsDir;
+  const dirCandidates = [
+    path.resolve(MODULE_DIR, '../assets/fonts'),
+    path.resolve(process.cwd(), 'server/assets/fonts'),
+    '/usr/share/fonts/truetype/dejavu',
+    '/usr/share/fonts/truetype/liberation',
+    '/usr/share/fonts/truetype/noto',
+    'C:\\Windows\\Fonts',
+  ];
+  for (const dir of dirCandidates) {
+    try {
+      if (fs.existsSync(dir)) {
+        const entries = fs.readdirSync(dir);
+        if (entries.some((f) => /\.(ttf|otf)$/i.test(f))) {
+          cachedFontsDir = dir;
+          return dir;
+        }
+      }
+    } catch {
+      // check next directory
+    }
+  }
+  cachedFontsDir = null;
+  return null;
+}
+
+export function resolveVisualFontFiles(): string[] {
+  if (cachedFontFiles) return cachedFontFiles;
+  const candidates = [
+    path.resolve(MODULE_DIR, '../assets/fonts/DejaVuSans.ttf'),
+    path.resolve(MODULE_DIR, '../assets/fonts/DejaVuSans-Bold.ttf'),
+    path.resolve(process.cwd(), 'server/assets/fonts/DejaVuSans.ttf'),
+    path.resolve(process.cwd(), 'server/assets/fonts/DejaVuSans-Bold.ttf'),
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+    '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf',
+    '/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf',
+    'C:\\Windows\\Fonts\\arial.ttf',
+    'C:\\Windows\\Fonts\\arialbd.ttf',
+    'C:\\Windows\\Fonts\\segoeui.ttf',
+  ];
+  const seen = new Set<string>();
+  const resolved: string[] = [];
+  for (const fp of candidates) {
+    try {
+      if (fs.existsSync(fp)) {
+        const real = fs.realpathSync(fp);
+        if (!seen.has(real)) {
+          seen.add(real);
+          resolved.push(real);
+        }
+      }
+    } catch {
+      // ignore inaccessible paths
+    }
+  }
+  cachedFontFiles = resolved;
+  return resolved;
+}
+
+export function resolveResvgFontOptions(): {
+  fontFiles: string[];
+  loadSystemFonts: boolean;
+  defaultFontFamily: string;
+} {
+  return {
+    fontFiles: resolveVisualFontFiles(),
+    loadSystemFonts: true,
+    defaultFontFamily: 'DejaVu Sans',
+  };
+}
+
 function escapeXml(str: string): string {
   return String(str || '')
     .replace(/&/g, '&amp;')
@@ -63,8 +141,32 @@ function escapeXml(str: string): string {
     .replace(/'/g, '&apos;');
 }
 
+function decodeHtmlEntities(str: string): string {
+  return String(str || '')
+    .replace(/&#8217;|&#x2019;|&rsquo;/gi, "'")
+    .replace(/&#8216;|&#x2018;|&lsquo;/gi, "'")
+    .replace(/&#8220;|&#8221;|&#x201c;|&#x201d;|&ldquo;|&rdquo;/gi, '"')
+    .replace(/&#8211;|&#8212;|&ndash;|&mdash;/gi, '-')
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&nbsp;/gi, ' ');
+}
+
+export function truncateAtWordBoundary(str: string, maxChars: number, withEllipsis = false): string {
+  const clean = String(str || '').replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxChars) return clean;
+  const reserve = withEllipsis ? 3 : 0;
+  const sliceLimit = Math.max(8, maxChars - reserve);
+  const clipped = clean.slice(0, sliceLimit);
+  const lastSpace = clipped.lastIndexOf(' ');
+  const candidate = lastSpace >= Math.floor(sliceLimit * 0.45) ? clipped.slice(0, lastSpace) : clipped;
+  const trimmed = candidate.replace(/[.,;:!?'"\-–—]+$/, '').trim() || clipped.trim();
+  return withEllipsis ? `${trimmed}...` : trimmed;
+}
+
 function wrapSvgTextLines(text: string, maxCharsPerLine: number, maxLines: number): string[] {
-  const words = String(text || '')
+  const words = decodeHtmlEntities(String(text || ''))
     .replace(/\s+/g, ' ')
     .trim()
     .split(' ')
@@ -72,22 +174,29 @@ function wrapSvgTextLines(text: string, maxCharsPerLine: number, maxLines: numbe
   if (words.length === 0) return [];
   const lines: string[] = [];
   let current = '';
+  let usedWords = 0;
   for (const w of words) {
     if (!current) {
       current = w;
+      usedWords++;
     } else if (current.length + 1 + w.length <= maxCharsPerLine) {
       current += ` ${w}`;
+      usedWords++;
     } else {
       lines.push(current);
+      if (lines.length >= maxLines) {
+        current = '';
+        break;
+      }
       current = w;
-      if (lines.length >= maxLines) break;
+      usedWords++;
     }
   }
   if (current && lines.length < maxLines) {
     lines.push(current);
   }
-  if (lines.length === maxLines && words.join(' ').length > lines.join(' ').length + 3) {
-    lines[maxLines - 1] = `${lines[maxLines - 1].replace(/[.,;:!?-]+$/, '').slice(0, maxCharsPerLine - 3)}...`;
+  if (lines.length === maxLines && usedWords < words.length) {
+    lines[maxLines - 1] = truncateAtWordBoundary(lines[maxLines - 1], maxCharsPerLine, true);
   }
   return lines;
 }
@@ -743,10 +852,11 @@ export function buildCharacterIllustrationGroup(
 }
 
 function stripStageDirectionPrefix(raw: string): string {
-  return String(raw || '')
+  return decodeHtmlEntities(String(raw || ''))
     .replace(/\[[^\]]{1,80}\]/g, ' ')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
-    .replace(/^(?:scene\s*\d+|card\s*\d+|visual\s*:)\s*/i, '')
+    .replace(/^(?:scene\s*\d+|card\s*\d+|visual\s*:|report\s*:)\s*/i, '')
+    .replace(/\s*\((?:educational explainer|news breakdown|top tips|listicle|storytelling|product & tool spotlight)\)\s*$/i, '')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -754,6 +864,17 @@ function stripStageDirectionPrefix(raw: string): string {
 function isRoboticStageCue(text: string): boolean {
   const lower = text.trim().toLowerCase();
   return !lower || /^(card\s*\d+|scene\s*\d+|short-form draft|presenter|character\s+(explains|introduces|breaks down|wraps|shows))/.test(lower);
+}
+
+function deriveDistinctPhrase(sentence: string, fallbackTopic: string): string {
+  const clean = stripStageDirectionPrefix(sentence);
+  if (!clean) return truncateAtWordBoundary(fallbackTopic, 44);
+  const parts = clean.split(/[,:;—–-]\s+/).map((p) => p.trim()).filter(Boolean);
+  const fillerRe = /^(first|second|third|fourth|next|then|finally|however|meanwhile|now|today|here|so|plus|also|wait|step\s*\d+|in\s+fact|actually|basically)$/i;
+  const meaningful = parts.find((p) => p.split(/\s+/).length >= 2 && !fillerRe.test(p)) || parts.find((p) => !fillerRe.test(p)) || clean;
+  const words = meaningful.split(/\s+/).filter(Boolean);
+  if (words.length <= 6 && meaningful.length <= 44) return meaningful;
+  return truncateAtWordBoundary(words.slice(0, 6).join(' '), 44);
 }
 
 export function deriveSceneTeachingContent(
@@ -767,50 +888,55 @@ export function deriveSceneTeachingContent(
 } {
   const cleanMain = stripStageDirectionPrefix(segment.main || '');
   const cleanCue = stripStageDirectionPrefix(segment.cue || '');
-  const cleanTopic = stripStageDirectionPrefix(topic || 'Key Insight');
+  const cleanTopic = stripStageDirectionPrefix(topic || 'Key Insight') || 'Key Insight';
+  const sentences = cleanMain.split(/(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
 
-  const keyTermRaw =
-    (segment.keyTerm || '').trim() ||
-    (segment.visualMotif && !/^(tech|science|media|general|summary|intro)$/i.test(segment.visualMotif.trim())
-      ? segment.visualMotif.trim()
-      : '') ||
-    cleanTopic.slice(0, 44);
-  const keyTerm = keyTermRaw.slice(0, 46);
+  const explicitKeyTerm = stripStageDirectionPrefix(segment.keyTerm || '');
+  const motifKeyTerm =
+    segment.visualMotif && !/^(tech|science|media|general|summary|intro)$/i.test(segment.visualMotif.trim())
+      ? stripStageDirectionPrefix(segment.visualMotif)
+      : '';
+  const fallbackKeyTerm =
+    segment.index > 0 && sentences[0]
+      ? deriveDistinctPhrase(sentences[0], cleanTopic)
+      : truncateAtWordBoundary(cleanTopic, 44);
+  const keyTerm = truncateAtWordBoundary(explicitKeyTerm || motifKeyTerm || fallbackKeyTerm, 44);
 
-  let termExplanation = (segment.termExplanation || '').trim();
+  let termExplanation = stripStageDirectionPrefix(segment.termExplanation || '');
   if (!termExplanation) {
-    const firstSentence = cleanMain.split(/(?<=[.!?])\s+/)[0] || cleanMain || cleanTopic;
-    termExplanation = firstSentence.slice(0, 155);
+    const firstSentence = sentences[0] || cleanMain || cleanTopic;
+    termExplanation = truncateAtWordBoundary(firstSentence, 155, firstSentence.length > 155);
   }
 
-  let relevantExample = (segment.relevantExample || '').trim();
+  let relevantExample = stripStageDirectionPrefix(segment.relevantExample || '');
   if (!relevantExample) {
-    const sentences = cleanMain.split(/(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
     const exampleSentence = sentences.find((s) =>
-      /\b(example|for instance|such as|like|e\.g\.|suppose|imagine|means|compare|instead)\b|\d+%|\$\d+/i.test(s),
+      /\b(example|for instance|such as|like|e\.g\.|suppose|imagine|means|compare|instead|jaise|matlab|kyunki)\b|\d+%|\$\d+/i.test(s),
     );
     if (exampleSentence && exampleSentence !== termExplanation) {
-      relevantExample = exampleSentence;
+      relevantExample = truncateAtWordBoundary(exampleSentence, 170, exampleSentence.length > 170);
     } else if (sentences.length > 1) {
-      relevantExample = sentences.slice(1).join(' ');
+      const rest = sentences.slice(1).join(' ');
+      relevantExample = truncateAtWordBoundary(rest, 170, rest.length > 170);
     } else if (cleanCue && !isRoboticStageCue(cleanCue) && cleanCue.toLowerCase() !== termExplanation.toLowerCase()) {
-      relevantExample = cleanCue;
+      relevantExample = truncateAtWordBoundary(cleanCue, 170, cleanCue.length > 170);
     } else {
-      relevantExample = `In practice: apply "${keyTerm}" step-by-step directly to ${cleanTopic.slice(0, 55)}.`;
+      const refSubject = truncateAtWordBoundary(cleanTopic, 58);
+      relevantExample = `Real-world takeaway: apply this ${refSubject} step right away to see faster results.`;
     }
   }
 
   const headerBadge = segment.relevantExample
     ? 'KEY TERM & EXAMPLE'
-    : /\b(example|for instance|suppose|imagine|\d+%|\$\d+)\b/i.test(relevantExample)
+    : /\b(example|for instance|suppose|imagine|real-world|\d+%|\$\d+)\b/i.test(relevantExample)
       ? 'TERM & EXAMPLE'
       : 'CONCEPT BREAKDOWN';
 
   return {
     headerBadge,
     keyTerm,
-    termExplanation: termExplanation.slice(0, 165),
-    relevantExample: relevantExample.slice(0, 180),
+    termExplanation: truncateAtWordBoundary(termExplanation, 165, termExplanation.length > 165),
+    relevantExample: truncateAtWordBoundary(relevantExample, 180, relevantExample.length > 180),
   };
 }
 
@@ -840,8 +966,16 @@ export function buildCharacterExplainerFrameSvg(params: {
 
   const teaching = deriveSceneTeachingContent(params.segment, params.topic);
   const sceneCounter = `SCENE ${String(params.segment.index + 1).padStart(2, '0')} / ${String(Math.max(1, params.totalSegments)).padStart(2, '0')}`;
-  const moodTag = `${effectiveEmotion.toUpperCase()} · ${effectiveAction.replace(/_/g, ' ').toUpperCase()}`;
-  const characterBadge = `${escapeXml(design.characterName || 'Alex')}${design.roleTitle ? ` · ${escapeXml(design.roleTitle)}` : ''}`;
+  const actionLabel = effectiveAction
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+  const emotionLabel = effectiveEmotion.replace(/\b\w/g, (c) => c.toUpperCase());
+  const moodTag = `${emotionLabel} · ${actionLabel}`;
+  const rawCharacterBadge = truncateAtWordBoundary(
+    `${design.characterName || 'Alex'}${design.roleTitle ? ` · ${design.roleTitle}` : ''}`,
+    30,
+  );
+  const badgeLine = truncateAtWordBoundary(`${rawCharacterBadge} · ${moodTag}`, 58);
   const pulseWidth = 96 + params.poseIndex * 24;
 
   if (isLandscape) {
@@ -893,9 +1027,9 @@ export function buildCharacterExplainerFrameSvg(params: {
       <g transform="translate(1030, -560) scale(0.95)">
         ${buildCharacterIllustrationGroup(design, params.poseIndex, { emotion: effectiveEmotion, action: effectiveAction })}
       </g>
-      <rect x="1240" y="882" width="580" height="52" rx="12" fill="#090d16" fill-opacity="0.88" stroke="${escapeXml(accent)}" stroke-opacity="0.45" stroke-width="1.5" />
-      <circle cx="1276" cy="908" r="7" fill="${escapeXml(accent)}" />
-      <text x="1298" y="917" fill="#e2e8f0" font-family="DejaVu Sans, Noto Sans, sans-serif" font-size="22" font-weight="600">${characterBadge.slice(0, 26)} · ${escapeXml(moodTag.slice(0, 20))}</text>
+      <rect x="1180" y="882" width="680" height="52" rx="12" fill="#090d16" fill-opacity="0.88" stroke="${escapeXml(accent)}" stroke-opacity="0.45" stroke-width="1.5" />
+      <circle cx="1212" cy="908" r="7" fill="${escapeXml(accent)}" />
+      <text x="1234" y="916" fill="#e2e8f0" font-family="DejaVu Sans, Noto Sans, sans-serif" font-size="20" font-weight="600">${escapeXml(badgeLine)}</text>
     </svg>`;
   }
 
@@ -973,9 +1107,9 @@ export function buildCharacterExplainerFrameSvg(params: {
     ${buildCharacterIllustrationGroup(design, params.poseIndex, { emotion: effectiveEmotion, action: effectiveAction })}
 
     <!-- Clean Presenter Identification Bar -->
-    <rect x="210" y="1456" width="660" height="52" rx="12" fill="#090d16" fill-opacity="0.86" stroke="${escapeXml(accent)}" stroke-opacity="0.45" stroke-width="1.5" />
-    <circle cx="246" cy="1482" r="7" fill="${escapeXml(accent)}" />
-    <text x="268" y="1491" fill="#e2e8f0" font-family="DejaVu Sans, Noto Sans, sans-serif" font-size="22" font-weight="600">${characterBadge.slice(0, 24)} · ${escapeXml(moodTag.slice(0, 22))}</text>
+    <rect x="140" y="1456" width="800" height="52" rx="12" fill="#090d16" fill-opacity="0.86" stroke="${escapeXml(accent)}" stroke-opacity="0.45" stroke-width="1.5" />
+    <circle cx="174" cy="1482" r="7" fill="${escapeXml(accent)}" />
+    <text x="196" y="1490" fill="#e2e8f0" font-family="DejaVu Sans, Noto Sans, sans-serif" font-size="20" font-weight="600">${escapeXml(badgeLine)}</text>
   </svg>`;
 }
 
@@ -1020,7 +1154,12 @@ export function generateVideoThumbnailPng(params: {
   </svg>`;
 
   fs.mkdirSync(path.dirname(params.outputPath), { recursive: true });
-  const pngBuf = new Resvg(svg, { fitTo: { mode: 'width', value: width } }).render().asPng();
+  const pngBuf = new Resvg(svg, {
+    fitTo: { mode: 'width', value: width },
+    font: resolveResvgFontOptions(),
+  })
+    .render()
+    .asPng();
   fs.writeFileSync(params.outputPath, pngBuf);
   return params.outputPath;
 }
@@ -1048,7 +1187,12 @@ export function generateScenePreviewPngBuffer(params: {
     height,
   });
   return Buffer.from(
-    new Resvg(svg, { fitTo: { mode: 'width', value: params.outputWidth || (isVertical ? 360 : 640) } }).render().asPng(),
+    new Resvg(svg, {
+      fitTo: { mode: 'width', value: params.outputWidth || (isVertical ? 360 : 640) },
+      font: resolveResvgFontOptions(),
+    })
+      .render()
+      .asPng(),
   );
 }
 
@@ -1149,7 +1293,12 @@ export async function generateSynchronizedSceneVisuals(params: {
         width,
         height,
       });
-      const pngBuf = new Resvg(svg, { fitTo: { mode: 'width', value: width } }).render().asPng();
+      const pngBuf = new Resvg(svg, {
+        fitTo: { mode: 'width', value: width },
+        font: resolveResvgFontOptions(),
+      })
+        .render()
+        .asPng();
       const outPath = path.join(params.workDir, `scene-${String(i).padStart(2, '0')}.png`);
       fs.writeFileSync(outPath, pngBuf);
 
@@ -1166,6 +1315,7 @@ export async function generateSynchronizedSceneVisuals(params: {
     } else {
       // No stock photo needed or matched -> animated 4-frame explainer character explains details clearly
       const framePaths: string[] = [];
+      const resvgFont = resolveResvgFontOptions();
       for (const pose of [0, 1, 2, 3] as const) {
         const frameSvg = buildCharacterExplainerFrameSvg({
           segment: seg,
@@ -1177,7 +1327,12 @@ export async function generateSynchronizedSceneVisuals(params: {
           width,
           height,
         });
-        const frameBuf = new Resvg(frameSvg, { fitTo: { mode: 'width', value: width } }).render().asPng();
+        const frameBuf = new Resvg(frameSvg, {
+          fitTo: { mode: 'width', value: width },
+          font: resvgFont,
+        })
+          .render()
+          .asPng();
         const frameOut = path.join(params.workDir, `scene-${String(i).padStart(2, '0')}-f${pose}.png`);
         fs.writeFileSync(frameOut, frameBuf);
         framePaths.push(frameOut);

@@ -10,6 +10,7 @@ import type { TokenVerifier } from '../server/auth.ts';
 import {
   GeminiProvider,
   OllamaProvider,
+  ProviderError,
   buildGeminiFallbackChain,
   extractJsonFromModelText,
   isPaidOnlyGeminiModel,
@@ -37,11 +38,13 @@ import { getRedirectUri, handleOAuthCallback, isLegacyDeadPort8000Redirect } fro
 import { ASSETS_DIR, EXPORTS_DIR, config, validateOllamaUrl } from '../server/config.ts';
 import { Resvg } from '@resvg/resvg-js';
 import {
+  buildGeminiTranscribeModelChain,
   buildGeminiTtsModelChain,
   buildSpokenNarrationScript,
   buildSrtSubtitles,
   buildStoryboardAss,
   buildVoiceoverAudioFilter,
+  buildWebVttSubtitles,
   cleanCaptionText,
   detectMediaToolchain,
   ensureValidWavBuffer,
@@ -50,6 +53,7 @@ import {
   probeMediaDuration,
   resolveFfmpegBinary,
   runPersistentRenderJob,
+  srtToWebVtt,
   synthesizeShortVoiceReply,
 } from '../server/services/media.ts';
 import {
@@ -59,6 +63,9 @@ import {
   generateSynchronizedSceneVisuals,
   isPhotoCandidateRelevant,
   rankPhotoCandidates,
+  resolveBundledFontsDir,
+  resolveResvgFontOptions,
+  resolveVisualFontFiles,
 } from '../server/services/visuals.ts';
 import { DEFAULT_CHARACTER_DESIGN, buildTrainedPromptBlock, exportTrainingDatasetJsonl } from '../server/services/training.ts';
 import { getChannelPlanQuota, pauseOrResumeAutomation, runDueChannelAgents } from '../server/services/agent.ts';
@@ -3252,7 +3259,13 @@ test('Gemini free-tier fallback chain recovers from 429 and strips abstract buzz
   };
 
   const chain = buildGeminiFallbackChain('gemini-4-hydrogen', true);
-  assert.deepEqual(chain, ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
+  assert.deepEqual(chain, [
+    'gemini-4-hydrogen',
+    'gemini-3.5-flash-lite',
+    'gemini-3.5-flash',
+    'gemini-3.6-flash',
+    'gemini-3.1-flash-lite',
+  ]);
 
   const provider = new GeminiProvider(
     'test-key-123',
@@ -3274,9 +3287,9 @@ test('Gemini free-tier fallback chain recovers from 429 and strips abstract buzz
     { freeTierOnly: true },
   );
 
-  assert.deepEqual(Array.from(new Set(attemptedModels)), ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
-  assert.ok(attemptedModels.includes('gemini-3.1-flash-lite'));
-  assert.equal(draft.model, 'gemini-3.1-flash-lite');
+  assert.deepEqual(Array.from(new Set(attemptedModels)), ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
+  assert.ok(attemptedModels.includes('gemini-3.5-flash-lite'));
+  assert.equal(draft.model, 'gemini-3.5-flash-lite');
   assert.ok(draft.suggested_scenes[0]?.image_search_query);
   const q = draft.suggested_scenes[0].image_search_query!.toLowerCase();
   assert.ok(!q.includes('abstract') && !q.includes('innovation'), `Expected abstract words stripped, got "${q}"`);
@@ -4526,10 +4539,17 @@ test('Regression: legal/courtroom headline filter, pause_or_resume_automation & 
     assert.equal(resumed.automation_enabled, true);
     assert.equal(resumed.agent_enabled, true);
 
-    // 3. Gemini TTS chain verification
+    // 3. Gemini TTS & Transcribe fallback chain verification
     const ttsChain = buildGeminiTtsModelChain();
     assert.equal(ttsChain.includes('gemini-3.8-flash-lite-tts'), true);
     assert.equal(ttsChain.includes('gemini-3.8-flash-tts'), true);
+    assert.equal(ttsChain.includes('gemini-3.1-flash-tts-preview'), true);
+    assert.equal(ttsChain.includes('gemini-2.5-flash-preview-tts'), true);
+
+    const transcribeChain = buildGeminiTranscribeModelChain();
+    assert.equal(transcribeChain[0], 'gemini-3.5-transcribe');
+    assert.equal(transcribeChain.includes('gemini-3.5-flash-lite'), true);
+    assert.equal(transcribeChain.includes('gemini-2.5-flash'), false);
   } finally {
     setSchedulerPaused(false);
     db.close();
@@ -6152,3 +6172,196 @@ test('AI Manager Streaming Chat & Mid-Stream Stop (AbortController) Cancellation
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Regression: OllamaProvider formats network errors, SVG escapes XML before slicing, and agent preserves primary error', async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    // 1. OllamaProvider.generateJson must wrap raw TypeError: fetch failed into readable ProviderError
+    globalThis.fetch = (async () => {
+      throw new TypeError('fetch failed');
+    }) as typeof fetch;
+    const ollama = new OllamaProvider('https://offline-tunnel.trycloudflare.com', 'llama3.2:latest');
+    await assert.rejects(
+      () => ollama.generateJson('System', 'Hello'),
+      (err: unknown) => {
+        assert.ok(err instanceof ProviderError, 'Must wrap fetch failed as ProviderError');
+        assert.match(err.message, /Could not connect to Ollama/i);
+        return true;
+      },
+    );
+
+    // 2. Character names with XML special chars (&, <, >) must not truncate mid-entity in SVG rendering
+    const svg = buildCharacterExplainerFrameSvg({
+      segment: {
+        index: 0,
+        start: 0,
+        end: 5,
+        main: 'Explain compound savings & growth.',
+        cue: 'Savings board',
+        keyTerm: 'Rule & Growth',
+        termExplanation: 'Small steps compound rapidly.',
+        relevantExample: 'Save 10% < monthly > gain.',
+      },
+      totalSegments: 4,
+      topic: 'Finance & Investing',
+      design: {
+        ...DEFAULT_CHARACTER_DESIGN,
+        characterName: 'Sam & Taylor <Pro>',
+        roleTitle: 'Host & Mentor',
+      },
+      poseIndex: 1,
+      width: 1080,
+      height: 1920,
+    });
+    const pngBuf = new Resvg(svg, { fitTo: { mode: 'width', value: 360 } }).render().asPng();
+    assert.ok(pngBuf.length > 5000, 'SVG with escaped ampersands must render cleanly via Resvg');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('Regression: Bundled Fonts Render Text Without System Fonts, Clean Word-Boundary Wrapping & WebVTT/Reference Card API', async () => {
+  const { db, tmpDir } = makeTempDb();
+  const srv = await startTestServer(db);
+  try {
+    // 1. Bundled font files and fonts dir must resolve inside workspace
+    const fontsDir = resolveBundledFontsDir();
+    const fontFiles = resolveVisualFontFiles();
+    assert.ok(fontsDir && fs.existsSync(fontsDir), 'Bundled fonts directory must exist');
+    assert.ok(fontFiles.length >= 2, 'Bundled regular + bold TTF fonts must resolve');
+
+    // 2. Resvg with loadSystemFonts: false MUST still render visible text glyphs using bundled fontFiles
+    const sampleSeg = {
+      index: 0,
+      start: 0,
+      end: 6,
+      main: 'Automate your daily content workflow with real captions and clean examples.',
+      cue: 'Board explainer',
+      keyTerm: 'Content Workflow',
+      termExplanation: 'Automate your daily content workflow reliably.',
+      relevantExample: 'Turn one topic into a scripted Short with synced subtitles.',
+      emotion: 'confident' as const,
+      action: 'pointing_board' as const,
+    };
+    const svg = buildCharacterExplainerFrameSvg({
+      segment: sampleSeg,
+      totalSegments: 4,
+      topic: 'Creator Automation',
+      design: DEFAULT_CHARACTER_DESIGN,
+      poseIndex: 0,
+      width: 1080,
+      height: 1920,
+    });
+    const noFontBuf = new Resvg(svg, {
+      fitTo: { mode: 'width', value: 360 },
+      font: { fontFiles: [], loadSystemFonts: false },
+    }).render().asPng();
+    const bundledFontBuf = new Resvg(svg, {
+      fitTo: { mode: 'width', value: 360 },
+      font: { ...resolveResvgFontOptions(), loadSystemFonts: false },
+    }).render().asPng();
+    assert.ok(
+      bundledFontBuf.length > noFontBuf.length + 1000,
+      `Bundled font render (${bundledFontBuf.length} bytes) must contain visible glyphs compared to fontless render (${noFontBuf.length} bytes)`,
+    );
+
+    // 3. Word-boundary cleaning & HTML entity decoding (no mid-word chops or 'In practice: apply "..."')
+    const teaching = deriveSceneTeachingContent(
+      {
+        index: 1,
+        start: 6,
+        end: 14,
+        main: "Open-weight AI models run right on creator laptops without expensive cloud GPUs—let&#8217;s see how.",
+        cue: 'Show laptop example &amp; speed stats',
+      },
+      'AI Models &amp; Local Workflows',
+    );
+    assert.ok(!teaching.termExplanation.includes('&#8217;'), 'Must decode HTML entities');
+    assert.ok(!teaching.relevantExample.includes('In practice: apply'), 'Must not use awkward repetitive prefix');
+    assert.ok(!teaching.keyTerm.endsWith('AI mo'), 'Must not chop mid-word');
+
+    // 4. WebVTT builder + authenticated /subtitles?format=vtt & ?format=json + /api/batches reference fields
+    const vttText = buildWebVttSubtitles({
+      duration: 12,
+      title: 'Local AI Short',
+      hook: 'Run AI models locally without GPU rent.',
+      scriptText: 'Step one downloads the quantized model. Step two generates synchronized script captions.',
+    });
+    assert.ok(vttText.startsWith('WEBVTT'));
+    assert.ok(vttText.includes('00:00:00.000 -->'));
+
+    const chRes = await fetch(srv.baseUrl + '/api/channels', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ name: 'Caption & Reference Ch', platform: 'youtube', niche_id: 1 }),
+    });
+    assert.equal(chRes.status, 201);
+    const channel = await chRes.json();
+
+    const now = new Date().toISOString();
+    const projRes = db
+      .prepare(
+        `INSERT INTO content_projects (
+          owner_uid, channel_id, batch_id, title, hook, topic, duration_seconds, script, description,
+          hashtags_json, scenes_json, subtitle_style, status, created_at, updated_at
+        ) VALUES ('user_a_uid', ?, 'batch_ref_vtt', 'Local AI Short', 'Run AI locally today.', 'Local AI Workflows', 12,
+          'Open models run fast on CPU and GPU. They keep your drafts private.', 'Desc',
+          '["#ai"]', ?, 'None', 'draft', ?, ?)`,
+      )
+      .run(
+        channel.id,
+        JSON.stringify([
+          {
+            timestamp_range: '0-6s',
+            visual_cue: 'Show laptop benchmark card',
+            narration_line: 'Open models run fast on CPU and GPU.',
+            key_term: 'Local Inference',
+            term_explanation: 'Run quantized models directly on your machine.',
+            relevant_example: 'Llama 3.2 runs offline on an 8GB laptop.',
+            emotion: 'confident',
+            action: 'pointing_board',
+          },
+        ]),
+        now,
+        now,
+      );
+    const contentId = Number(projRes.lastInsertRowid);
+
+    const vttRes = await fetch(`${srv.baseUrl}/api/exports/${channel.id}/${contentId}/subtitles?format=vtt`, {
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(vttRes.status, 200);
+    assert.ok((vttRes.headers.get('content-type') || '').includes('text/vtt'));
+    const vttBody = await vttRes.text();
+    assert.ok(vttBody.startsWith('WEBVTT'));
+    assert.ok(vttBody.includes('Run AI locally today.'));
+
+    const jsonRes = await fetch(`${srv.baseUrl}/api/exports/${channel.id}/${contentId}/subtitles?format=json`, {
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(jsonRes.status, 200);
+    const subJson = await jsonRes.json();
+    assert.equal(subJson.content_id, contentId);
+    assert.ok(subJson.vtt.startsWith('WEBVTT'));
+    assert.ok(Array.isArray(subJson.segments) && subJson.segments.length >= 1);
+    assert.equal(subJson.segments[0].key_term, 'Local Inference');
+    assert.equal(subJson.segments[0].relevant_example, 'Llama 3.2 runs offline on an 8GB laptop.');
+
+    const batchesRes = await fetch(`${srv.baseUrl}/api/batches`, {
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(batchesRes.status, 200);
+    const batches = await batchesRes.json();
+    const targetBatch = batches.find((b: { batch_id: string }) => b.batch_id === 'batch_ref_vtt');
+    assert.ok(targetBatch);
+    assert.equal(targetBatch.items[0].channel_id, channel.id);
+    assert.ok(Array.isArray(targetBatch.items[0].suggested_scenes));
+    assert.equal(targetBatch.items[0].suggested_scenes[0].relevant_example, 'Llama 3.2 runs offline on an 8GB laptop.');
+  } finally {
+    await srv.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+

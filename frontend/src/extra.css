@@ -585,6 +585,24 @@
   padding: 12px;
 }
 
+.studio-player-shell {
+  width: 100%;
+  display: grid;
+  grid-template-columns: auto minmax(260px, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.studio-player-shell.landscape-layout {
+  grid-template-columns: 1fr;
+}
+
+.studio-player-stage {
+  display: grid;
+  gap: 8px;
+  justify-items: center;
+}
+
 .video-preview {
   width: 100%;
   max-width: 300px;
@@ -601,6 +619,186 @@
   max-width: 640px;
   aspect-ratio: 16 / 9;
   max-height: 380px;
+}
+
+.studio-caption-bar {
+  width: 100%;
+  max-width: 320px;
+  background: #090d16;
+  border: 1px solid rgba(56, 189, 248, 0.38);
+  border-radius: 9px;
+  padding: 9px 12px;
+  display: grid;
+  gap: 5px;
+}
+
+.studio-player-shell.landscape-layout .studio-caption-bar {
+  max-width: 640px;
+}
+
+.studio-caption-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #38bdf8;
+}
+
+.studio-caption-text {
+  color: #f8fafc;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.38;
+  text-align: center;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
+}
+
+.studio-reference-card {
+  background: #090d16;
+  border: 1.5px solid rgba(56, 189, 248, 0.45);
+  border-radius: 14px;
+  overflow: hidden;
+  color: #f8fafc;
+  display: grid;
+}
+
+.studio-reference-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  background: rgba(56, 189, 248, 0.14);
+  border-bottom: 1px solid rgba(56, 189, 248, 0.28);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #38bdf8;
+  text-transform: uppercase;
+}
+
+.studio-reference-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #38bdf8;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.studio-reference-pulse {
+  width: 48px;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.72);
+  flex-shrink: 0;
+}
+
+.studio-reference-body {
+  padding: 14px;
+  display: grid;
+  gap: 10px;
+}
+
+.studio-reference-term {
+  font-size: 16px;
+  font-weight: 800;
+  line-height: 1.28;
+  color: #ffffff;
+}
+
+.studio-reference-explain {
+  font-size: 13px;
+  line-height: 1.45;
+  color: #cbd5e1;
+}
+
+.studio-relevant-example-box {
+  background: rgba(56, 189, 248, 0.10);
+  border: 1px solid rgba(56, 189, 248, 0.32);
+  border-left: 4px solid #38bdf8;
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: grid;
+  gap: 4px;
+}
+
+.studio-relevant-example-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #38bdf8;
+  text-transform: uppercase;
+}
+
+.studio-relevant-example-text {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.42;
+  color: #f8fafc;
+}
+
+.studio-reference-presenter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  margin-top: 2px;
+  border-radius: 9px;
+  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid rgba(56, 189, 248, 0.32);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #e2e8f0;
+}
+
+.studio-scene-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.studio-scene-pill {
+  padding: 4px 9px;
+  border-radius: 7px;
+  border: 1px solid rgba(56, 189, 248, 0.32);
+  background: rgba(15, 23, 42, 0.8);
+  color: #cbd5e1;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.studio-scene-pill.active {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: #38bdf8;
+  color: #ffffff;
+}
+
+.studio-reference-card.compact .studio-reference-body {
+  padding: 10px 12px;
+  gap: 7px;
+}
+
+.studio-reference-card.compact .studio-reference-term {
+  font-size: 13.5px;
+}
+
+.studio-reference-card.compact .studio-reference-explain,
+.studio-reference-card.compact .studio-relevant-example-text {
+  font-size: 12px;
+}
+
+@media (max-width: 760px) {
+  .studio-player-shell {
+    grid-template-columns: 1fr;
+  }
 }
 
 .scene-editor-list {

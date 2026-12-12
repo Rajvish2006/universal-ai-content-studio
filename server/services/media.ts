@@ -11,6 +11,7 @@ import { resolveSafePath } from '../security.ts';
 import {
   generateSynchronizedSceneVisuals,
   generateVideoThumbnailPng,
+  resolveBundledFontsDir,
   type RenderedSceneVisual,
   type SceneTimingSegment,
 } from './visuals.ts';
@@ -279,7 +280,7 @@ export function buildSpokenNarrationScript(params: {
     .slice(0, 36000);
 }
 
-function createTtsClient(): GoogleGenAI | null {
+function createV1BetaGeminiClient(): GoogleGenAI | null {
   if (!config.geminiApiKey) return null;
   return new GoogleGenAI({
     apiKey: config.geminiApiKey,
@@ -288,17 +289,32 @@ function createTtsClient(): GoogleGenAI | null {
   });
 }
 
-function createStandardGeminiClient(): GoogleGenAI | null {
-  if (!config.geminiApiKey) return null;
-  return new GoogleGenAI({
-    apiKey: config.geminiApiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
+function createTtsClient(): GoogleGenAI | null {
+  return createV1BetaGeminiClient();
 }
 
 export function buildGeminiTtsModelChain(): string[] {
   const preferred = (config.geminiTtsModel || 'gemini-3.8-flash-lite-tts').trim();
-  const candidates = [preferred, 'gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'];
+  const candidates = [
+    preferred,
+    'gemini-3.8-flash-lite-tts',
+    'gemini-3.8-flash-tts',
+    'gemini-3.1-flash-tts-preview',
+    'gemini-2.5-flash-preview-tts',
+  ];
+  return Array.from(new Set(candidates.filter(Boolean)));
+}
+
+export function buildGeminiTranscribeModelChain(): string[] {
+  const preferred = (config.geminiTranscribeModel || 'gemini-3.5-transcribe').trim();
+  const safePreferred = /^(gemini-1\.|gemini-2\.0|gemini-2\.5-flash$)/i.test(preferred) ? 'gemini-3.5-transcribe' : preferred;
+  const candidates = [
+    safePreferred,
+    'gemini-3.5-transcribe',
+    'gemini-transcribe-1',
+    'gemini-3.5-flash-lite',
+    'gemini-3.5-flash',
+  ];
   return Array.from(new Set(candidates.filter(Boolean)));
 }
 
@@ -405,8 +421,11 @@ export async function generateOptionalNarration(
 
     for (const chunkText of chunks) {
       const modelErrors: string[] = [];
+      let sawRateLimit = false;
+      let sawInvalidKey = false;
       let chunkRaw: Buffer | null = null;
       for (const ttsModel of ttsModels) {
+        const supportsSpeechMetadata = ttsModel.includes('gemini-3.8');
         const invokeGeminiTts = (withStyleMetadata: boolean) => {
           const textPart: Record<string, unknown> = { text: chunkText };
           if (withStyleMetadata && options?.styleTone && options.styleTone.trim()) {
@@ -431,7 +450,7 @@ export async function generateOptionalNarration(
           });
         };
 
-        const hasStyle = Boolean(options?.styleTone && options.styleTone.trim());
+        const hasStyle = supportsSpeechMetadata && Boolean(options?.styleTone && options.styleTone.trim());
         try {
           let response;
           try {
@@ -456,14 +475,32 @@ export async function generateOptionalNarration(
           break;
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err);
+          if (/429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(errMsg)) sawRateLimit = true;
+          if (/401|403|API_KEY_INVALID|invalid api key/i.test(errMsg)) sawInvalidKey = true;
           modelErrors.push(`${ttsModel}: ${errMsg.slice(0, 140)}`);
+          if (sawInvalidKey) break;
         }
       }
       if (!chunkRaw) {
-        throw new Error(
-          modelErrors.length > 0
-            ? `All Gemini TTS models failed (${modelErrors.join(' | ')})`
-            : 'All Gemini TTS models failed.',
+        if (sawInvalidKey) {
+          throw Object.assign(
+            new Error('Gemini API key was rejected for audio generation. Verify GEMINI_API_KEY in server Secrets.'),
+            { status: 403 },
+          );
+        }
+        if (sawRateLimit) {
+          throw Object.assign(
+            new Error('Gemini TTS daily quota or rate limit exceeded across available voice models (429). Wait a minute or switch TTS provider in Settings.'),
+            { status: 429 },
+          );
+        }
+        throw Object.assign(
+          new Error(
+            modelErrors.length > 0
+              ? `All Gemini TTS models failed (${modelErrors.join(' | ')})`
+              : 'All Gemini TTS models failed.',
+          ),
+          { status: 503 },
         );
       }
       pcmParts.push(chunks.length === 1 ? chunkRaw : stripWavHeaderToPcm(chunkRaw));
@@ -611,39 +648,83 @@ export async function transcribeAudioBuffer(
     throw Object.assign(new Error(`Unsupported audio mime type: ${cleanMime}`), { status: 415 });
   }
 
-  const ai = createStandardGeminiClient();
+  const ai = createV1BetaGeminiClient();
   if (!ai) {
     throw Object.assign(
       new Error('Voice transcription requires GEMINI_API_KEY in server Secrets (or use browser voice / typing).'),
       { status: 422 },
     );
   }
-  const model = 'gemini-3.5-transcribe';
   const normalizedMime = cleanMime === 'video/webm' ? 'audio/webm' : cleanMime;
-  const response = await ai.models.generateContent({
-    model,
-    contents: [
-      {
-        role: 'user',
-        parts: [
+  const models = buildGeminiTranscribeModelChain();
+  const base64Audio = audioBuffer.toString('base64');
+  let lastErrMsg = '';
+  let sawRateLimit = false;
+  let sawInvalidKey = false;
+  let sawEmptyTranscript = false;
+
+  for (const model of models) {
+    try {
+      const response = await ai.models.generateContent({
+        model,
+        contents: [
           {
-            inlineData: {
-              mimeType: normalizedMime,
-              data: audioBuffer.toString('base64'),
-            },
-          },
-          {
-            text: 'Transcribe the creator voice command verbatim in plain text. Return only the spoken words without extra commentary.',
+            role: 'user',
+            parts: [
+              {
+                inlineData: {
+                  mimeType: normalizedMime,
+                  data: base64Audio,
+                },
+              },
+              {
+                text: 'Transcribe the creator voice command verbatim in plain text. Return only the spoken words without extra commentary.',
+              },
+            ],
           },
         ],
-      },
-    ],
-  });
-  const transcript = (response.text || '').trim();
-  if (!transcript) {
+      });
+      const transcript = (response.text || '').trim();
+      if (transcript) {
+        return { text: transcript, model };
+      }
+      sawEmptyTranscript = true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      lastErrMsg = redactSecrets(msg);
+      if (/401|403|API_KEY_INVALID|invalid api key/i.test(msg)) {
+        sawInvalidKey = true;
+        break;
+      }
+      if (/429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(msg)) {
+        sawRateLimit = true;
+      }
+    }
+  }
+
+  if (sawInvalidKey) {
+    throw Object.assign(
+      new Error('Gemini API key was rejected for audio transcription. Verify GEMINI_API_KEY in server Secrets.'),
+      { status: 403 },
+    );
+  }
+  if (sawEmptyTranscript && !lastErrMsg) {
     throw Object.assign(new Error('Could not detect speech in audio clip. Try speaking closer to your mic.'), { status: 422 });
   }
-  return { text: transcript, model };
+  if (sawRateLimit) {
+    throw Object.assign(
+      new Error('Voice transcription quota or rate limit exceeded (429). Please retry in a moment or type your message.'),
+      { status: 429 },
+    );
+  }
+  throw Object.assign(
+    new Error(
+      sawEmptyTranscript
+        ? 'Could not detect speech in audio clip. Try speaking closer to your mic.'
+        : `Audio transcription failed: ${lastErrMsg.slice(0, 220) || 'service unavailable'}`,
+    ),
+    { status: sawEmptyTranscript ? 422 : 503 },
+  );
 }
 
 export async function transcribeAudioToSrt(params: {
@@ -685,33 +766,37 @@ export async function transcribeAudioToSrt(params: {
     fs.rmSync(srtOutPath, { force: true });
   }
 
-  if (fs.existsSync(params.audioPath) && config.geminiApiKey) {
+  const ai = createV1BetaGeminiClient();
+  if (fs.existsSync(params.audioPath) && ai) {
     try {
       const audioBuf = fs.readFileSync(params.audioPath);
       if (audioBuf.length > 0 && audioBuf.length < 15_000_000) {
         const ext = path.extname(params.audioPath).toLowerCase();
         const mimeType = ext === '.mp3' ? 'audio/mpeg' : ext === '.ogg' ? 'audio/ogg' : 'audio/wav';
-        const ai = new GoogleGenAI({
-          apiKey: config.geminiApiKey,
-          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-        });
-        const res = await ai.models.generateContent({
-          model: config.geminiTranscribeModel || 'gemini-3.5-transcribe',
-          contents: [
-            {
-              role: 'user',
-              parts: [
+        const base64Data = audioBuf.toString('base64');
+        for (const model of buildGeminiTranscribeModelChain()) {
+          try {
+            const res = await ai.models.generateContent({
+              model,
+              contents: [
                 {
-                  text: `Transcribe the spoken narration cleanly in ${params.language || 'English'} as standard SRT subtitles with accurate timestamps.`,
+                  role: 'user',
+                  parts: [
+                    {
+                      text: `Transcribe the spoken narration cleanly in ${params.language || 'English'} as standard SRT subtitles with accurate timestamps.`,
+                    },
+                    { inlineData: { data: base64Data, mimeType } },
+                  ],
                 },
-                { inlineData: { data: audioBuf.toString('base64'), mimeType } },
               ],
-            },
-          ],
-        });
-        const txt = (res.text || '').trim();
-        if (txt.includes('-->')) {
-          return { srt: txt.endsWith('\n') ? txt : `${txt}\n`, engine: 'gemini_transcribe' };
+            });
+            const txt = (res.text || '').trim();
+            if (txt.includes('-->')) {
+              return { srt: txt.endsWith('\n') ? txt : `${txt}\n`, engine: 'gemini_transcribe' };
+            }
+          } catch {
+            // Try next available transcription model
+          }
         }
       }
     } catch {
@@ -1037,6 +1122,38 @@ export function buildSrtSubtitles(params: {
     .concat('\n');
 }
 
+export function srtToWebVtt(srtContent: string): string {
+  const normalized = String(srtContent || '')
+    .replace(/\r\n/g, '\n')
+    .trim();
+  if (!normalized) return 'WEBVTT\n\n';
+  const blocks = normalized
+    .split(/\n{2,}/)
+    .map((block) => block.trim())
+    .filter(Boolean)
+    .map((block) => {
+      const lines = block.split('\n');
+      if (/^\d+$/.test(lines[0]?.trim() || '') && lines.length >= 2) {
+        lines.shift();
+      }
+      if (lines[0] && lines[0].includes('-->')) {
+        lines[0] = lines[0].replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
+      }
+      return lines.join('\n');
+    });
+  return `WEBVTT\n\n${blocks.join('\n\n')}\n`;
+}
+
+export function buildWebVttSubtitles(params: {
+  duration: number;
+  title?: string;
+  hook?: string;
+  scriptText?: string;
+  suggestedScenes?: SuggestedRenderScene[];
+}): string {
+  return srtToWebVtt(buildSrtSubtitles(params));
+}
+
 export function buildStoryboardAss(params: {
   duration: number;
   title?: string;
@@ -1268,7 +1385,6 @@ export async function runPersistentRenderJob(
 
   let narrationPath: string | null = null;
   let audioDuration: number | null = null;
-  let exactSceneTimedSegments: SceneTimingSegment[] | null = null;
   const requestedTts = (params.ttsProvider || config.ttsProvider || 'none').toLowerCase();
   const activeTtsProvider =
     params.includeNarration && requestedTts === 'none' && config.geminiApiKey ? 'gemini' : requestedTts;
@@ -1294,56 +1410,18 @@ export async function runPersistentRenderJob(
           scriptText: params.scriptText,
           suggestedScenes: params.suggestedScenes,
         });
+        const leadSeg = prelimSegments[0];
+        const unifiedStyleTone = resolveTtsStyleTone(leadSeg?.emotion, leadSeg?.voiceStyle, params.tone);
 
-        // When using Gemini TTS across multiple scenes with expressive moods/styles, synthesize each scene
-        // with its matching vocal style and lock caption/scene start & end times to the actual spoken WAV chunk duration!
-        if (activeTtsProvider === 'gemini' && prelimSegments.length >= 2 && prelimSegments.length <= 24) {
-          fs.mkdirSync(sceneWorkDir, { recursive: true });
-          const pcmParts: Buffer[] = [];
-          const syncedSegments: SceneTimingSegment[] = [];
-          let cumulativeSec = 0;
-
-          for (let si = 0; si < prelimSegments.length; si++) {
-            const seg = prelimSegments[si];
-            const chunkPath = path.join(sceneWorkDir, `tts-seg-${String(si).padStart(2, '0')}.wav`);
-            const chunkStyle = resolveTtsStyleTone(seg.emotion, seg.voiceStyle, params.tone);
-            await generateOptionalNarration(seg.main || spokenText, chunkPath, 'gemini', {
-              voiceName: params.ttsVoice,
-              styleTone: chunkStyle,
-            });
-            const chunkBuf = fs.readFileSync(chunkPath);
-            const pcm = stripWavHeaderToPcm(chunkBuf);
-            const probedChunkSec = await probeMediaDuration(chunkPath);
-            const exactChunkSec =
-              probedChunkSec && probedChunkSec > 0
-                ? probedChunkSec
-                : Math.max(0.4, pcm.length / (24000 * 2));
-            fs.rmSync(chunkPath, { force: true });
-
-            pcmParts.push(pcm);
-            const start = Math.round(cumulativeSec * 100) / 100;
-            cumulativeSec += exactChunkSec;
-            const end = Math.round(cumulativeSec * 100) / 100;
-            syncedSegments.push({
-              ...seg,
-              start,
-              end,
-            });
-          }
-
-          const masterWav = ensureValidWavBuffer(Buffer.concat(pcmParts), 24000, 1, 16);
-          fs.writeFileSync(candidateAudioPath, masterWav);
-          narrationPath = candidateAudioPath;
-          audioDuration = (await probeMediaDuration(candidateAudioPath)) || Math.round(cumulativeSec * 10) / 10;
-          exactSceneTimedSegments = syncedSegments;
-        } else {
-          await generateOptionalNarration(spokenText, candidateAudioPath, activeTtsProvider, {
-            voiceName: params.ttsVoice,
-            styleTone: resolveTtsStyleTone(undefined, undefined, params.tone),
-          });
-          narrationPath = candidateAudioPath;
-          audioDuration = await probeMediaDuration(candidateAudioPath);
-        }
+        // Synthesize full voiceover in a single batched pass (chunked only above 1900 chars) so each
+        // render uses 1 TTS quota call instead of 6-24 separate per-scene API calls, then lock all
+        // scene visuals & SRT/ASS captions directly to the probed spoken audio duration.
+        await generateOptionalNarration(spokenText, candidateAudioPath, activeTtsProvider, {
+          voiceName: params.ttsVoice,
+          styleTone: unifiedStyleTone,
+        });
+        narrationPath = candidateAudioPath;
+        audioDuration = await probeMediaDuration(candidateAudioPath);
 
         appendJobLog(
           `Voiceover ready (${audioDuration ? `${audioDuration}s` : 'duration probed'}) via ${activeTtsProvider}.`,
@@ -1353,7 +1431,6 @@ export async function runPersistentRenderJob(
         const errMsg = redactSecrets(ttsErr);
         narrationPath = null;
         audioDuration = null;
-        exactSceneTimedSegments = null;
         appendJobLog(`Voiceover unavailable (${activeTtsProvider}): ${errMsg}. Continuing render with synced visuals & burned captions.`, 20);
         if (db.open) {
           addOwnerLog(db, params.ownerUid, 'media', `Voiceover fallback for content #${params.contentId} (${activeTtsProvider}): ${errMsg.slice(0, 220)}`, params.channelId, 'WARN');
@@ -1373,16 +1450,13 @@ export async function runPersistentRenderJob(
     ? Math.min(duration, audioDuration)
     : duration;
 
-  const segments =
-    exactSceneTimedSegments && exactSceneTimedSegments.length > 0
-      ? exactSceneTimedSegments
-      : extractCaptionSegments({
-          duration: captionSyncDuration,
-          title: params.title,
-          hook: params.hook,
-          scriptText: params.scriptText,
-          suggestedScenes: params.suggestedScenes,
-        });
+  const segments = extractCaptionSegments({
+    duration: captionSyncDuration,
+    title: params.title,
+    hook: params.hook,
+    scriptText: params.scriptText,
+    suggestedScenes: params.suggestedScenes,
+  });
 
   // Ensure last scene visual visually fills through the end of the video
   const visualSegments = segments.map((s, idx) =>
@@ -1456,7 +1530,14 @@ export async function runPersistentRenderJob(
     );
   }
 
-  const safeAssFilterPath = assPath.replace(/\\/g, '/').replace(/:/g, '\\:');
+  const safeAssFilterPath = assPath.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
+  const bundledFontsDir = resolveBundledFontsDir();
+  const safeFontsDir = bundledFontsDir
+    ? bundledFontsDir.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'")
+    : '';
+  const assFilterClause = safeFontsDir
+    ? `ass=${safeAssFilterPath}:fontsdir=${safeFontsDir},`
+    : `ass=${safeAssFilterPath},`;
   const renderMode: 'user_footage' | 'ai_synthesized' = resolvedInput ? 'user_footage' : 'ai_synthesized';
 
   const runSinglePassFfmpeg = (
@@ -1465,7 +1546,7 @@ export async function runPersistentRenderJob(
     progressRange: [number, number] = [35, 99],
   ): Promise<void> =>
     new Promise((resolve, reject) => {
-      const subtitleFilter = burnSubtitles ? `ass=${safeAssFilterPath},` : '';
+      const subtitleFilter = burnSubtitles ? assFilterClause : '';
       const progressDrawbox = `drawbox=x=0:y=${outHeight - 16}:w=iw*(t/${duration}):h=16:color=${motionPreset.accentHex}@0.95:t=fill`;
 
       let args: string[];
@@ -1483,11 +1564,11 @@ export async function runPersistentRenderJob(
             `[0:v]scale=${outWidth}:${outHeight}:force_original_aspect_ratio=increase:flags=bilinear,crop=${outWidth}:${outHeight},fps=24,eq=brightness=-0.06:contrast=1.06[basev]`,
           );
         } else {
-          const minSegDur = sceneVisuals.reduce((min, sv, idx) => {
+          const rawSegDurs = sceneVisuals.map((sv, idx) => {
             const isLast = idx === sceneVisuals.length - 1;
-            const d = Math.max(0.6, (isLast ? duration : sv.end) - sv.start);
-            return Math.min(min, d);
-          }, duration);
+            return Math.max(0.6, (isLast ? duration : sv.end) - sv.start);
+          });
+          const minSegDur = rawSegDurs.reduce((min, d) => Math.min(min, d), duration);
           const fadeDur =
             sceneVisuals.length > 1 && minSegDur >= 1.25
               ? Math.min(0.35, Math.floor(minSegDur * 0.25 * 20) / 20)
@@ -1495,7 +1576,7 @@ export async function runPersistentRenderJob(
 
           sceneVisuals.forEach((sv, idx) => {
             const isLast = idx === sceneVisuals.length - 1;
-            const rawSegDur = Math.max(0.6, (isLast ? duration : sv.end) - sv.start);
+            const rawSegDur = rawSegDurs[idx];
             const inputDur = !isLast && fadeDur > 0 ? rawSegDur + fadeDur : rawSegDur;
             if (sv.framePaths && sv.framePaths.length > 1) {
               const concatPath = path.join(sceneWorkDir, `scene-${String(idx).padStart(2, '0')}-anim.txt`);
@@ -1523,9 +1604,11 @@ export async function runPersistentRenderJob(
             filterParts.push('[v0]null[basev]');
           } else if (fadeDur >= 0.15) {
             let prevNode = '[v0]';
+            let cumulativeOffset = 0;
             for (let i = 0; i < sceneVisuals.length - 1; i++) {
               const transition = motionPreset.transitions[i % motionPreset.transitions.length] || 'fade';
-              const offset = Math.max(0.1, sceneVisuals[i + 1].start).toFixed(3);
+              cumulativeOffset += rawSegDurs[i];
+              const offset = Math.max(0.1, cumulativeOffset).toFixed(3);
               const isLastPair = i === sceneVisuals.length - 2;
               const outNode = isLastPair ? '[basev]' : `[xf${i}]`;
               filterParts.push(
@@ -1766,7 +1849,7 @@ export async function runPersistentRenderJob(
           '-t',
           segDur.toFixed(3),
           '-vf',
-          `trim=duration=${segDur.toFixed(3)},setpts=PTS-STARTPTS,scale=${outWidth}:${outHeight},fps=24,format=yuv420p,setsar=1`,
+          `trim=duration=${segDur.toFixed(3)},setpts=PTS-STARTPTS,scale=${outWidth}:${outHeight},fps=24,format=yuv420p,setsar=1,settb=1/24`,
         );
       } else {
         segArgs.push(
@@ -1809,7 +1892,7 @@ export async function runPersistentRenderJob(
       `${segPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join('\n')}\n`,
       'utf8',
     );
-    const subtitleFilter = burnSubtitles ? `ass=${safeAssFilterPath},` : '';
+    const subtitleFilter = burnSubtitles ? assFilterClause : '';
     const progressDrawbox = `drawbox=x=0:y=${outHeight - 16}:w=iw*(t/${duration}):h=16:color=${motionPreset.accentHex}@0.95:t=fill`;
     const filterComplexParts: string[] = [`[0:v]${subtitleFilter}${progressDrawbox}[vout]`];
     const finalArgs: string[] = ['-y', '-nostats', '-progress', 'pipe:1', '-f', 'concat', '-safe', '0', '-i', allConcatTxt];

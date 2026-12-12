@@ -246,6 +246,267 @@ function getFriendlyItemStatus(item) {
   return 'Script ready for video';
 }
 
+function formatVideoTime(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${m}:${String(rem).padStart(2, '0')}`;
+}
+
+function buildFallbackPreviewSegments(item) {
+  const duration = Math.max(10, Number(item?.duration_seconds) || 35);
+  const scenes = Array.isArray(item?.suggested_scenes) ? item.suggested_scenes : [];
+  const topicClean = String(item?.topic || item?.title || 'Key Insight')
+    .replace(/&#8217;|&#x2019;|&rsquo;/gi, "'")
+    .replace(/&amp;/gi, '&')
+    .replace(/\s*\((?:educational explainer|news breakdown|top tips|listicle|storytelling|product & tool spotlight)\)\s*$/i, '')
+    .trim();
+
+  if (scenes.length > 0) {
+    const step = duration / scenes.length;
+    return scenes.map((sc, idx) => {
+      const text = String(sc.narration_line || sc.visual_cue || item?.hook || item?.title || topicClean).trim();
+      const keyTerm = String(sc.key_term || sc.visual_motif || topicClean).trim();
+      const explanation = String(sc.term_explanation || text).trim();
+      const example = String(
+        sc.relevant_example ||
+          sc.visual_cue ||
+          `Real-world takeaway: apply ${keyTerm.slice(0, 48)} directly for stronger results.`,
+      ).trim();
+      return {
+        index: idx,
+        start: idx * step,
+        end: (idx + 1) * step,
+        text,
+        header_badge: sc.relevant_example ? 'KEY TERM & EXAMPLE' : 'CONCEPT BREAKDOWN',
+        key_term: keyTerm,
+        term_explanation: explanation,
+        relevant_example: example,
+        emotion: sc.emotion || 'confident',
+        action: sc.action || 'explaining',
+      };
+    });
+  }
+
+  const lines = String(item?.script || item?.hook || item?.title || 'Automated video breakdown.')
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const safeLines = lines.length > 0 ? lines : [topicClean || 'Automated video breakdown.'];
+  const step = duration / safeLines.length;
+  return safeLines.map((line, idx) => {
+    const rest = safeLines[(idx + 1) % safeLines.length];
+    return {
+      index: idx,
+      start: idx * step,
+      end: (idx + 1) * step,
+      text: line,
+      header_badge: 'TERM & EXAMPLE',
+      key_term: topicClean || item?.title || 'Key Insight',
+      term_explanation: line,
+      relevant_example:
+        safeLines.length > 1 && rest !== line
+          ? rest
+          : `Real-world takeaway: apply this ${topicClean.slice(0, 48)} step directly to see faster results.`,
+      emotion: 'confident',
+      action: 'explaining',
+    };
+  });
+}
+
+function buildClientVttFromSegments(segments) {
+  const fmt = (sec) => {
+    const s = Math.max(0, Number(sec) || 0);
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const secPart = Math.floor(s % 60);
+    const ms = Math.floor((s - Math.floor(s)) * 1000);
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(secPart).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
+  };
+  const blocks = (segments || []).map((seg) => `${fmt(seg.start)} --> ${fmt(seg.end)}\n${seg.text || ''}`);
+  return `WEBVTT\n\n${blocks.join('\n\n')}\n`;
+}
+
+function StudioVideoPlayer({ item, src }) {
+  const fallbackSegments = useMemo(() => buildFallbackPreviewSegments(item), [item]);
+  const [segments, setSegments] = useState(fallbackSegments);
+  const [vttBlobUrl, setVttBlobUrl] = useState('');
+  const [currentTime, setCurrentTime] = useState(0);
+  const [pinnedIdx, setPinnedIdx] = useState(null);
+  const [showNativeTrack, setShowNativeTrack] = useState(
+    String(item?.subtitle_style || '').trim().toLowerCase() === 'none',
+  );
+  const videoRef = useRef(null);
+  const isLandscape = item?.aspect_ratio === '16:9' || item?.content_format === 'long_video';
+
+  useEffect(() => {
+    setSegments(fallbackSegments);
+    setPinnedIdx(null);
+    setCurrentTime(0);
+  }, [fallbackSegments, item?.id]);
+
+  useEffect(() => {
+    let active = true;
+    let localUrl = '';
+    const assignVttUrl = (vttText) => {
+      if (!active || !vttText) return;
+      if (localUrl) URL.revokeObjectURL(localUrl);
+      localUrl = URL.createObjectURL(new Blob([vttText], { type: 'text/vtt' }));
+      setVttBlobUrl(localUrl);
+    };
+
+    assignVttUrl(buildClientVttFromSegments(fallbackSegments));
+
+    if (item?.channel_id && item?.id) {
+      api(`/exports/${item.channel_id}/${item.id}/subtitles?format=json`)
+        .then((data) => {
+          if (!active || !data) return;
+          if (Array.isArray(data.segments) && data.segments.length > 0) {
+            setSegments(data.segments);
+          }
+          if (typeof data.vtt === 'string' && data.vtt.trim()) {
+            assignVttUrl(data.vtt);
+          }
+        })
+        .catch(() => {
+          // keep client fallback captions & teaching card
+        });
+    }
+
+    return () => {
+      active = false;
+      if (localUrl) URL.revokeObjectURL(localUrl);
+    };
+  }, [item?.id, item?.channel_id, fallbackSegments]);
+
+  useEffect(() => {
+    const vid = videoRef.current;
+    if (!vid || !vid.textTracks || vid.textTracks.length === 0) return;
+    try {
+      vid.textTracks[0].mode = showNativeTrack ? 'showing' : 'hidden';
+    } catch {
+      // ignore browser track mode restrictions
+    }
+  }, [showNativeTrack, vttBlobUrl]);
+
+  const syncedIdx = useMemo(() => {
+    if (!segments.length) return 0;
+    const found = segments.findIndex((s) => currentTime >= Number(s.start || 0) && currentTime <= Number(s.end || 0));
+    return found >= 0 ? found : 0;
+  }, [segments, currentTime]);
+
+  const activeIdx = pinnedIdx !== null && pinnedIdx < segments.length ? pinnedIdx : syncedIdx;
+  const activeSeg = segments[activeIdx] || segments[0] || {
+    index: 0,
+    start: 0,
+    end: Number(item?.duration_seconds) || 35,
+    text: item?.script || item?.hook || item?.title || 'Generated script caption',
+    header_badge: 'KEY TERM & EXAMPLE',
+    key_term: item?.title || item?.topic || 'Key Insight',
+    term_explanation: item?.hook || item?.script || item?.title || '',
+    relevant_example: item?.topic || item?.title || '',
+    emotion: 'confident',
+    action: 'explaining',
+  };
+
+  return (
+    <div className="video-preview-wrap">
+      <div className={`studio-player-shell${isLandscape ? ' landscape-layout' : ''}`}>
+        <div className="studio-player-stage">
+          <video
+            ref={videoRef}
+            className={`video-preview${isLandscape ? ' landscape' : ''}`}
+            controls
+            src={src}
+            onTimeUpdate={(e) => {
+              setCurrentTime(e.currentTarget.currentTime || 0);
+              if (pinnedIdx !== null) setPinnedIdx(null);
+            }}
+          >
+            {vttBlobUrl && (
+              <track kind="captions" label="Script Captions" srcLang="en" src={vttBlobUrl} default={showNativeTrack} />
+            )}
+          </video>
+
+          <div className="studio-caption-bar" aria-live="polite">
+            <div className="studio-caption-head">
+              <span>
+                Script Captions · {formatVideoTime(currentTime)}
+              </span>
+              <button
+                type="button"
+                className="studio-scene-pill"
+                style={{ padding: '2px 7px', fontSize: 10 }}
+                onClick={() => setShowNativeTrack((v) => !v)}
+              >
+                {showNativeTrack ? 'In-Video CC: ON' : 'In-Video CC: OFF'}
+              </button>
+            </div>
+            <div className="studio-caption-text">{activeSeg.text || item?.hook || item?.title}</div>
+          </div>
+        </div>
+
+        <div className="studio-reference-card">
+          <div className="studio-reference-header">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span className="studio-reference-dot" />
+              <span>
+                {activeSeg.header_badge || 'KEY TERM & EXAMPLE'} · SCENE {String(activeIdx + 1).padStart(2, '0')} /{' '}
+                {String(Math.max(1, segments.length)).padStart(2, '0')}
+              </span>
+            </div>
+            <span className="studio-reference-pulse" />
+          </div>
+
+          <div className="studio-reference-body">
+            <div className="studio-reference-term">{activeSeg.key_term}</div>
+            {activeSeg.term_explanation && <div className="studio-reference-explain">{activeSeg.term_explanation}</div>}
+
+            <div className="studio-relevant-example-box">
+              <div className="studio-relevant-example-label">RELEVANT EXAMPLE</div>
+              <div className="studio-relevant-example-text">{activeSeg.relevant_example}</div>
+            </div>
+
+            <div className="studio-reference-presenter">
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                <span className="studio-reference-dot" />
+                Presenter · {String(activeSeg.emotion || 'confident').replace(/\b\w/g, (c) => c.toUpperCase())} ·{' '}
+                {String(activeSeg.action || 'explaining')
+                  .replace(/_/g, ' ')
+                  .replace(/\b\w/g, (c) => c.toUpperCase())}
+              </span>
+              <span>
+                {formatVideoTime(activeSeg.start)}–{formatVideoTime(activeSeg.end)}
+              </span>
+            </div>
+
+            {segments.length > 1 && (
+              <div className="studio-scene-pills">
+                {segments.map((s, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    className={`studio-scene-pill${idx === activeIdx ? ' active' : ''}`}
+                    onClick={() => {
+                      setPinnedIdx(idx);
+                      if (videoRef.current && Number.isFinite(Number(s.start))) {
+                        videoRef.current.currentTime = Number(s.start) + 0.05;
+                        setCurrentTime(Number(s.start) + 0.05);
+                      }
+                    }}
+                  >
+                    Scene {idx + 1}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 class ErrorBoundary extends React.Component {
   constructor(props) {
     super(props);
@@ -2065,15 +2326,7 @@ function CampaignBoardPage({
                           )}
                         </div>
                       </div>
-                      {previewUrls[it.id] && (
-                        <div className="video-preview-wrap">
-                          <video
-                            className={`video-preview${it.aspect_ratio === '16:9' || it.content_format === 'long_video' ? ' landscape' : ''}`}
-                            controls
-                            src={previewUrls[it.id]}
-                          />
-                        </div>
-                      )}
+                      {previewUrls[it.id] && <StudioVideoPlayer item={it} src={previewUrls[it.id]} />}
                     </div>
                   ))}
                 </div>
@@ -5901,10 +6154,26 @@ function ReviewAndUploadSection({
                                     </span>
                                   </div>
                                   {(sc.key_term || sc.term_explanation || sc.relevant_example) && (
-                                    <div className="meta-line" style={{ marginTop: 3 }}>
-                                      {sc.key_term ? <strong>Term: {sc.key_term}</strong> : null}
-                                      {sc.term_explanation ? ` — ${sc.term_explanation}` : ''}
-                                      {sc.relevant_example ? ` · Example: ${sc.relevant_example}` : ''}
+                                    <div className="studio-reference-card compact" style={{ marginTop: 8 }}>
+                                      <div className="studio-reference-header">
+                                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                                          <span className="studio-reference-dot" />
+                                          KEY TERM &amp; EXAMPLE · SCENE {String(idx + 1).padStart(2, '0')}
+                                        </span>
+                                        <span className="studio-reference-pulse" />
+                                      </div>
+                                      <div className="studio-reference-body">
+                                        {sc.key_term && <div className="studio-reference-term">{sc.key_term}</div>}
+                                        {sc.term_explanation && (
+                                          <div className="studio-reference-explain">{sc.term_explanation}</div>
+                                        )}
+                                        {sc.relevant_example && (
+                                          <div className="studio-relevant-example-box">
+                                            <div className="studio-relevant-example-label">RELEVANT EXAMPLE</div>
+                                            <div className="studio-relevant-example-text">{sc.relevant_example}</div>
+                                          </div>
+                                        )}
+                                      </div>
                                     </div>
                                   )}
                                   {sc.visual_cue && sc.narration_line && (
@@ -6198,15 +6467,7 @@ function ReviewAndUploadSection({
                   </div>
                 )}
 
-                {previewUrls[d.id] && (
-                  <div className="video-preview-wrap">
-                    <video
-                      className={`video-preview ${d.aspect_ratio === '16:9' || d.content_format === 'long_video' ? 'landscape' : ''}`}
-                      controls
-                      src={previewUrls[d.id]}
-                    />
-                  </div>
-                )}
+                {previewUrls[d.id] && <StudioVideoPlayer item={d} src={previewUrls[d.id]} />}
               </article>
             ))}
           </div>
@@ -7211,7 +7472,12 @@ function VoiceoverCheckerWidget({ defaultVoice = 'Kore', defaultEffect = 'studio
   );
 }
 
-function CharacterStagePreview({ design = DEFAULT_CHARACTER_DESIGN, sampleLine = '' }) {
+function CharacterStagePreview({
+  design = DEFAULT_CHARACTER_DESIGN,
+  sampleLine = '',
+  sampleTerm = '',
+  sampleExample = '',
+}) {
   const [animating, setAnimating] = useState(true);
   const [poseIndex, setPoseIndex] = useState(1);
 
@@ -7227,7 +7493,11 @@ function CharacterStagePreview({ design = DEFAULT_CHARACTER_DESIGN, sampleLine =
   const bobY = poseIndex === 1 ? -8 : poseIndex === 2 ? -4 : poseIndex === 3 ? -2 : 0;
   const headTilt = poseIndex === 1 ? -1.8 : poseIndex === 2 ? 1.5 : 0;
   const isBlinking = poseIndex === 3;
-  const displayHeadline = (sampleLine || 'Today we break down 3 simple steps any creator can start using right away.').slice(0, 96);
+  const displayHeadline = (sampleLine || 'Today we break down 3 simple steps any creator can start using right away.').slice(0, 115);
+  const displayTerm = (sampleTerm || 'Real-World AI Breakdown').slice(0, 48);
+  const displayExample = (
+    sampleExample || 'Real-world takeaway: pair short spoken hooks with an animated stage example so viewers stay until the end.'
+  ).slice(0, 145);
 
   return (
     <div className="character-preview-shell">
@@ -7246,53 +7516,106 @@ function CharacterStagePreview({ design = DEFAULT_CHARACTER_DESIGN, sampleLine =
 
           <rect width="1080" height="1920" fill="url(#charStudioBg)" />
           <rect width="1080" height="1920" fill="url(#charStageGlow)" />
+          <g stroke="#ffffff" strokeOpacity="0.045" strokeWidth="1">
+            <line x1="180" y1="0" x2="180" y2="1920" />
+            <line x1="540" y1="0" x2="540" y2="1920" />
+            <line x1="900" y1="0" x2="900" y2="1920" />
+            <line x1="0" y1="480" x2="1080" y2="480" />
+            <line x1="0" y1="960" x2="1080" y2="960" />
+            <line x1="0" y1="1440" x2="1080" y2="1440" />
+          </g>
 
-          {/* Upper-Stage Explainer Detail Board */}
+          {/* Upper-Stage Term & Relevant Example Board */}
           <rect
-            x="76"
-            y="232"
-            width="928"
-            height="480"
+            x="72"
+            y="148"
+            width="936"
+            height="692"
             rx="28"
             fill="#090d16"
-            fillOpacity="0.88"
+            fillOpacity="0.90"
             stroke={d.accentColor || '#38bdf8'}
-            strokeOpacity="0.55"
-            strokeWidth="3"
+            strokeOpacity="0.52"
+            strokeWidth="2.5"
           />
-          <rect x="76" y="232" width="928" height="72" rx="28" fill={d.accentColor || '#38bdf8'} fillOpacity="0.14" />
+          <rect x="72" y="148" width="936" height="72" rx="28" fill={d.accentColor || '#38bdf8'} fillOpacity="0.14" />
+          <line x1="72" y1="220" x2="1008" y2="220" stroke={d.accentColor || '#38bdf8'} strokeOpacity="0.30" strokeWidth="1.5" />
+          <circle cx="114" cy="184" r="7" fill={d.accentColor || '#38bdf8'} />
           <text
-            x="128"
-            y="278"
+            x="134"
+            y="193"
             fill={d.accentColor || '#38bdf8'}
-            fontFamily="Noto Sans, sans-serif"
-            fontSize="26"
+            fontFamily="Noto Sans, DejaVu Sans, sans-serif"
+            fontSize="24"
             fontWeight="700"
-            letterSpacing="2"
+            letterSpacing="1.6"
           >
-            EXPLAINER 01 / 04
+            KEY TERM &amp; EXAMPLE · SCENE 01 / 04
           </text>
           <rect
-            x="800"
-            y="262"
-            width={110 + poseIndex * 22}
+            x="816"
+            y="179"
+            width={96 + poseIndex * 24}
             height="10"
             rx="5"
             fill={d.accentColor || '#38bdf8'}
             fillOpacity="0.72"
           />
-          <foreignObject x="122" y="340" width="836" height="330">
+          <foreignObject x="116" y="242" width="848" height="320">
+            <div
+              xmlns="http://www.w3.org/1999/xhtml"
+              style={{
+                display: 'grid',
+                gap: '14px',
+                fontFamily: 'Plus Jakarta Sans, DM Sans, sans-serif',
+              }}
+            >
+              <div style={{ color: '#ffffff', fontSize: '42px', fontWeight: 800, lineHeight: 1.2 }}>
+                {displayTerm}
+              </div>
+              <div style={{ color: '#cbd5e1', fontSize: '32px', fontWeight: 500, lineHeight: 1.35 }}>
+                {displayHeadline}
+              </div>
+            </div>
+          </foreignObject>
+
+          {/* Highlighted Relevant Example Card */}
+          <rect
+            x="108"
+            y="588"
+            width="864"
+            height="218"
+            rx="18"
+            fill={d.accentColor || '#38bdf8'}
+            fillOpacity="0.10"
+            stroke={d.accentColor || '#38bdf8'}
+            strokeOpacity="0.32"
+            strokeWidth="1.5"
+          />
+          <rect x="108" y="588" width="10" height="218" rx="5" fill={d.accentColor || '#38bdf8'} />
+          <text
+            x="142"
+            y="630"
+            fill={d.accentColor || '#38bdf8'}
+            fontFamily="Noto Sans, DejaVu Sans, sans-serif"
+            fontSize="22"
+            fontWeight="700"
+            letterSpacing="1.5"
+          >
+            RELEVANT EXAMPLE
+          </text>
+          <foreignObject x="142" y="646" width="800" height="145">
             <div
               xmlns="http://www.w3.org/1999/xhtml"
               style={{
                 color: '#f8fafc',
                 fontFamily: 'Plus Jakarta Sans, DM Sans, sans-serif',
-                fontSize: '42px',
-                fontWeight: 700,
+                fontSize: '29px',
+                fontWeight: 600,
                 lineHeight: 1.32,
               }}
             >
-              {displayHeadline}
+              {displayExample}
             </div>
           </foreignObject>
 
@@ -7470,22 +7793,41 @@ function CharacterStagePreview({ design = DEFAULT_CHARACTER_DESIGN, sampleLine =
 
           {/* Bottom Presenter Label */}
           <rect
-            x="240"
+            x="140"
             y="1456"
-            width="600"
-            height="58"
-            rx="14"
+            width="800"
+            height="52"
+            rx="12"
             fill="#090d16"
             fillOpacity="0.88"
             stroke={d.accentColor || '#38bdf8'}
             strokeOpacity="0.45"
-            strokeWidth="2"
+            strokeWidth="1.5"
           />
-          <circle cx="282" cy="1485" r="8" fill={d.accentColor || '#38bdf8'} />
-          <text x="308" y="1494" fill="#e2e8f0" fontFamily="Noto Sans, sans-serif" fontSize="26" fontWeight="600">
-            {(d.characterName || 'Alex').slice(0, 20)}
-            {d.roleTitle ? ` · ${d.roleTitle.slice(0, 22)}` : ''}
+          <circle cx="174" cy="1482" r="7" fill={d.accentColor || '#38bdf8'} />
+          <text x="196" y="1490" fill="#e2e8f0" fontFamily="Noto Sans, DejaVu Sans, sans-serif" fontSize="22" fontWeight="600">
+            {(d.characterName || 'Alex').slice(0, 18)}
+            {d.roleTitle ? ` · ${d.roleTitle.slice(0, 20)}` : ''} · Confident · Explaining
           </text>
+
+          {/* Live Script Captions Preview */}
+          <foreignObject x="110" y="1600" width="860" height="150">
+            <div
+              xmlns="http://www.w3.org/1999/xhtml"
+              style={{
+                textAlign: 'center',
+                fontFamily: 'Plus Jakarta Sans, DM Sans, sans-serif',
+                fontSize: '42px',
+                fontWeight: 800,
+                lineHeight: 1.25,
+                color: '#ffffff',
+                textShadow: '0 4px 12px rgba(0, 0, 0, 0.9)',
+              }}
+            >
+              <span style={{ color: '#fbbf24' }}>{displayHeadline.split(' ').slice(0, 5).join(' ')}</span>{' '}
+              {displayHeadline.split(' ').slice(5, 11).join(' ')}
+            </div>
+          </foreignObject>
         </svg>
       </div>
 
@@ -7535,6 +7877,10 @@ function AiTrainingAndCharactersPage({ trainingData, settings, channels, act, bu
   const [trainingOllamaBusy, setTrainingOllamaBusy] = useState(false);
   const [sampleHeadline, setSampleHeadline] = useState(
     'No messy stock pictures: when explaining concepts, your animated character takes the stage.',
+  );
+  const [sampleTerm, setSampleTerm] = useState('Real-World AI Breakdown');
+  const [sampleExample, setSampleExample] = useState(
+    'Real-world takeaway: pair short spoken hooks with a clear on-stage example so viewers stay until the end.',
   );
 
   function loadProfileIntoEditor(profile) {
@@ -7857,15 +8203,38 @@ function AiTrainingAndCharactersPage({ trainingData, settings, channels, act, bu
           </div>
 
           <div style={{ marginTop: 14 }}>
-            <CharacterStagePreview design={characterDesign} sampleLine={sampleHeadline} />
+            <CharacterStagePreview
+              design={characterDesign}
+              sampleLine={sampleHeadline}
+              sampleTerm={sampleTerm}
+              sampleExample={sampleExample}
+            />
           </div>
 
-          <label style={{ marginTop: 12 }}>
-            Preview explainer board text
+          <div className="form-grid" style={{ marginTop: 12 }}>
+            <label>
+              Key term heading
+              <input
+                value={sampleTerm}
+                onChange={(e) => setSampleTerm(e.target.value)}
+                placeholder="e.g. Real-World AI Breakdown"
+              />
+            </label>
+            <label>
+              Preview script / caption line
+              <input
+                value={sampleHeadline}
+                onChange={(e) => setSampleHeadline(e.target.value)}
+                placeholder="Test how script & captions appear…"
+              />
+            </label>
+          </div>
+          <label style={{ marginTop: 8 }}>
+            Preview RELEVANT EXAMPLE card text
             <input
-              value={sampleHeadline}
-              onChange={(e) => setSampleHeadline(e.target.value)}
-              placeholder="Test how details appear on the character board…"
+              value={sampleExample}
+              onChange={(e) => setSampleExample(e.target.value)}
+              placeholder="Test how the highlighted Relevant Example box renders…"
             />
           </label>
 

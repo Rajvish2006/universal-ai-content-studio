@@ -103,6 +103,9 @@ export interface AvailableModelInfo {
 
 export const FREE_TIER_GEMINI_FALLBACK_MODELS = [
   'gemini-4-hydrogen',
+  'gemini-3.5-flash-lite',
+  'gemini-3.5-flash',
+  'gemini-3.6-flash',
   'gemini-3.1-flash-lite',
 ] as const;
 
@@ -1250,6 +1253,14 @@ export class OllamaProvider implements LLMProvider {
       }
       const content = endpoint === '/api/chat' ? jsonBody.message?.content || jsonBody.response || '' : jsonBody.response || '';
       return { ok: true, status: res.status, errorDetail: '', text: String(content) };
+    } catch (err) {
+      if (err instanceof ProviderError) throw err;
+      if (options?.signal?.aborted || (err as { name?: string })?.name === 'AbortError') {
+        if (options?.signal?.aborted) {
+          throw Object.assign(new Error('Generation stopped by user.'), { name: 'AbortError', status: 499 });
+        }
+      }
+      throw formatOllamaNetworkError(err, baseUrl);
     } finally {
       clearTimeout(timer);
       if (options?.signal) {

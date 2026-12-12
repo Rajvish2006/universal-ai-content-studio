@@ -152,7 +152,7 @@ export const config = {
   workerLeaseSeconds: Math.min(900, Math.max(30, Number(process.env.WORKER_LEASE_SECONDS || 120) || 120)),
   whisperCmd: (process.env.WHISPER_CMD || '').trim(),
   whisperModel: (process.env.WHISPER_MODEL || 'base').trim(),
-  geminiTranscribeModel: (process.env.GEMINI_TRANSCRIBE_MODEL || 'gemini-2.5-flash').trim(),
+  geminiTranscribeModel: (process.env.GEMINI_TRANSCRIBE_MODEL || 'gemini-3.5-transcribe').trim(),
 };
 
 export function getAllowedCorsOrigins(): string[] {
