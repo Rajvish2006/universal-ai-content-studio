@@ -22,7 +22,9 @@ import {
   isAdminUser,
   requireAdminMiddleware,
   requireTenantRoleMiddleware,
+  signMediaAccessToken,
   signStudioSessionToken,
+  verifyMediaAccessToken,
   verifyPassword,
   verifySecretTextEqual,
   type AuthedRequest,
@@ -2715,81 +2717,92 @@ export function createStudioApp(
   });
 
   app.get('/api/content/:content_id/scenes/:scene_index/preview', requireAuth, (req: AuthedRequest, res) => {
-    const uid = req.authUser!.uid;
-    const contentId = Number(req.params.content_id);
-    const sceneIdx = Number(req.params.scene_index);
-    if (!Number.isInteger(sceneIdx) || sceneIdx < 0) {
-      return res.status(400).json({ detail: 'Invalid scene index' });
-    }
-    const project = db
-      .prepare('SELECT id, channel_id, topic, title, aspect_ratio, content_format, scenes_json, production_brief_json FROM content_projects WHERE id = ? AND owner_uid = ?')
-      .get(contentId, uid) as
-      | {
-          id: number;
-          channel_id: number;
-          topic: string;
-          title: string;
-          aspect_ratio: string;
-          content_format: string;
-          scenes_json: string;
-          production_brief_json: string;
+    try {
+      const uid = req.authUser!.uid;
+      const contentId = Number(req.params.content_id);
+      const sceneIdx = Number(req.params.scene_index);
+      if (!Number.isInteger(contentId) || contentId <= 0) {
+        return res.status(400).json({ detail: 'Invalid content ID' });
+      }
+      if (!Number.isInteger(sceneIdx) || sceneIdx < 0) {
+        return res.status(400).json({ detail: 'Invalid scene index' });
+      }
+      const project = db
+        .prepare('SELECT id, channel_id, topic, title, aspect_ratio, content_format, scenes_json, production_brief_json FROM content_projects WHERE id = ? AND owner_uid = ?')
+        .get(contentId, uid) as
+        | {
+            id: number;
+            channel_id: number;
+            topic: string;
+            title: string;
+            aspect_ratio: string;
+            content_format: string;
+            scenes_json: string;
+            production_brief_json: string;
+          }
+        | undefined;
+      if (!project) return res.status(404).json({ detail: 'Content project not found' });
+
+      let scenes: Array<Record<string, unknown>> = [];
+      try {
+        const parsed = JSON.parse(project.scenes_json || '[]');
+        scenes = Array.isArray(parsed) ? (parsed as Array<Record<string, unknown>>) : [];
+      } catch {
+        scenes = [];
+      }
+      if (scenes.length > 0 && sceneIdx >= scenes.length) {
+        return res.status(404).json({ detail: 'Scene index out of bounds' });
+      }
+      const rawScene = scenes[sceneIdx];
+      const sc: Record<string, unknown> = rawScene && typeof rawScene === 'object' ? rawScene : {};
+      let campaignStyle = 'Educational Explainer';
+      try {
+        const brief = JSON.parse(project.production_brief_json || '{}') as { content_kind?: string };
+        if (brief && typeof brief.content_kind === 'string' && brief.content_kind) {
+          campaignStyle = brief.content_kind;
         }
-      | undefined;
-    if (!project) return res.status(404).json({ detail: 'Content project not found' });
+      } catch {
+        // ignore
+      }
+      const trainingProfile = resolveEffectiveTrainingProfile(db, uid, {
+        contentId: project.id,
+        channelId: project.channel_id,
+      });
+      const qEmotion = typeof req.query.emotion === 'string' ? req.query.emotion.trim().toLowerCase() : '';
+      const qAction = typeof req.query.action === 'string' ? req.query.action.trim().toLowerCase() : '';
+      const rawEmotion = (qEmotion || String(sc.emotion || 'confident')).toLowerCase() as SceneEmotion;
+      const rawAction = (qAction || String(sc.action || 'explaining')).toLowerCase() as CharacterAction;
+      const aspectRatio =
+        project.aspect_ratio === '16:9' || project.content_format === 'long_video' ? '16:9' : '9:16';
 
-    let scenes: Array<Record<string, unknown>> = [];
-    try {
-      scenes = JSON.parse(project.scenes_json || '[]') as Array<Record<string, unknown>>;
-    } catch {
-      scenes = [];
+      const png = generateScenePreviewPngBuffer({
+        segment: {
+          index: sceneIdx,
+          start: 0,
+          end: 5,
+          main: String(sc.narration_line || project.title || project.topic || 'Scene Preview'),
+          cue: String(sc.visual_cue || project.topic || 'Explainer scene'),
+          keyTerm: typeof sc.key_term === 'string' ? sc.key_term : undefined,
+          termExplanation: typeof sc.term_explanation === 'string' ? sc.term_explanation : undefined,
+          relevantExample: typeof sc.relevant_example === 'string' ? sc.relevant_example : undefined,
+          visualMotif: typeof sc.visual_motif === 'string' ? sc.visual_motif : undefined,
+          visualMode: sc.visual_mode === 'photo' || sc.visual_mode === 'character' ? sc.visual_mode : undefined,
+          emotion: VALID_SCENE_EMOTIONS.includes(rawEmotion) ? rawEmotion : 'confident',
+          action: VALID_CHARACTER_ACTIONS.includes(rawAction) ? rawAction : 'explaining',
+          voiceStyle: typeof sc.voice_style === 'string' ? sc.voice_style : undefined,
+        },
+        totalSegments: Math.max(1, scenes.length),
+        topic: String(project.topic || project.title || 'Key Insight'),
+        campaignStyle,
+        design: trainingProfile?.character_design,
+        aspectRatio,
+      });
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'no-store');
+      return res.send(png);
+    } catch (err) {
+      return res.status(500).json({ detail: redactSecrets(err) || 'Failed to render scene preview' });
     }
-    if (scenes.length > 0 && sceneIdx >= scenes.length) {
-      return res.status(404).json({ detail: 'Scene index out of bounds' });
-    }
-    const sc = scenes[sceneIdx] || {};
-    let campaignStyle = 'Educational Explainer';
-    try {
-      const brief = JSON.parse(project.production_brief_json || '{}') as { content_kind?: string };
-      if (brief.content_kind) campaignStyle = brief.content_kind;
-    } catch {
-      // ignore
-    }
-    const trainingProfile = resolveEffectiveTrainingProfile(db, uid, {
-      contentId: project.id,
-      channelId: project.channel_id,
-    });
-    const qEmotion = typeof req.query.emotion === 'string' ? req.query.emotion.trim().toLowerCase() : '';
-    const qAction = typeof req.query.action === 'string' ? req.query.action.trim().toLowerCase() : '';
-    const rawEmotion = (qEmotion || String(sc.emotion || 'confident')).toLowerCase() as SceneEmotion;
-    const rawAction = (qAction || String(sc.action || 'explaining')).toLowerCase() as CharacterAction;
-    const aspectRatio =
-      project.aspect_ratio === '16:9' || project.content_format === 'long_video' ? '16:9' : '9:16';
-
-    const png = generateScenePreviewPngBuffer({
-      segment: {
-        index: sceneIdx,
-        start: 0,
-        end: 5,
-        main: String(sc.narration_line || project.title || project.topic),
-        cue: String(sc.visual_cue || project.topic),
-        keyTerm: typeof sc.key_term === 'string' ? sc.key_term : undefined,
-        termExplanation: typeof sc.term_explanation === 'string' ? sc.term_explanation : undefined,
-        relevantExample: typeof sc.relevant_example === 'string' ? sc.relevant_example : undefined,
-        visualMotif: typeof sc.visual_motif === 'string' ? sc.visual_motif : undefined,
-        visualMode: sc.visual_mode === 'photo' || sc.visual_mode === 'character' ? sc.visual_mode : undefined,
-        emotion: VALID_SCENE_EMOTIONS.includes(rawEmotion) ? rawEmotion : 'confident',
-        action: VALID_CHARACTER_ACTIONS.includes(rawAction) ? rawAction : 'explaining',
-        voiceStyle: typeof sc.voice_style === 'string' ? sc.voice_style : undefined,
-      },
-      totalSegments: Math.max(1, scenes.length),
-      topic: project.topic,
-      campaignStyle,
-      design: trainingProfile?.character_design,
-      aspectRatio,
-    });
-    res.setHeader('Content-Type', 'image/png');
-    res.setHeader('Cache-Control', 'no-store');
-    res.send(png);
   });
 
   app.post('/api/content/:content_id/approve', requireAuth, (req: AuthedRequest, res) => {
@@ -3361,127 +3374,234 @@ export function createStudioApp(
     res.json({ cleaned: true });
   });
 
-  app.get('/api/exports/:channel_id/:content_id', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/exports/:channel_id/:content_id/media-token', requireAuth, (req: AuthedRequest, res) => {
     const uid = req.authUser!.uid;
     const channelId = Number(req.params.channel_id);
     const contentId = Number(req.params.content_id);
+    if (!Number.isInteger(channelId) || channelId <= 0 || !Number.isInteger(contentId) || contentId <= 0) {
+      return res.status(400).json({ detail: 'Invalid channel or content ID' });
+    }
     const project = db
-      .prepare('SELECT rendered_path FROM content_projects WHERE id = ? AND channel_id = ? AND owner_uid = ?')
-      .get(contentId, channelId, uid) as { rendered_path: string | null } | undefined;
+      .prepare('SELECT rendered_path, staged_video_url FROM content_projects WHERE id = ? AND channel_id = ? AND owner_uid = ?')
+      .get(contentId, channelId, uid) as { rendered_path: string | null; staged_video_url: string | null } | undefined;
+    if (!project || (!project.rendered_path && !project.staged_video_url)) {
+      return res.status(404).json({ detail: 'Rendered export not found for this user' });
+    }
+    if (project.rendered_path) {
+      try {
+        const safePath = resolveSafePath(EXPORTS_DIR, project.rendered_path);
+        if (fs.existsSync(safePath) && fs.statSync(safePath).isFile()) {
+          const mt = signMediaAccessToken({ uid, chid: channelId, cid: contentId, kind: 'video' }, 600);
+          return res.json({
+            url: `/api/exports/${channelId}/${contentId}?mt=${encodeURIComponent(mt)}`,
+            expires_in: 600,
+          });
+        }
+      } catch {
+        // fall through to staged_video_url or 404
+      }
+    }
+    if (project.staged_video_url) {
+      return res.json({ url: project.staged_video_url, expires_in: 600 });
+    }
+    return res.status(404).json({ detail: 'Export file missing on disk' });
+  });
+
+  app.get('/api/exports/:channel_id/:content_id', async (req: AuthedRequest, res, next) => {
+    const channelId = Number(req.params.channel_id);
+    const contentId = Number(req.params.content_id);
+    if (!Number.isInteger(channelId) || channelId <= 0 || !Number.isInteger(contentId) || contentId <= 0) {
+      return res.status(400).json({ detail: 'Invalid channel or content ID' });
+    }
+
+    const mediaToken = typeof req.query.mt === 'string' ? req.query.mt.trim() : '';
+    let resolvedUid = '';
+    if (mediaToken) {
+      try {
+        const payload = verifyMediaAccessToken(mediaToken, { channelId, contentId, kind: 'video' });
+        resolvedUid = payload.uid;
+      } catch (err) {
+        return res.status(401).json({ detail: err instanceof Error ? err.message : 'Invalid or expired media token' });
+      }
+    } else {
+      let authed = false;
+      await new Promise<void>((resolve) => {
+        requireAuth(req, res, (err?: unknown) => {
+          if (!err && req.authUser?.uid) authed = true;
+          resolve();
+        });
+      });
+      if (!authed || !req.authUser?.uid) {
+        if (!res.headersSent) {
+          return res.status(401).json({ detail: 'Authorization Bearer token is required' });
+        }
+        return;
+      }
+      resolvedUid = req.authUser.uid;
+    }
+
+    const project = db
+      .prepare('SELECT rendered_path, staged_video_url FROM content_projects WHERE id = ? AND channel_id = ? AND owner_uid = ?')
+      .get(contentId, channelId, resolvedUid) as { rendered_path: string | null; staged_video_url: string | null } | undefined;
     if (!project || !project.rendered_path) {
       return res.status(404).json({ detail: 'Rendered export not found for this user' });
     }
+    let safePath = '';
     try {
-      const safePath = resolveSafePath(EXPORTS_DIR, project.rendered_path);
-      if (!fs.existsSync(safePath)) return res.status(404).json({ detail: 'Export file missing on disk' });
-      if (req.query.download === '1') {
-        return res.download(safePath, `content-${contentId}.mp4`);
-      }
-      return res.sendFile(safePath);
+      safePath = resolveSafePath(EXPORTS_DIR, project.rendered_path);
     } catch {
       return res.status(403).json({ detail: 'Access denied' });
+    }
+    try {
+      if (!fs.existsSync(safePath) || !fs.statSync(safePath).isFile()) {
+        return res.status(404).json({ detail: 'Export file missing on disk' });
+      }
+    } catch (err) {
+      return res.status(500).json({ detail: redactSecrets(err) || 'Failed to inspect export file' });
+    }
+
+    const handleSendErr = (err?: Error | null) => {
+      if (!err) return;
+      if (res.headersSent) return;
+      const code = (err as { code?: string; statusCode?: number; status?: number }).code;
+      const status = (err as { statusCode?: number; status?: number }).statusCode || (err as { status?: number }).status;
+      if (code === 'ENOENT') {
+        res.status(404).json({ detail: 'Export file missing on disk' });
+        return;
+      }
+      if (status === 416) {
+        res.status(416).json({ detail: 'Requested byte range is not satisfiable' });
+        return;
+      }
+      if (code === 'ECONNABORTED' || code === 'ECONNRESET') {
+        return;
+      }
+      res.status(status && status >= 400 && status < 600 ? status : 500).json({
+        detail: redactSecrets(err) || 'Failed to stream rendered export',
+      });
+    };
+
+    try {
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      if (req.query.download === '1') {
+        return res.download(safePath, `content-${contentId}.mp4`, handleSendErr);
+      }
+      return res.sendFile(safePath, { dotfiles: 'allow' }, handleSendErr);
+    } catch (err) {
+      if (!res.headersSent) {
+        return res.status(500).json({ detail: redactSecrets(err) || 'Failed to stream rendered export' });
+      }
+      return next(err);
     }
   });
 
   app.get('/api/exports/:channel_id/:content_id/subtitles', requireAuth, (req: AuthedRequest, res) => {
-    const uid = req.authUser!.uid;
-    const channelId = Number(req.params.channel_id);
-    const contentId = Number(req.params.content_id);
-    const project = db
-      .prepare(
-        'SELECT id, title, topic, hook, duration_seconds, script, scenes_json, subtitle_path, subtitle_style FROM content_projects WHERE id = ? AND channel_id = ? AND owner_uid = ?',
-      )
-      .get(contentId, channelId, uid) as
-      | {
-          id: number;
-          title: string;
-          topic: string;
-          hook: string;
-          duration_seconds: number;
-          script: string;
-          scenes_json: string;
-          subtitle_path: string | null;
-          subtitle_style: string | null;
-        }
-      | undefined;
-    if (!project) {
-      return res.status(404).json({ detail: 'Content subtitles not found for this user' });
-    }
-
-    let suggestedScenes: Array<Record<string, unknown>> = [];
     try {
-      suggestedScenes = JSON.parse(project.scenes_json || '[]') as Array<Record<string, unknown>>;
-    } catch {
-      suggestedScenes = [];
-    }
+      const uid = req.authUser!.uid;
+      const channelId = Number(req.params.channel_id);
+      const contentId = Number(req.params.content_id);
+      if (!Number.isInteger(channelId) || channelId <= 0 || !Number.isInteger(contentId) || contentId <= 0) {
+        return res.status(400).json({ detail: 'Invalid channel or content ID' });
+      }
+      const project = db
+        .prepare(
+          'SELECT id, title, topic, hook, duration_seconds, script, scenes_json, subtitle_path, subtitle_style FROM content_projects WHERE id = ? AND channel_id = ? AND owner_uid = ?',
+        )
+        .get(contentId, channelId, uid) as
+        | {
+            id: number;
+            title: string;
+            topic: string;
+            hook: string;
+            duration_seconds: number;
+            script: string;
+            scenes_json: string;
+            subtitle_path: string | null;
+            subtitle_style: string | null;
+          }
+        | undefined;
+      if (!project) {
+        return res.status(404).json({ detail: 'Content subtitles not found for this user' });
+      }
 
-    let srtContent = '';
-    if (project.subtitle_path) {
+      let suggestedScenes: Array<Record<string, unknown>> = [];
       try {
-        const safeSrt = resolveSafePath(EXPORTS_DIR, project.subtitle_path);
-        if (fs.existsSync(safeSrt)) {
-          srtContent = fs.readFileSync(safeSrt, 'utf8');
-        }
+        const parsed = JSON.parse(project.scenes_json || '[]');
+        suggestedScenes = Array.isArray(parsed) ? (parsed as Array<Record<string, unknown>>) : [];
       } catch {
-        // fallback below
+        suggestedScenes = [];
       }
-    }
 
-    if (!srtContent) {
-      srtContent = buildSrtSubtitles({
-        duration: project.duration_seconds || 35,
-        title: project.title,
-        hook: project.hook,
-        scriptText: project.script,
-        suggestedScenes,
-      });
-    }
+      let srtContent = '';
+      if (project.subtitle_path) {
+        try {
+          const safeSrt = resolveSafePath(EXPORTS_DIR, project.subtitle_path);
+          if (fs.existsSync(safeSrt) && fs.statSync(safeSrt).isFile()) {
+            srtContent = fs.readFileSync(safeSrt, 'utf8');
+          }
+        } catch {
+          // fallback below
+        }
+      }
 
-    const fmt = String(req.query.format || '').trim().toLowerCase();
-    if (fmt === 'json') {
-      const segments = extractCaptionSegments({
-        duration: project.duration_seconds || 35,
-        title: project.title,
-        hook: project.hook,
-        scriptText: project.script,
-        suggestedScenes,
-      }).map((seg) => {
-        const teaching = deriveSceneTeachingContent(seg, project.topic || project.title || 'Key Insight');
-        return {
-          index: seg.index,
-          start: seg.start,
-          end: seg.end,
-          text: seg.main,
-          header_badge: teaching.headerBadge,
-          key_term: teaching.keyTerm,
-          term_explanation: teaching.termExplanation,
-          relevant_example: teaching.relevantExample,
-          emotion: seg.emotion || 'confident',
-          action: seg.action || 'explaining',
-        };
-      });
-      return res.json({
-        content_id: project.id,
-        subtitle_style: project.subtitle_style || 'Bold',
-        vtt: srtToWebVtt(srtContent),
-        srt: srtContent,
-        segments,
-      });
-    }
+      if (!srtContent) {
+        srtContent = buildSrtSubtitles({
+          duration: project.duration_seconds || 35,
+          title: project.title,
+          hook: project.hook,
+          scriptText: project.script,
+          suggestedScenes,
+        });
+      }
 
-    if (fmt === 'vtt') {
-      res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
+      const fmt = String(req.query.format || '').trim().toLowerCase();
+      if (fmt === 'json') {
+        const segments = extractCaptionSegments({
+          duration: project.duration_seconds || 35,
+          title: project.title,
+          hook: project.hook,
+          scriptText: project.script,
+          suggestedScenes,
+        }).map((seg) => {
+          const teaching = deriveSceneTeachingContent(seg, project.topic || project.title || 'Key Insight');
+          return {
+            index: seg.index,
+            start: seg.start,
+            end: seg.end,
+            text: seg.main,
+            header_badge: teaching.headerBadge,
+            key_term: teaching.keyTerm,
+            term_explanation: teaching.termExplanation,
+            relevant_example: teaching.relevantExample,
+            emotion: seg.emotion || 'confident',
+            action: seg.action || 'explaining',
+          };
+        });
+        return res.json({
+          content_id: project.id,
+          subtitle_style: project.subtitle_style || 'Bold',
+          vtt: srtToWebVtt(srtContent),
+          srt: srtContent,
+          segments,
+        });
+      }
+
+      if (fmt === 'vtt') {
+        res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
+        if (req.query.download === '1') {
+          res.setHeader('Content-Disposition', `attachment; filename="content-${contentId}.vtt"`);
+        }
+        return res.send(srtToWebVtt(srtContent));
+      }
+
+      res.setHeader('Content-Type', 'application/x-subrip; charset=utf-8');
       if (req.query.download === '1') {
-        res.setHeader('Content-Disposition', `attachment; filename="content-${contentId}.vtt"`);
+        res.setHeader('Content-Disposition', `attachment; filename="content-${contentId}.srt"`);
       }
-      return res.send(srtToWebVtt(srtContent));
+      return res.send(srtContent);
+    } catch (err) {
+      return res.status(500).json({ detail: redactSecrets(err) || 'Failed to generate subtitles' });
     }
-
-    res.setHeader('Content-Type', 'application/x-subrip; charset=utf-8');
-    if (req.query.download === '1') {
-      res.setHeader('Content-Disposition', `attachment; filename="content-${contentId}.srt"`);
-    }
-    return res.send(srtContent);
   });
 
   // --- Batch-Wise Pipeline Aggregation (Scripts -> Videos -> Ready/Published) ---
@@ -5871,16 +5991,37 @@ export function createStudioApp(
     const uid = req.authUser!.uid;
     const channelId = Number(req.params.channel_id);
     const contentId = Number(req.params.content_id);
+    if (!Number.isInteger(channelId) || channelId <= 0 || !Number.isInteger(contentId) || contentId <= 0) {
+      return res.status(400).json({ detail: 'Invalid channel or content ID' });
+    }
     const row = db
       .prepare('SELECT thumbnail_path FROM content_projects WHERE id = ? AND channel_id = ? AND owner_uid = ?')
       .get(contentId, channelId, uid) as { thumbnail_path: string | null } | undefined;
     if (!row || !row.thumbnail_path) return res.status(404).json({ detail: 'Thumbnail not generated yet' });
+    let safe = '';
     try {
-      const safe = resolveSafePath(EXPORTS_DIR, row.thumbnail_path);
-      if (!fs.existsSync(safe)) return res.status(404).json({ detail: 'Thumbnail missing on disk' });
-      return res.sendFile(safe);
+      safe = resolveSafePath(EXPORTS_DIR, row.thumbnail_path);
     } catch {
       return res.status(403).json({ detail: 'Access denied' });
+    }
+    try {
+      if (!fs.existsSync(safe) || !fs.statSync(safe).isFile()) {
+        return res.status(404).json({ detail: 'Thumbnail missing on disk' });
+      }
+      return res.sendFile(safe, { dotfiles: 'allow' }, (err) => {
+        if (!err || res.headersSent) return;
+        const code = (err as { code?: string }).code;
+        if (code === 'ENOENT') {
+          res.status(404).json({ detail: 'Thumbnail missing on disk' });
+          return;
+        }
+        res.status(500).json({ detail: redactSecrets(err) || 'Failed to read thumbnail file' });
+      });
+    } catch (err) {
+      if (!res.headersSent) {
+        return res.status(500).json({ detail: redactSecrets(err) || 'Failed to read thumbnail file' });
+      }
+      return;
     }
   });
 
@@ -6270,6 +6411,17 @@ export function createStudioApp(
       url: `${origin}/data-deletion?code=${confirmationCode}`,
       confirmation_code: confirmationCode,
     });
+  });
+
+  app.use('/api', (err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      return next(err);
+    }
+    const status = (err as { status?: number; statusCode?: number })?.status ||
+      (err as { statusCode?: number })?.statusCode ||
+      500;
+    const safeStatus = Number.isInteger(status) && status >= 400 && status < 600 ? status : 500;
+    return res.status(safeStatus).json({ detail: redactSecrets(err) || `API request failed (${safeStatus})` });
   });
 
   return app;

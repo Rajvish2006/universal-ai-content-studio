@@ -66,16 +66,54 @@ export async function api(path, options = {}) {
 }
 
 export async function fetchAuthenticatedBlobUrl(apiPath) {
-  const token = await getFreshIdToken(false);
-  const res = await fetch(apiPath.startsWith('/api') ? apiPath : BASE + apiPath, {
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
-  });
-  if (!res.ok) {
-    const body = await res.json().catch(() => ({}));
-    throw new Error(body.detail || `Failed to load media (${res.status})`);
+  const targetUrl = apiPath.startsWith('/api') ? apiPath : BASE + apiPath;
+  const doFetch = async (forceRefresh = false) => {
+    const token = await getFreshIdToken(forceRefresh);
+    return fetch(targetUrl, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+  };
+
+  let res = await doFetch(false);
+  if (res.status === 401 && !customSessionToken && auth.currentUser) {
+    try {
+      res = await doFetch(true);
+    } catch {
+      // keep original 401 response
+    }
   }
+  if (res.status >= 500 && res.status <= 504) {
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    res = await doFetch(false);
+  }
+
+  if (!res.ok) {
+    const rawText = await res.text().catch(() => '');
+    let detail = '';
+    try {
+      const parsed = JSON.parse(rawText);
+      if (parsed && typeof parsed.detail === 'string') detail = parsed.detail;
+    } catch {
+      // response was not JSON (e.g. proxy HTML error)
+    }
+    throw new Error(detail || `Failed to load media (${res.status})`);
+  }
+
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (contentType.includes('text/html')) {
+    throw new Error('Media endpoint returned HTML instead of media content.');
+  }
+
   const blob = await res.blob();
   return URL.createObjectURL(blob);
+}
+
+export async function fetchSignedMediaUrl(channelId, contentId) {
+  const data = await api(`/exports/${channelId}/${contentId}/media-token`, { method: 'POST' });
+  if (data && typeof data.url === 'string' && data.url) {
+    return data.url;
+  }
+  throw new Error('Could not obtain streamable media URL.');
 }
 
 export async function streamApi(path, options = {}, onEvent) {

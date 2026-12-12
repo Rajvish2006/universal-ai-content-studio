@@ -6364,4 +6364,67 @@ test('Regression: Bundled Fonts Render Text Without System Fonts, Clean Word-Bou
   }
 });
 
+test('Regression: Signed Media Token HTTP 206 Range Streaming & Malformed Scene JSON Preview Guard', async () => {
+  const { db, tmpDir } = makeTempDb();
+  const srv = await startTestServer(db);
+  const safeExportDir = path.join(EXPORTS_DIR, 'user_a_uid', 'channel-range');
+  fs.mkdirSync(safeExportDir, { recursive: true });
+  const videoFile = path.join(safeExportDir, 'range-video.mp4');
+  fs.writeFileSync(videoFile, Buffer.from('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'));
+
+  try {
+    const chRes = await fetch(srv.baseUrl + '/api/channels', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ name: 'Stream Range Ch', platform: 'youtube', niche_id: 1 }),
+    });
+    assert.equal(chRes.status, 201);
+    const channel = await chRes.json();
+
+    const now = new Date().toISOString();
+    const projRes = db
+      .prepare(
+        `INSERT INTO content_projects (
+          owner_uid, channel_id, title, hook, topic, duration_seconds, script, description,
+          hashtags_json, scenes_json, rendered_path, status, created_at, updated_at
+        ) VALUES ('user_a_uid', ?, 'Range Video', 'Hook', 'Streaming Topic', 10, 'Script body.', 'Desc',
+          '[]', 'null', ?, 'ready', ?, ?)`,
+      )
+      .run(channel.id, videoFile, now, now);
+    const contentId = Number(projRes.lastInsertRowid);
+
+    // 1. Scene preview with scenes_json='null' must NOT crash with 500
+    const sceneRes = await fetch(`${srv.baseUrl}/api/content/${contentId}/scenes/0/preview`, {
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(sceneRes.status, 200);
+    assert.equal(sceneRes.headers.get('content-type'), 'image/png');
+
+    // 2. Signed media token enables byte-Range (206 Partial Content) streaming
+    const tokenRes = await fetch(`${srv.baseUrl}/api/exports/${channel.id}/${contentId}/media-token`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(tokenRes.status, 200);
+    const { url: signedPath } = await tokenRes.json();
+    assert.ok(signedPath.includes('?mt=mt1.'));
+
+    const rangeRes = await fetch(`${srv.baseUrl}${signedPath}`, {
+      headers: { Range: 'bytes=0-9' },
+    });
+    assert.equal(rangeRes.status, 206);
+    assert.equal(await rangeRes.text(), '0123456789');
+
+    // 3. Tampered or cross-content media token is rejected with 401
+    const badRes = await fetch(`${srv.baseUrl}/api/exports/${channel.id}/${contentId + 1}?mt=${encodeURIComponent(signedPath.split('mt=')[1])}`);
+    assert.equal(badRes.status, 401);
+  } finally {
+    fs.rmSync(safeExportDir, { recursive: true, force: true });
+    await srv.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
 

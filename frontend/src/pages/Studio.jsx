@@ -54,6 +54,7 @@ import {
 import {
   api,
   fetchAuthenticatedBlobUrl,
+  fetchSignedMediaUrl,
   getCustomAuthToken,
   getFreshIdToken,
   setCustomAuthToken,
@@ -336,8 +337,25 @@ function StudioVideoPlayer({ item, src }) {
   const [showNativeTrack, setShowNativeTrack] = useState(
     String(item?.subtitle_style || '').trim().toLowerCase() === 'none',
   );
+  const [resolvedSrc, setResolvedSrc] = useState(src);
+  const [fallbackTried, setFallbackTried] = useState(false);
+  const fallbackBlobRef = useRef('');
   const videoRef = useRef(null);
   const isLandscape = item?.aspect_ratio === '16:9' || item?.content_format === 'long_video';
+
+  useEffect(() => {
+    setResolvedSrc(src);
+    setFallbackTried(false);
+  }, [src]);
+
+  useEffect(() => {
+    return () => {
+      if (fallbackBlobRef.current && fallbackBlobRef.current.startsWith('blob:')) {
+        URL.revokeObjectURL(fallbackBlobRef.current);
+        fallbackBlobRef.current = '';
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setSegments(fallbackSegments);
@@ -417,7 +435,25 @@ function StudioVideoPlayer({ item, src }) {
             ref={videoRef}
             className={`video-preview${isLandscape ? ' landscape' : ''}`}
             controls
-            src={src}
+            src={resolvedSrc}
+            onError={async () => {
+              if (fallbackTried) return;
+              setFallbackTried(true);
+              if (item?.rendered_url && resolvedSrc && !resolvedSrc.startsWith('blob:')) {
+                try {
+                  const blobUrl = await fetchAuthenticatedBlobUrl(item.rendered_url);
+                  if (fallbackBlobRef.current) URL.revokeObjectURL(fallbackBlobRef.current);
+                  fallbackBlobRef.current = blobUrl;
+                  setResolvedSrc(blobUrl);
+                  return;
+                } catch {
+                  // try staged url next
+                }
+              }
+              if (item?.staged_video_url && resolvedSrc !== item.staged_video_url) {
+                setResolvedSrc(item.staged_video_url);
+              }
+            }}
             onTimeUpdate={(e) => {
               setCurrentTime(e.currentTarget.currentTime || 0);
               if (pinnedIdx !== null) setPinnedIdx(null);
@@ -1886,6 +1922,15 @@ function CampaignBoardPage({
     try {
       setError('');
       if (item.rendered_url) {
+        if (item.channel_id && item.id) {
+          try {
+            const streamUrl = await fetchSignedMediaUrl(item.channel_id, item.id);
+            setPreviewUrls((prev) => ({ ...prev, [item.id]: streamUrl }));
+            return;
+          } catch {
+            // fall back to authenticated blob fetch below
+          }
+        }
         try {
           const blobUrl = await fetchAuthenticatedBlobUrl(item.rendered_url);
           previewBlobUrlsRef.current.add(blobUrl);
@@ -5409,6 +5454,15 @@ function ReviewAndUploadSection({
         previewBlobUrlsRef.current.delete(prevUrl);
       }
       if (draft.rendered_url) {
+        if (draft.channel_id && draft.id) {
+          try {
+            const streamUrl = await fetchSignedMediaUrl(draft.channel_id, draft.id);
+            setPreviewUrls((prev) => ({ ...prev, [draft.id]: streamUrl }));
+            return;
+          } catch {
+            // fall back to authenticated blob fetch below
+          }
+        }
         try {
           const blobUrl = await fetchAuthenticatedBlobUrl(draft.rendered_url);
           previewBlobUrlsRef.current.add(blobUrl);

@@ -121,6 +121,59 @@ export function verifyStudioSessionToken(token: string): StudioSessionTokenPaylo
   return parsed;
 }
 
+export interface MediaAccessTokenPayload {
+  uid: string;
+  cid: number;
+  chid: number;
+  kind: 'video' | 'thumbnail';
+  exp: number;
+}
+
+export function signMediaAccessToken(
+  payload: Omit<MediaAccessTokenPayload, 'exp'>,
+  ttlSeconds = 600,
+): string {
+  const fullPayload: MediaAccessTokenPayload = {
+    ...payload,
+    exp: Math.floor(Date.now() / 1000) + ttlSeconds,
+  };
+  const encoded = Buffer.from(JSON.stringify(fullPayload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', config.appSecret).update(`media:${encoded}`).digest('base64url');
+  return `mt1.${encoded}.${sig}`;
+}
+
+export function verifyMediaAccessToken(
+  token: string,
+  expected: { channelId: number; contentId: number; kind: 'video' | 'thumbnail' },
+): MediaAccessTokenPayload {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 3 || parts[0] !== 'mt1') {
+    throw new Error('Invalid media access token format.');
+  }
+  const [, encoded, sig] = parts;
+  const expectedSig = crypto.createHmac('sha256', config.appSecret).update(`media:${encoded}`).digest('base64url');
+  const a = Buffer.from(sig, 'utf8');
+  const b = Buffer.from(expectedSig, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    throw new Error('Media access token signature invalid.');
+  }
+  const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as MediaAccessTokenPayload;
+  if (
+    !parsed ||
+    typeof parsed.uid !== 'string' ||
+    !parsed.uid ||
+    parsed.chid !== expected.channelId ||
+    parsed.cid !== expected.contentId ||
+    parsed.kind !== expected.kind
+  ) {
+    throw new Error('Media access token scope mismatch.');
+  }
+  if (!parsed.exp || parsed.exp <= Math.floor(Date.now() / 1000)) {
+    throw new Error('Media access token expired.');
+  }
+  return parsed;
+}
+
 function getFirebaseAdminAuth() {
   if (!firebaseConfig.projectId) {
     throw new Error('Firebase projectId is not configured in firebase-applet-config.json');
