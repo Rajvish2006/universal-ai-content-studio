@@ -3,6 +3,7 @@ import type Database from 'better-sqlite3';
 import { config } from '../config.ts';
 import { addOwnerLog, getOrInitUserSettings, nowIso } from '../db.ts';
 import { isPaidOnlyGeminiModel, ProviderError } from './llm.ts';
+import { getDefaultGeminiModel, isGeminiFreeTierOnly } from './geminiGateway.ts';
 import { discoverNicheTrends, filterAndScoreTrendsForChannel } from './research.ts';
 import { createDeterministicIdempotencyKey } from './publishing.ts';
 import {
@@ -204,14 +205,14 @@ function validateProviderConfigForBatch(
   const modelId = (
     modelOverride ||
     (providerName === 'gemini'
-      ? userSettings.gemini_model || config.geminiModel || config.geminiAgentModel || 'gemini-4-hydrogen'
+      ? userSettings.gemini_model || getDefaultGeminiModel()
       : userSettings.ollama_model || config.ollamaModel)
   ).trim();
 
   if (providerName === 'gemini') {
     if (!config.geminiApiKey) {
       throw new ProviderError(
-        'GEMINI_API_KEY is not configured in server secrets. Add it or switch to Local Ollama in Settings.',
+        'GEMINI_API_KEY is not configured in server secrets. Add it or configure an allowed AI provider.',
         503,
         'MISSING_GEMINI_KEY',
         false,
@@ -225,15 +226,23 @@ function validateProviderConfigForBatch(
         false,
       );
     }
-    if (Boolean(userSettings.free_tier_only) && isPaidOnlyGeminiModel(modelId)) {
+    if (isGeminiFreeTierOnly(Boolean(userSettings.free_tier_only)) && isPaidOnlyGeminiModel(modelId)) {
       throw new ProviderError(
-        `Model "${modelId}" is paid-only while All-Free Mode is active. Select a free-tier model.`,
+        `Model "${modelId}" is paid-only while GEMINI_FREE_TIER_ONLY is active. Select a free-tier model.`,
         403,
         'PAID_MODEL_BLOCKED',
         false,
       );
     }
   } else {
+    if (!config.enableLegacyOllama) {
+      throw new ProviderError(
+        'Legacy local Ollama runtime is disabled in this environment. Switch to Gemini Cloud AI.',
+        503,
+        'LEGACY_OLLAMA_DISABLED',
+        false,
+      );
+    }
     const effectiveOllamaUrl = (userSettings.ollama_url || config.ollamaUrl || '').trim();
     if (!effectiveOllamaUrl || !modelId) {
       throw new ProviderError(
@@ -487,7 +496,14 @@ export async function planChannelMonth(
         jobStatus,
         jobStage,
         slot.generateAt,
-        createDeterministicIdempotencyKey(`gen-${batchId}-${contentId}`),
+        createDeterministicIdempotencyKey({
+          ownerUid,
+          channelId: channel.id,
+          contentId,
+          platform: channel.platform,
+          jobType: 'generate',
+          scheduledSlot: slot.generateAt || slot.slotIso,
+        }),
         JSON.stringify([{ at: now, event: `Wave ${slot.waveIndex + 1}: generates at ${slot.generateAt}, publishes ${slot.slotIso}` }]),
         now,
         now,
@@ -684,7 +700,14 @@ export async function createRollingBatchFromTrends(
         jobStatus,
         jobStage,
         slot.generateAt,
-        createDeterministicIdempotencyKey(`gen-src-${batchId}-${contentId}`),
+        createDeterministicIdempotencyKey({
+          ownerUid,
+          channelId: channel.id,
+          contentId,
+          platform: channel.platform,
+          jobType: 'generate',
+          scheduledSlot: slot.generateAt || slot.slotIso,
+        }),
         JSON.stringify([{ at: now, event: `Source #${trend.id} · Wave ${slot.waveIndex + 1}: generates at ${slot.generateAt}` }]),
         now,
         now,

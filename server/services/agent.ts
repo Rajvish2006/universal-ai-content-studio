@@ -12,6 +12,19 @@ import {
   selectBestScriptCandidate,
   type StructuredDraftOutput,
 } from './llm.ts';
+import {
+  assertGeminiModelAllowed,
+  assertGeminiQuotaAvailable,
+  classifyGeminiApiError,
+  createGeminiRequestId,
+  extractGeminiUsageMetadata,
+  GeminiGatewayError,
+  getDefaultGeminiAgentModel,
+  getGeminiClient,
+  isGeminiFreeTierOnly,
+  recordGeminiUsage,
+  withGeminiRetry,
+} from './geminiGateway.ts';
 import { discoverNicheTrends, filterAndScoreTrendsForChannel } from './research.ts';
 import { createDeterministicIdempotencyKey, publishToInstagramReel, publishToYouTube } from './publishing.ts';
 import { fetchChannelAnalytics } from './analytics.ts';
@@ -1096,9 +1109,23 @@ function createAgentToolset(
             "UPDATE content_projects SET include_narration = ?, auto_render = 1, auto_publish = CASE WHEN ? = 1 THEN 1 ELSE auto_publish END, subtitle_style = ?, status = 'rendering', updated_at = ? WHERE id = ? AND owner_uid = ?",
           ).run(includeNarration ? 1 : 0, shouldAutoPub, channel.subtitle_style || 'Bold', ts, cid, ownerUid);
           db.prepare(
-            `INSERT INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, attempts, idempotency_key, created_at, updated_at)
+            `INSERT OR IGNORE INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, attempts, idempotency_key, created_at, updated_at)
              VALUES (?, ?, ?, 'render', 'pending', 'queued_agent_render', 0, 0, ?, ?, ?)`,
-          ).run(ownerUid, channel.id, cid, createDeterministicIdempotencyKey(`agent-render-${cid}`), ts, ts);
+          ).run(
+            ownerUid,
+            channel.id,
+            cid,
+            createDeterministicIdempotencyKey({
+              ownerUid,
+              channelId: channel.id,
+              contentId: cid,
+              platform: channel.platform,
+              jobType: 'render',
+              scheduledSlot: 'auto',
+            }),
+            ts,
+            ts,
+          );
           queuedIds.push(cid);
         }
 
@@ -1198,7 +1225,14 @@ function createAgentToolset(
               r.id,
               jobType,
               r.scheduled_publish_at || new Date(Date.now() + (scheduled + 1) * 3_600_000).toISOString(),
-              createDeterministicIdempotencyKey(`agent-pub-${channel.platform}-${r.id}`),
+              createDeterministicIdempotencyKey({
+                ownerUid,
+                channelId: channel.id,
+                contentId: r.id,
+                platform: channel.platform,
+                jobType,
+                scheduledSlot: r.scheduled_publish_at || 'auto',
+              }),
               now,
               now,
             );
@@ -1332,7 +1366,14 @@ function createAgentToolset(
                 item.id,
                 jobType,
                 slotIso,
-                createDeterministicIdempotencyKey(`agent-an-pub-${channel.platform}-${item.id}`),
+                createDeterministicIdempotencyKey({
+                  ownerUid,
+                  channelId: channel.id,
+                  contentId: item.id,
+                  platform: channel.platform,
+                  jobType,
+                  scheduledSlot: slotIso,
+                }),
                 now,
                 now,
               );
@@ -1407,19 +1448,32 @@ function createAgentToolset(
 }
 
 function resolveAgentProviderAndModel(userSettings: ReturnType<typeof getOrInitUserSettings>) {
+  const allowLegacyOllama = Boolean(config.enableLegacyOllama);
   const useGemini =
-    Boolean(config.geminiApiKey) && (userSettings.llm_provider === 'gemini' || !(userSettings.ollama_url || config.ollamaUrl));
+    !allowLegacyOllama ||
+    (Boolean(config.geminiApiKey) && (userSettings.llm_provider === 'gemini' || !(userSettings.ollama_url || config.ollamaUrl)));
   const providerName: 'gemini' | 'ollama' = useGemini ? 'gemini' : 'ollama';
   const candidateGeminiModel = (userSettings.gemini_model || '').trim().replace(/^models\//, '');
+  const enforceFreeTier = isGeminiFreeTierOnly(Boolean(userSettings.free_tier_only));
   const modelId =
     providerName === 'gemini'
       ? candidateGeminiModel && !isPaidOnlyGeminiModel(candidateGeminiModel)
         ? candidateGeminiModel
-        : config.geminiAgentModel || 'gemini-4-hydrogen'
+        : getDefaultGeminiAgentModel()
       : userSettings.ollama_model || config.ollamaModel || 'llama3.2';
 
-  if (providerName === 'gemini' && Boolean(userSettings.free_tier_only) && isPaidOnlyGeminiModel(modelId)) {
-    throw new ProviderError(`Model "${modelId}" requires paid billing while All-Free Mode is active.`, 403, 'PAID_MODEL_BLOCKED', false);
+  if (providerName === 'gemini') {
+    if (!config.geminiApiKey) {
+      throw new ProviderError(
+        'Configure GEMINI_API_KEY in server environment secrets to talk to the AI Channel Manager.',
+        503,
+        'MISSING_GEMINI_KEY',
+        false,
+      );
+    }
+    if (enforceFreeTier && isPaidOnlyGeminiModel(modelId)) {
+      throw new ProviderError(`Model "${modelId}" requires paid billing while All-Free Mode is active.`, 403, 'PAID_MODEL_BLOCKED', false);
+    }
   }
   if (providerName === 'ollama') {
     const rawUrl = (userSettings.ollama_url || config.ollamaUrl || '').trim();
@@ -1501,18 +1555,22 @@ export async function runChannelAutomationAgent(
     let finalModel = modelId;
 
     const runGeminiAutomationWithFallback = async (preferredModel: string): Promise<{ text: string; model: string }> => {
-      const ai = new GoogleGenAI({
-        apiKey: config.geminiApiKey,
-        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-      });
-      const candidateModels = buildGeminiFallbackChain(preferredModel, Boolean(userSettings.free_tier_only));
-      if (!candidateModels.includes(preferredModel) && (!userSettings.free_tier_only || !isPaidOnlyGeminiModel(preferredModel))) {
+      const ai = getGeminiClient();
+      if (!ai) {
+        throw new ProviderError('GEMINI_API_KEY is not configured in server secrets.', 503, 'MISSING_GEMINI_KEY', false);
+      }
+      const enforceFreeTier = isGeminiFreeTierOnly(Boolean(userSettings.free_tier_only));
+      assertGeminiQuotaAvailable(db);
+      const agentReqId = createGeminiRequestId('agent');
+      const candidateModels = buildGeminiFallbackChain(preferredModel, enforceFreeTier);
+      if (!candidateModels.includes(preferredModel) && (!enforceFreeTier || !isPaidOnlyGeminiModel(preferredModel))) {
         candidateModels.unshift(preferredModel);
       }
 
       let lastErr: unknown = null;
       let hasMutatedInGemini = false;
       for (const candidateModel of candidateModels) {
+        assertGeminiModelAllowed(candidateModel, { freeTierOnly: enforceFreeTier });
         const isHydrogen = candidateModel.toLowerCase().includes('gemini-4-hydrogen');
         const contents: Content[] = [
           {
@@ -1530,39 +1588,70 @@ export async function runChannelAutomationAgent(
         try {
           for (let turn = 0; turn < 6; turn++) {
             let response;
+            let turnLatencyMs = 0;
             try {
-              response = await ai.models.generateContent({
-                model: candidateModel,
-                contents,
-                config: {
-                  systemInstruction,
-                  tools: useMixedTools
-                    ? [{ googleSearch: {} }, { functionDeclarations: CHANNEL_AGENT_DECLARATIONS }]
-                    : [{ functionDeclarations: CHANNEL_AGENT_DECLARATIONS }],
-                  ...(isHydrogen
-                    ? {
-                        thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
-                        ...(useMixedTools ? { toolConfig: { includeServerSideToolInvocations: true } } : {}),
-                      }
-                    : {}),
-                },
-              });
+              const callRes = await withGeminiRetry(
+                'channel_agent_turn',
+                () =>
+                  ai.models.generateContent({
+                    model: candidateModel,
+                    contents,
+                    config: {
+                      systemInstruction,
+                      tools: useMixedTools
+                        ? [{ googleSearch: {} }, { functionDeclarations: CHANNEL_AGENT_DECLARATIONS }]
+                        : [{ functionDeclarations: CHANNEL_AGENT_DECLARATIONS }],
+                      ...(isHydrogen
+                        ? {
+                            thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
+                            ...(useMixedTools ? { toolConfig: { includeServerSideToolInvocations: true } } : {}),
+                          }
+                        : {}),
+                    },
+                  }),
+                { model: candidateModel, timeoutMs: Math.max(45000, config.geminiTimeoutMs) },
+              );
+              response = callRes.result;
+              turnLatencyMs = callRes.latencyMs;
             } catch (firstErr) {
               if (useMixedTools) {
                 useMixedTools = false;
-                response = await ai.models.generateContent({
-                  model: candidateModel,
-                  contents,
-                  config: {
-                    systemInstruction,
-                    tools: [{ functionDeclarations: CHANNEL_AGENT_DECLARATIONS }],
-                    ...(isHydrogen ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } } : {}),
-                  },
-                });
+                const retryRes = await withGeminiRetry(
+                  'channel_agent_turn_fallback',
+                  () =>
+                    ai.models.generateContent({
+                      model: candidateModel,
+                      contents,
+                      config: {
+                        systemInstruction,
+                        tools: [{ functionDeclarations: CHANNEL_AGENT_DECLARATIONS }],
+                        ...(isHydrogen ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } } : {}),
+                      },
+                    }),
+                  { model: candidateModel, timeoutMs: Math.max(45000, config.geminiTimeoutMs) },
+                );
+                response = retryRes.result;
+                turnLatencyMs = retryRes.latencyMs;
               } else {
                 throw firstErr;
               }
             }
+
+            const usage = extractGeminiUsageMetadata(response);
+            recordGeminiUsage({
+              db,
+              ownerUid,
+              channelId: channel.id,
+              model: candidateModel,
+              operation: 'channel_agent',
+              requestId: agentReqId,
+              countedRequest: turn === 0,
+              inputTokens: usage.inputTokens,
+              outputTokens: usage.outputTokens,
+              latencyMs: turnLatencyMs,
+              status: 'ok',
+              metadata: { turn, trigger_type: triggerType },
+            });
 
             const candidateContent = response.candidates?.[0]?.content;
             if (candidateContent) {
@@ -1609,12 +1698,22 @@ export async function runChannelAutomationAgent(
           };
         } catch (err) {
           lastErr = err;
-          const msg = err instanceof Error ? err.message : String(err);
-          if (/401|403|API_KEY_INVALID|invalid api key/i.test(msg)) {
-            throw err;
+          if (err instanceof GeminiGatewayError) {
+            if (
+              err.code === 'INVALID_API_KEY' ||
+              err.code === 'PAID_MODEL_BLOCKED' ||
+              err.code === 'DAILY_QUOTA_EXCEEDED' ||
+              err.code === 'DEPRECATED_MODEL_BLOCKED'
+            ) {
+              throw err;
+            }
+          }
+          const classified = classifyGeminiApiError(err, candidateModel);
+          if (classified.code === 'INVALID_API_KEY') {
+            throw classified;
           }
           if (mutatedInAttempt || hasMutatedInGemini) {
-            throw Object.assign(err instanceof Error ? err : new Error(msg), { mutatedBeforeFailure: true });
+            throw Object.assign(err instanceof Error ? err : new Error(classified.message), { mutatedBeforeFailure: true });
           }
         }
       }
@@ -1674,7 +1773,15 @@ export async function runChannelAutomationAgent(
         finalProvider = 'gemini';
         finalModel = res.model;
       } catch (gemErr) {
-        if (hasStepsMutated() || (gemErr as { mutatedBeforeFailure?: boolean })?.mutatedBeforeFailure) {
+        if (
+          hasStepsMutated() ||
+          (gemErr as { mutatedBeforeFailure?: boolean })?.mutatedBeforeFailure ||
+          !config.enableLegacyOllama
+        ) {
+          throw gemErr;
+        }
+        const errCode = (gemErr as { code?: string })?.code;
+        if (errCode === 'PAID_MODEL_BLOCKED' || errCode === 'DAILY_QUOTA_EXCEEDED' || errCode === 'DEPRECATED_MODEL_BLOCKED') {
           throw gemErr;
         }
         const fallbackOllamaUrl = (userSettings.ollama_url || config.ollamaUrl || '').trim();
@@ -1690,6 +1797,9 @@ export async function runChannelAutomationAgent(
         }
       }
     } else {
+      if (!config.enableLegacyOllama) {
+        throw new ProviderError('Legacy Ollama runtime is disabled. Use Gemini Cloud mode.', 503, 'LEGACY_OLLAMA_DISABLED', false);
+      }
       const ollamaUrl = validateOllamaUrl(userSettings.ollama_url || config.ollamaUrl);
       try {
         const res = await runOllamaAutomation(ollamaUrl, modelId);
@@ -1701,7 +1811,7 @@ export async function runChannelAutomationAgent(
           throw ollamaErr;
         }
         if (!config.geminiApiKey) throw ollamaErr;
-        const fallbackGeminiModel = (userSettings.gemini_model || config.geminiAgentModel || 'gemini-4-hydrogen').trim();
+        const fallbackGeminiModel = (userSettings.gemini_model || getDefaultGeminiAgentModel()).trim();
         try {
           const res = await runGeminiAutomationWithFallback(fallbackGeminiModel);
           finalSummary = res.text;
@@ -2352,6 +2462,7 @@ export async function runDueChannelAgents(db: Database.Database): Promise<number
          JOIN user_settings us ON us.owner_uid = c.owner_uid
          WHERE c.active = 1
            AND us.automation_enabled = 1
+           AND COALESCE(us.emergency_stop, 0) = 0
            AND (c.agent_enabled = 1 OR c.automation_mode = 'auto')
            AND (c.agent_last_run_at IS NULL OR c.agent_last_run_at <= ?)
            AND NOT EXISTS (

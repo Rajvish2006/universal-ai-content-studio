@@ -6,6 +6,7 @@ import { EXPORTS_DIR, config } from '../config.ts';
 import { addOwnerLog, createNotification, ensureDefaultTenantForUser, nowIso, recordUsageEntry } from '../db.ts';
 import { resolveSafePath } from '../security.ts';
 import { recordAuditLog } from './tenant.ts';
+import { createDeterministicIdempotencyKey } from './publishing.ts';
 
 export interface WorkerRegisterResult {
   device_id: string;
@@ -109,18 +110,29 @@ export function enqueueWorkerJob(
     tenantId?: string;
     channelId: number;
     contentId?: number | null;
+    platform?: string | null;
     jobType: 'generate_local' | 'render_local' | 'transcribe_local' | 'embed_local' | 'tts_local';
     payload?: Record<string, unknown>;
     scheduledAt?: string | null;
     maxAttempts?: number;
+    reprocessAttempt?: number | string | null;
   },
 ): number {
   const tenantId = input.tenantId || ensureDefaultTenantForUser(db, input.ownerUid);
   const now = nowIso();
-  const idempotencyKey = `wrk_${input.jobType}_${input.channelId}_${input.contentId || 0}_${crypto.randomBytes(6).toString('hex')}`;
+  const idempotencyKey = createDeterministicIdempotencyKey({
+    ownerUid: input.ownerUid,
+    channelId: input.channelId,
+    contentId: input.contentId ?? 0,
+    platform: input.platform || 'local',
+    jobType: input.jobType,
+    scheduledSlot: input.scheduledAt || 'immediate',
+    reprocessAttempt: input.reprocessAttempt,
+  });
+
   const info = db
     .prepare(
-      `INSERT INTO publishing_jobs (
+      `INSERT OR IGNORE INTO publishing_jobs (
          tenant_id, owner_uid, channel_id, content_id, job_type, execution_target,
          status, stage, progress, scheduled_at, attempts, max_attempts,
          payload_json, idempotency_key, created_at, updated_at
@@ -139,7 +151,15 @@ export function enqueueWorkerJob(
       now,
       now,
     );
-  return Number(info.lastInsertRowid);
+
+  if (info.changes > 0) {
+    return Number(info.lastInsertRowid);
+  }
+  const existing = db
+    .prepare('SELECT id FROM publishing_jobs WHERE idempotency_key = ?')
+    .get(idempotencyKey) as { id: number } | undefined;
+  if (existing) return existing.id;
+  throw new Error('Failed to enqueue deterministic worker job.');
 }
 
 export function reclaimExpiredWorkerLeases(db: Database.Database): number {

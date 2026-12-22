@@ -18,7 +18,30 @@ Hardware target: **Windows 11 · NVIDIA RTX 3060 · 16 GB RAM · Local Ollama**
    ```
 4. Run `install-worker.bat`.
 5. In the Studio web dashboard -> **Local Workers**, create a worker device token (`wkt_...`) and paste it into `C:\AIChannelWorker\.env` alongside your `CLOUD_API_URL`.
-6. Start interactively with `start-worker.bat`, or install auto-start on boot via elevated PowerShell:
+6. Start interactively with `start-worker.bat`, or install headless auto-start after Windows login (no browser, hidden window, auto-restart on failure) via elevated PowerShell:
    ```powershell
    powershell -ExecutionPolicy Bypass -File C:\AIChannelWorker\register-task.ps1
+   Start-ScheduledTask -TaskName AIChannelLocalWorker
    ```
+
+## Headless Management Commands (PowerShell)
+```powershell
+# Check status
+Get-ScheduledTask -TaskName AIChannelLocalWorker | Get-ScheduledTaskInfo
+
+# Tail structured rotating logs (tokens are automatically redacted)
+Get-Content -Path C:\AIChannelWorker\logs\worker.log -Tail 50 -Wait
+
+# Stop safely / restart
+Stop-ScheduledTask -TaskName AIChannelLocalWorker
+Start-ScheduledTask -TaskName AIChannelLocalWorker
+
+# Remove auto-start task
+powershell -ExecutionPolicy Bypass -File C:\AIChannelWorker\register-task.ps1 -Unregister
+```
+
+## Offline Recovery & Security
+- Monitors both **internet reachability** and **local Ollama** (`/api/tags`) health on every poll cycle.
+- Uses exponential backoff when the backend is unreachable.
+- Persists finished job results to `work\pending_completions.json` if the connection drops during upload/completion and replays them automatically once online (idempotent via `idempotency_key`).
+- Redacts `Bearer`, `wkt_`, `AIza`, and `EA...` tokens from rotating disk logs (`logs\worker.log`) and heartbeat log tails.

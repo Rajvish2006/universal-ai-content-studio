@@ -1,13 +1,24 @@
 import type Database from 'better-sqlite3';
 import { config } from '../config.ts';
-import { addOwnerLog, getOrInitUserSettings, nowIso, recordUsageEntry } from '../db.ts';
+import { addOwnerLog, createNotification, getOrInitUserSettings, nowIso, recordUsageEntry } from '../db.ts';
 import { generateDraftWithProviderFallback, generateLongFormVideoDraft } from './llm.ts';
+import { getDefaultGeminiModel } from './geminiGateway.ts';
 import { runPersistentRenderJob } from './media.ts';
 import { publishToInstagramReel, publishToYouTube, createDeterministicIdempotencyKey } from './publishing.ts';
 import { buildTrainedPromptBlock, resolveEffectiveTrainingProfile } from './training.ts';
 import { runContentQualityGate } from './qualityGate.ts';
 import { reclaimExpiredWorkerLeases } from './workerQueue.ts';
 import { getChannelLocalDayStartIso, getLocalDatePartsInTimezone, parseHHMM } from './timezone.ts';
+import {
+  checkConnectivity,
+  classifyPublishError,
+  getRuntimeState,
+  setAutomationState,
+  type AutomationState,
+  type ConnectivitySnapshot,
+} from './connectivity.ts';
+import { discoverNicheTrends } from './research.ts';
+import { dispatchDailyReportForOwner } from './reports.ts';
 
 let workerPaused = false;
 let workerActive = false;
@@ -18,6 +29,24 @@ export function isSchedulerPaused(): boolean {
 
 export function setSchedulerPaused(paused: boolean): void {
   workerPaused = paused;
+}
+
+export function getAutomationRuntimeControl(db: Database.Database): AutomationState {
+  try {
+    return getRuntimeState(db).automation_state;
+  } catch {
+    return workerPaused ? 'paused' : 'running';
+  }
+}
+
+export function setAutomationRuntimeControl(
+  db: Database.Database,
+  state: AutomationState,
+  note?: string | null,
+): AutomationState {
+  const updated = setAutomationState(db, state, note);
+  workerPaused = state !== 'running';
+  return updated.automation_state;
 }
 
 function normalizeRenderFormatMode(raw?: string | null): 'shorts' | 'long_form' | 'storyteller' {
@@ -55,27 +84,83 @@ export function isWithinChannelPublishWindow(channel: {
   }
 }
 
+export function promoteStalledLocalWorkerJobsForCloudChannels(db: Database.Database, channelId?: number): number {
+  const now = nowIso();
+  const res = channelId
+    ? db
+        .prepare(
+          `UPDATE publishing_jobs
+           SET execution_target = 'cloud',
+               stage = 'queued_render',
+               error = NULL,
+               next_retry_at = NULL,
+               updated_at = ?
+           WHERE channel_id = ?
+             AND status IN ('pending', 'scheduled')
+             AND stage = 'awaiting_local_worker'
+             AND EXISTS (
+               SELECT 1 FROM channels c
+               WHERE c.id = publishing_jobs.channel_id AND c.execution_preference = 'cloud'
+             )`,
+        )
+        .run(now, channelId)
+    : db
+        .prepare(
+          `UPDATE publishing_jobs
+           SET execution_target = 'cloud',
+               stage = 'queued_render',
+               error = NULL,
+               next_retry_at = NULL,
+               updated_at = ?
+           WHERE status IN ('pending', 'scheduled')
+             AND stage = 'awaiting_local_worker'
+             AND EXISTS (
+               SELECT 1 FROM channels c
+               WHERE c.id = publishing_jobs.channel_id AND c.execution_preference = 'cloud'
+             )`,
+        )
+        .run(now);
+  return res.changes;
+}
+
 export function recoverInterruptedJobs(db: Database.Database): number {
   const now = nowIso();
   const running = db
-    .prepare("SELECT id, owner_uid, channel_id, job_type, history_json FROM publishing_jobs WHERE status = 'running'")
-    .all() as Array<{ id: number; owner_uid: string; channel_id: number; job_type: string; history_json: string }>;
+    .prepare(
+      "SELECT id, owner_uid, channel_id, job_type, status, history_json FROM publishing_jobs WHERE status IN ('running', 'generating', 'rendering', 'uploading')",
+    )
+    .all() as Array<{
+    id: number;
+    owner_uid: string;
+    channel_id: number;
+    job_type: string;
+    status: string;
+    history_json: string;
+  }>;
 
   for (const job of running) {
     const history = JSON.parse(job.history_json || '[]') as Array<{ at: string; event: string }>;
-    history.push({ at: now, event: 'Recovered after server restart; reset from interrupted running state.' });
+    const isPublish = job.job_type.startsWith('publish_') || job.status === 'uploading';
+    // Interrupted uploads move to needs_review so we NEVER blind-duplicate a post after a crash/restart.
+    const nextStatus = isPublish ? 'needs_review' : 'pending';
+    const stage = isPublish ? 'interrupted_upload_review' : 'recovered_after_restart';
+    const errorMsg = isPublish
+      ? 'Server restarted while uploading was in progress. Verify platform status before retrying to avoid duplicate uploads.'
+      : null;
+    const reason = isPublish
+      ? 'Interrupted during upload; manual/API verification required before retry'
+      : `Resumed from interrupted ${job.status} state after restart`;
 
-    const nextStatus = job.job_type.startsWith('publish_') ? 'failed' : 'pending';
-    const errorMsg =
-      job.job_type.startsWith('publish_')
-        ? 'Server restarted while publishing was in progress. Verify platform status and retry safely.'
-        : null;
+    history.push({ at: now, event: `Recovered after restart (${job.status} -> ${nextStatus}).` });
 
     db.prepare(
-      'UPDATE publishing_jobs SET status = ?, error = COALESCE(?, error), history_json = ?, updated_at = ? WHERE id = ?',
-    ).run(nextStatus, errorMsg, JSON.stringify(history.slice(-30)), now, job.id);
+      `UPDATE publishing_jobs
+       SET status = ?, stage = ?, error = COALESCE(?, error), status_reason = ?,
+           history_json = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(nextStatus, stage, errorMsg, reason, JSON.stringify(history.slice(-30)), now, job.id);
 
-    addOwnerLog(db, job.owner_uid, 'scheduler', `Recovered interrupted job #${job.id} -> ${nextStatus}`, job.channel_id, 'WARN');
+    addOwnerLog(db, job.owner_uid, 'scheduler', `Recovered interrupted job #${job.id} (${job.status} -> ${nextStatus})`, job.channel_id, 'WARN');
   }
 
   // Restore any already-rendered project erroneously marked 'failed' only because an upload/publish failed
@@ -113,21 +198,142 @@ export function recoverInterruptedJobs(db: Database.Database): number {
     .prepare(
       `UPDATE publishing_jobs
        SET status = 'pending', error = NULL, next_retry_at = NULL, stage = 'queued_render', updated_at = ?
-       WHERE status IN ('pending', 'failed')
+       WHERE status IN ('pending', 'scheduled', 'failed')
          AND job_type IN ('generate', 'render')
          AND (error LIKE '%no such column: format_mode%' OR error LIKE '%no such column: target_executor%')`,
     )
     .run(now);
 
-  return running.length + restored.changes + orphanedReadyReset.changes + requeuedSchemaBugJobs.changes;
+  const promotedToCloud = promoteStalledLocalWorkerJobsForCloudChannels(db);
+
+  return running.length + restored.changes + orphanedReadyReset.changes + requeuedSchemaBugJobs.changes + promotedToCloud;
 }
 
-export async function processNextPendingJob(db: Database.Database, chainNext = true): Promise<boolean> {
+export function resumeWaitingForInternetJobs(
+  db: Database.Database,
+  snapshot: ConnectivitySnapshot,
+): { resumed: number; skippedAuth: number; remainingOffline: number } {
+  if (!db.open || !snapshot.internet_online) {
+    const waitingCount = (
+      db.prepare("SELECT COUNT(*) as c FROM publishing_jobs WHERE status = 'waiting_for_internet'").get() as { c: number }
+    ).c;
+    return { resumed: 0, skippedAuth: 0, remainingOffline: waitingCount };
+  }
+
+  const now = nowIso();
+  const waiting = db
+    .prepare(
+      `SELECT id, owner_uid, channel_id, content_id, job_type, original_scheduled_at, scheduled_at, history_json
+       FROM publishing_jobs
+       WHERE status = 'waiting_for_internet'
+       ORDER BY COALESCE(original_scheduled_at, scheduled_at, created_at) ASC`,
+    )
+    .all() as Array<{
+    id: number;
+    owner_uid: string;
+    channel_id: number;
+    content_id: number | null;
+    job_type: string;
+    original_scheduled_at: string | null;
+    scheduled_at: string | null;
+    history_json: string;
+  }>;
+
+  let resumed = 0;
+  let skippedAuth = 0;
+  let remainingOffline = 0;
+
+  for (const job of waiting) {
+    const platform = job.job_type === 'publish_youtube' ? 'youtube' : job.job_type === 'publish_instagram' ? 'instagram' : null;
+    if (platform === 'youtube' && snapshot.youtube_api_status !== 'available') {
+      remainingOffline += 1;
+      continue;
+    }
+    if (platform === 'instagram' && snapshot.instagram_api_status !== 'available') {
+      remainingOffline += 1;
+      continue;
+    }
+
+    if (platform) {
+      const oauth = db
+        .prepare('SELECT connected FROM platform_accounts WHERE channel_id = ? AND owner_uid = ?')
+        .get(job.channel_id, job.owner_uid) as { connected: number } | undefined;
+      if (!oauth?.connected) {
+        db.prepare(
+          `UPDATE publishing_jobs
+           SET status = 'needs_review', stage = 'oauth_required', is_permanent_error = 1,
+               last_error_code = 'AUTH_MISSING',
+               error = 'Reconnect this channel via OAuth before publishing.',
+               status_reason = 'Internet recovered, but channel OAuth account is disconnected.',
+               updated_at = ?
+           WHERE id = ?`,
+        ).run(now, job.id);
+        skippedAuth += 1;
+        continue;
+      }
+    }
+
+    const history = JSON.parse(job.history_json || '[]') as Array<{ at: string; event: string }>;
+    history.push({ at: now, event: 'Internet & platform API recovered; requeued while preserving original_scheduled_at.' });
+
+    db.prepare(
+      `UPDATE publishing_jobs
+       SET status = 'scheduled', stage = 'recovered_online_queued',
+           original_scheduled_at = COALESCE(original_scheduled_at, scheduled_at),
+           network_blocked_at = NULL, next_retry_at = NULL,
+           status_reason = 'Internet & platform API available; queued for publish.',
+           history_json = ?, updated_at = ?
+       WHERE id = ? AND status = 'waiting_for_internet'`,
+    ).run(JSON.stringify(history.slice(-30)), now, job.id);
+    addOwnerLog(db, job.owner_uid, 'connectivity', `Job #${job.id} resumed from waiting_for_internet -> scheduled`, job.channel_id);
+    resumed += 1;
+  }
+
+  return { resumed, skippedAuth, remainingOffline };
+}
+
+export async function checkConnectivityAndResume(
+  db: Database.Database,
+  options: { force?: boolean; ollamaUrl?: string; fetchFn?: typeof fetch } = {},
+): Promise<{ snapshot: ConnectivitySnapshot; recovery: { resumed: number; skippedAuth: number; remainingOffline: number } }> {
+  const snapshot = await checkConnectivity(db, {
+    force: options.force,
+    ollamaUrl: options.ollamaUrl,
+    fetchFn: options.fetchFn,
+  });
+  const recovery = snapshot.internet_online
+    ? resumeWaitingForInternetJobs(db, snapshot)
+    : {
+        resumed: 0,
+        skippedAuth: 0,
+        remainingOffline: (
+          db.prepare("SELECT COUNT(*) as c FROM publishing_jobs WHERE status = 'waiting_for_internet'").get() as { c: number }
+        ).c,
+      };
+  return { snapshot, recovery };
+}
+
+export interface ProcessJobOptions {
+  fetchFn?: typeof fetch;
+  connectivityOverride?: {
+    internet_online: boolean;
+    youtube_api_status?: 'available' | 'unavailable' | 'degraded' | 'unknown';
+    instagram_api_status?: 'available' | 'unavailable' | 'degraded' | 'unknown';
+  };
+}
+
+export async function processNextPendingJob(
+  db: Database.Database,
+  chainNext = true,
+  options: ProcessJobOptions = {},
+): Promise<boolean> {
   if (workerPaused || workerActive || !db.open) return false;
+  if (getAutomationRuntimeControl(db) !== 'running') return false;
   workerActive = true;
 
   try {
     reclaimExpiredWorkerLeases(db);
+    promoteStalledLocalWorkerJobsForCloudChannels(db);
     const now = nowIso();
     const candidates = db
       .prepare(
@@ -182,11 +388,14 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
       content_format?: string;
       execution_preference?: string;
       default_privacy_status?: string;
+      ai_model_override?: string;
     };
 
     const isJobRunnable = (
       cand: (typeof candidates)[number],
-    ): { ok: true; channel: ChannelSchedulerRow } | { ok: false; missingChannel?: boolean; oauthRequired?: boolean } => {
+    ):
+      | { ok: true; channel: ChannelSchedulerRow }
+      | { ok: false; missingChannel?: boolean; oauthRequired?: boolean; unapprovedDraft?: boolean; offlineBlocked?: string; alreadyPublished?: string } => {
       const ch = db
         .prepare('SELECT * FROM channels WHERE id = ? AND owner_uid = ?')
         .get(cand.channel_id, cand.owner_uid) as ChannelSchedulerRow | undefined;
@@ -200,6 +409,25 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
       }
 
       if (cand.job_type.startsWith('publish_')) {
+        if (cand.content_id) {
+          const projCheck = db
+            .prepare('SELECT approval_status FROM content_projects WHERE id = ? AND owner_uid = ?')
+            .get(cand.content_id, cand.owner_uid) as { approval_status?: string } | undefined;
+          if (!projCheck || projCheck.approval_status !== 'approved') {
+            return { ok: false, unapprovedDraft: true };
+          }
+          const platformKey = cand.job_type === 'publish_youtube' ? 'youtube' : 'instagram';
+          const alreadyPub = db
+            .prepare(
+              'SELECT platform_post_id, platform_url FROM published_posts WHERE owner_uid = ? AND channel_id = ? AND content_id = ? AND platform = ?',
+            )
+            .get(cand.owner_uid, ch.id, cand.content_id, platformKey) as
+            | { platform_post_id: string; platform_url: string }
+            | undefined;
+          if (alreadyPub?.platform_post_id) {
+            return { ok: false, alreadyPublished: alreadyPub.platform_url || alreadyPub.platform_post_id };
+          }
+        }
         const oauthAcc = db
           .prepare('SELECT connected FROM platform_accounts WHERE channel_id = ? AND owner_uid = ?')
           .get(ch.id, cand.owner_uid) as { connected: number } | undefined;
@@ -208,6 +436,18 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
         }
         if (!userSettings.automation_enabled || userSettings.simulation_mode) {
           return { ok: false };
+        }
+        const conn = options.connectivityOverride;
+        if (conn) {
+          if (!conn.internet_online) {
+            return { ok: false, offlineBlocked: 'Internet is offline; waiting to publish.' };
+          }
+          if (cand.job_type === 'publish_youtube' && conn.youtube_api_status && conn.youtube_api_status !== 'available') {
+            return { ok: false, offlineBlocked: `YouTube API is ${conn.youtube_api_status}; waiting to publish.` };
+          }
+          if (cand.job_type === 'publish_instagram' && conn.instagram_api_status && conn.instagram_api_status !== 'available') {
+            return { ok: false, offlineBlocked: `Instagram Graph API is ${conn.instagram_api_status}; waiting to publish.` };
+          }
         }
         if (!isWithinChannelPublishWindow(ch)) {
           return { ok: false };
@@ -236,27 +476,67 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
         channel = check.channel;
         break;
       } else if ('missingChannel' in check && check.missingChannel) {
-        db.prepare("UPDATE publishing_jobs SET status = 'failed', error = 'Channel no longer exists', updated_at = ? WHERE id = ?").run(
-          nowIso(),
-          cand.id,
-        );
+        db.prepare(
+          "UPDATE publishing_jobs SET status = 'failed', is_permanent_error = 1, last_error_code = 'MISSING_CHANNEL', error = 'Channel no longer exists', status_reason = 'Channel deleted', updated_at = ? WHERE id = ?",
+        ).run(nowIso(), cand.id);
+        return true;
+      } else if ('alreadyPublished' in check && check.alreadyPublished) {
+        db.prepare(
+          "UPDATE publishing_jobs SET status = 'published', stage = 'deduplicated_existing', progress = 100, status_reason = 'Already published; duplicate upload skipped.', platform_url = COALESCE(platform_url, ?), external_post_url = COALESCE(external_post_url, ?), updated_at = ? WHERE id = ?",
+        ).run(check.alreadyPublished, check.alreadyPublished, nowIso(), cand.id);
+        return true;
+      } else if ('unapprovedDraft' in check && check.unapprovedDraft) {
+        db.prepare(
+          "UPDATE publishing_jobs SET status = 'needs_review', stage = 'approval_required', status_reason = 'Blocked auto-publish: draft is not approved.', updated_at = ? WHERE id = ?",
+        ).run(nowIso(), cand.id);
+        addOwnerLog(db, cand.owner_uid, 'scheduler', `Publish job #${cand.id} held in needs_review: content is not approved.`, cand.channel_id, 'WARN');
         return true;
       } else if ('oauthRequired' in check && check.oauthRequired) {
         db.prepare(
-          "UPDATE publishing_jobs SET status = 'failed', stage = 'oauth_required', error = 'Connect this channel via OAuth before publishing.', updated_at = ? WHERE id = ?",
+          "UPDATE publishing_jobs SET status = 'needs_review', stage = 'oauth_required', is_permanent_error = 1, last_error_code = 'AUTH_MISSING', error = 'Connect this channel via OAuth before publishing.', status_reason = 'Channel OAuth disconnected; reconnect required.', updated_at = ? WHERE id = ?",
         ).run(nowIso(), cand.id);
-        addOwnerLog(db, cand.owner_uid, 'scheduler', `Publish job #${cand.id} paused: connect OAuth in Channels first.`, cand.channel_id, 'WARN');
+        addOwnerLog(db, cand.owner_uid, 'scheduler', `Publish job #${cand.id} moved to needs_review: connect OAuth in Channels first.`, cand.channel_id, 'WARN');
+        return true;
+      } else if ('offlineBlocked' in check && check.offlineBlocked) {
+        const tsOff = nowIso();
+        db.prepare(
+          `UPDATE publishing_jobs
+           SET status = 'waiting_for_internet',
+               stage = 'waiting_for_internet',
+               original_scheduled_at = COALESCE(original_scheduled_at, scheduled_at),
+               network_blocked_at = COALESCE(network_blocked_at, ?),
+               status_reason = ?,
+               updated_at = ?
+           WHERE id = ?`,
+        ).run(tsOff, check.offlineBlocked, tsOff, cand.id);
+        addOwnerLog(db, cand.owner_uid, 'connectivity', `Publish job #${cand.id} queued in waiting_for_internet: ${check.offlineBlocked}`, cand.channel_id, 'WARN');
         return true;
       }
     }
 
     if (!job || !channel) return false;
 
+    const activeStatus =
+      job.job_type === 'generate'
+        ? 'generating'
+        : job.job_type === 'render'
+          ? 'rendering'
+          : job.job_type.startsWith('publish_')
+            ? 'uploading'
+            : 'running';
+
     const history = JSON.parse(job.history_json || '[]') as Array<{ at: string; event: string }>;
-    history.push({ at: now, event: `Worker picked up ${job.job_type} (attempt ${job.attempts + 1})` });
-    db.prepare(
-      "UPDATE publishing_jobs SET status = 'running', stage = ?, attempts = attempts + 1, history_json = ?, updated_at = ? WHERE id = ?",
-    ).run(job.job_type, JSON.stringify(history.slice(-30)), now, job.id);
+    history.push({ at: now, event: `Worker picked up ${job.job_type} -> ${activeStatus} (attempt ${job.attempts + 1})` });
+    const claimResult = db
+      .prepare(
+        `UPDATE publishing_jobs
+         SET status = ?, stage = ?, attempts = attempts + 1,
+             original_scheduled_at = COALESCE(original_scheduled_at, scheduled_at),
+             history_json = ?, updated_at = ?
+         WHERE id = ? AND status IN ('pending', 'scheduled')`,
+      )
+      .run(activeStatus, job.job_type, JSON.stringify(history.slice(-30)), now, job.id);
+    if (claimResult.changes === 0) return false;
 
     try {
       if (job.job_type === 'generate' && job.content_id) {
@@ -315,12 +595,20 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
           explicitProfileId: project.training_profile_id ?? channel.training_profile_id,
         });
         const trainedContext = buildTrainedPromptBlock(trainingProfile);
-        const providerName = (project.provider_name || userSettings.llm_provider || 'gemini') as 'gemini' | 'ollama';
-        const fallbackGeminiModel = (userSettings.gemini_model || config.geminiModel || config.geminiAgentModel || 'gemini-4-hydrogen').trim();
+        const effectiveRoutingMode = String(userSettings.routing_mode || 'intelligent');
+        const providerName: 'gemini' | 'ollama' =
+          config.enableLegacyOllama &&
+          (effectiveRoutingMode === 'ollama_only' || effectiveRoutingMode === 'ollama_preferred')
+            ? 'ollama'
+            : !config.enableLegacyOllama
+              ? 'gemini'
+              : ((project.provider_name || userSettings.llm_provider || 'gemini') as 'gemini' | 'ollama');
+        const fallbackGeminiModel = (userSettings.gemini_model || getDefaultGeminiModel()).trim();
         const effectiveOllamaModel =
-          providerName === 'ollama' && trainingProfile?.ollama_custom_model
+          channel.ai_model_override?.trim() ||
+          (providerName === 'ollama' && trainingProfile?.ollama_custom_model
             ? trainingProfile.ollama_custom_model
-            : userSettings.ollama_model;
+            : userSettings.ollama_model);
 
         const projectFormatMode = normalizeRenderFormatMode(
           (project as { content_format?: string }).content_format || channel.content_format,
@@ -355,18 +643,28 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
             ? await generateLongFormVideoDraft({
                 input: draftInput,
                 primaryProvider: providerName,
+                routingMode: effectiveRoutingMode,
                 geminiModel: fallbackGeminiModel,
                 ollamaUrl: userSettings.ollama_url,
                 ollamaModel: effectiveOllamaModel,
+                allowCloudFallback: effectiveRoutingMode !== 'ollama_only' && Boolean(userSettings.cloud_fallback_enabled ?? 1),
+                allowLocalFallback: effectiveRoutingMode !== 'gemini_only' && Boolean(userSettings.local_fallback_enabled ?? 1),
+                timeoutMs: Number(userSettings.ollama_timeout_ms || 45000),
                 freeTierOnly: Boolean(userSettings.free_tier_only),
               })
             : await generateDraftWithProviderFallback({
                 input: draftInput,
                 primaryProvider: providerName,
+                routingMode: effectiveRoutingMode,
                 geminiModel: fallbackGeminiModel,
                 ollamaUrl: userSettings.ollama_url,
                 ollamaModel: effectiveOllamaModel,
-                modelOverride: project.model_id || (providerName === 'gemini' ? fallbackGeminiModel : effectiveOllamaModel || undefined),
+                allowCloudFallback: effectiveRoutingMode !== 'ollama_only' && Boolean(userSettings.cloud_fallback_enabled ?? 1),
+                allowLocalFallback: effectiveRoutingMode !== 'gemini_only' && Boolean(userSettings.local_fallback_enabled ?? 1),
+                modelOverride:
+                  channel.ai_model_override?.trim() ||
+                  project.model_id ||
+                  (providerName === 'gemini' ? fallbackGeminiModel : effectiveOllamaModel || undefined),
                 freeTierOnly: Boolean(userSettings.free_tier_only),
               });
 
@@ -430,13 +728,20 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
 
         if (project.auto_render === 1) {
           db.prepare(
-            `INSERT INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, idempotency_key, created_at, updated_at)
+            `INSERT OR IGNORE INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, idempotency_key, created_at, updated_at)
              VALUES (?, ?, ?, 'render', 'pending', 'queued_render', 0, ?, ?, ?)`,
           ).run(
             job.owner_uid,
             channel.id,
             project.id,
-            createDeterministicIdempotencyKey(`auto-render-${project.id}`),
+            createDeterministicIdempotencyKey({
+              ownerUid: job.owner_uid,
+              channelId: channel.id,
+              contentId: project.id,
+              platform: channel.platform,
+              jobType: 'render',
+              scheduledSlot: 'auto',
+            }),
             ts,
             ts,
           );
@@ -596,7 +901,14 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
               channel.id,
               job.content_id,
               project.scheduled_publish_at || ts,
-              createDeterministicIdempotencyKey(`auto-pub-yt-${job.content_id}`),
+              createDeterministicIdempotencyKey({
+                ownerUid: job.owner_uid,
+                channelId: channel.id,
+                contentId: job.content_id,
+                platform: 'youtube',
+                jobType: 'publish_youtube',
+                scheduledSlot: project.scheduled_publish_at || 'auto',
+              }),
               ts,
               ts,
             );
@@ -609,7 +921,14 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
               channel.id,
               job.content_id,
               project.scheduled_publish_at || ts,
-              createDeterministicIdempotencyKey(`auto-pub-ig-${job.content_id}`),
+              createDeterministicIdempotencyKey({
+                ownerUid: job.owner_uid,
+                channelId: channel.id,
+                contentId: job.content_id,
+                platform: 'instagram',
+                jobType: 'publish_instagram',
+                scheduledSlot: project.scheduled_publish_at || 'auto',
+              }),
               ts,
               ts,
             );
@@ -622,47 +941,158 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
             ? 'public'
             : 'private') as 'public' | 'unlisted' | 'private';
 
-        await publishToYouTube(db, job.owner_uid, job.content_id, {
-          confirmLive: true,
-          privacyStatus: configuredPrivacy,
-          uploadSubtitles: true,
-          uploadThumbnail: true,
-        });
-        db.prepare("UPDATE publishing_jobs SET status = 'published', stage = 'published', progress = 100, updated_at = ? WHERE id = ?").run(
+        const pubRes = await publishToYouTube(
+          db,
+          job.owner_uid,
+          job.content_id,
+          {
+            confirmLive: true,
+            privacyStatus: configuredPrivacy,
+            uploadSubtitles: true,
+            uploadThumbnail: true,
+          },
+          options.fetchFn || fetch,
+        );
+        db.prepare(
+          `UPDATE publishing_jobs
+           SET status = 'published', stage = 'published', progress = 100,
+               external_post_id = COALESCE(?, external_post_id),
+               external_post_url = COALESCE(?, external_post_url),
+               network_blocked_at = NULL, error = NULL, last_error_code = NULL,
+               is_permanent_error = 0, status_reason = 'Published to YouTube', updated_at = ?
+           WHERE id = ?`,
+        ).run(
+          'video_id' in pubRes ? pubRes.video_id : null,
+          'video_url' in pubRes ? pubRes.video_url : null,
           nowIso(),
           job.id,
         );
       } else if (job.job_type === 'publish_instagram' && job.content_id) {
-        await publishToInstagramReel(db, job.owner_uid, job.content_id, {
-          confirmLive: true,
-          includeSubtitlesInCaption: true,
-        });
-        db.prepare("UPDATE publishing_jobs SET status = 'published', stage = 'published', progress = 100, updated_at = ? WHERE id = ?").run(
+        const pubRes = await publishToInstagramReel(
+          db,
+          job.owner_uid,
+          job.content_id,
+          {
+            confirmLive: true,
+            includeSubtitlesInCaption: true,
+          },
+          options.fetchFn || fetch,
+        );
+        db.prepare(
+          `UPDATE publishing_jobs
+           SET status = 'published', stage = 'published', progress = 100,
+               external_post_id = COALESCE(?, external_post_id),
+               external_post_url = COALESCE(?, external_post_url),
+               network_blocked_at = NULL, error = NULL, last_error_code = NULL,
+               is_permanent_error = 0, status_reason = 'Published to Instagram Reels', updated_at = ?
+           WHERE id = ?`,
+        ).run(
+          'media_id' in pubRes ? pubRes.media_id : null,
+          'permalink' in pubRes ? pubRes.permalink : null,
           nowIso(),
           job.id,
         );
       }
       return true;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      if (!db.open) return false;
+      const classified = classifyPublishError(err);
       const nextAttempts = job.attempts + 1;
-      const isPublishOauthMissing = job.job_type.startsWith('publish_') && /oauth|connect this/i.test(msg);
-      const canRetry = !isPublishOauthMissing && nextAttempts < job.max_attempts && !/canceled/i.test(msg);
-      const backoffSeconds = 30 * Math.pow(2, nextAttempts);
-      const nextRetryAt = canRetry ? new Date(Date.now() + backoffSeconds * 1000).toISOString() : null;
       const ts = nowIso();
+
+      if (classified.kind === 'duplicate') {
+        db.prepare(
+          `UPDATE publishing_jobs
+           SET status = 'needs_review', stage = 'duplicate_blocked', last_error_code = ?,
+               is_permanent_error = 1, error = ?, status_reason = 'Duplicate upload prevented', updated_at = ?
+           WHERE id = ?`,
+        ).run(classified.code, classified.message.slice(0, 800), ts, job.id);
+        addOwnerLog(db, job.owner_uid, 'scheduler', `Job #${job.id} blocked duplicate upload: ${classified.message}`, channel.id, 'WARN');
+        return true;
+      }
+
+      if (job.job_type.startsWith('publish_') && classified.shouldWaitForInternet) {
+        const backoffSeconds = Math.min(3600, 30 * Math.pow(2, nextAttempts));
+        const nextRetryAt = new Date(Date.now() + backoffSeconds * 1000).toISOString();
+        db.prepare(
+          `UPDATE publishing_jobs
+           SET status = 'waiting_for_internet',
+               stage = 'waiting_for_internet',
+               original_scheduled_at = COALESCE(original_scheduled_at, scheduled_at),
+               network_blocked_at = COALESCE(network_blocked_at, ?),
+               last_error_code = ?,
+               is_permanent_error = 0,
+               error = ?,
+               status_reason = 'Network unavailable during publish; preserved for automatic retry on reconnect.',
+               next_retry_at = ?,
+               updated_at = ?
+           WHERE id = ?`,
+        ).run(ts, classified.code, classified.message.slice(0, 800), nextRetryAt, ts, job.id);
+        addOwnerLog(db, job.owner_uid, 'connectivity', `Publish job #${job.id} moved to waiting_for_internet: ${classified.message}`, channel.id, 'WARN');
+        return true;
+      }
+
+      if (classified.shouldMoveToReview || !classified.retryable) {
+        db.prepare(
+          `UPDATE publishing_jobs
+           SET status = 'needs_review',
+               stage = CASE WHEN ? = 'permanent_auth' THEN 'oauth_required' ELSE 'needs_review' END,
+               last_error_code = ?,
+               is_permanent_error = 1,
+               error = ?,
+               status_reason = ?,
+               next_retry_at = NULL,
+               updated_at = ?
+           WHERE id = ?`,
+        ).run(
+          classified.kind,
+          classified.code,
+          classified.message.slice(0, 800),
+          classified.kind === 'permanent_auth'
+            ? 'Permanent auth error; automatic retries stopped. Reconnect account.'
+            : 'Permanent error; review required before retry.',
+          ts,
+          job.id,
+        );
+        createNotification(db, {
+          ownerUid: job.owner_uid,
+          channelId: channel.id,
+          contentId: job.content_id ?? undefined,
+          severity: 'warning',
+          category: 'publishing',
+          title: `Job #${job.id} needs review (${classified.code})`,
+          message: classified.message.slice(0, 400),
+        });
+        addOwnerLog(db, job.owner_uid, 'scheduler', `Job #${job.id} moved to needs_review (${classified.code}): ${classified.message}`, channel.id, 'ERROR');
+        return true;
+      }
+
+      const canRetry = nextAttempts < job.max_attempts && !/canceled/i.test(classified.message);
+      const backoffSeconds = Math.min(3600, 30 * Math.pow(2, nextAttempts));
+      const nextRetryAt = canRetry ? new Date(Date.now() + backoffSeconds * 1000).toISOString() : null;
       db.prepare(
-        `UPDATE publishing_jobs SET status = ?, stage = CASE WHEN ? THEN 'oauth_required' ELSE stage END, error = ?, next_retry_at = ?, updated_at = ? WHERE id = ?`,
-      ).run(canRetry ? 'pending' : 'failed', isPublishOauthMissing ? 1 : 0, msg.slice(0, 800), nextRetryAt, ts, job.id);
+        `UPDATE publishing_jobs
+         SET status = ?, last_error_code = ?, is_permanent_error = 0,
+             error = ?, status_reason = ?, next_retry_at = ?, updated_at = ?
+         WHERE id = ?`,
+      ).run(
+        canRetry ? 'pending' : 'failed',
+        classified.code,
+        classified.message.slice(0, 800),
+        canRetry ? `Retry scheduled in ${backoffSeconds}s (${classified.code})` : `Exhausted ${job.max_attempts} retries (${classified.code})`,
+        nextRetryAt,
+        ts,
+        job.id,
+      );
       if (job.content_id && !canRetry && !job.job_type.startsWith('publish_')) {
         db.prepare("UPDATE content_projects SET status = 'failed', updated_at = ? WHERE id = ?").run(ts, job.content_id);
       }
-      addOwnerLog(db, job.owner_uid, 'scheduler', `Job #${job.id} error: ${msg}`, channel.id, 'ERROR');
+      addOwnerLog(db, job.owner_uid, 'scheduler', `Job #${job.id} error (${classified.code}): ${classified.message}`, channel.id, 'ERROR');
       return true;
     }
   } finally {
     workerActive = false;
-    if (chainNext && !workerPaused && db.open) {
+    if (chainNext && !workerPaused && db.open && getAutomationRuntimeControl(db) === 'running') {
       const nowCheck = nowIso();
       const hasMore = db
         .prepare(
@@ -684,4 +1114,250 @@ export async function processNextPendingJob(db: Database.Database, chainNext = t
       }
     }
   }
+}
+
+export interface DailyWorkflowResult {
+  started_at: string;
+  internet_online: boolean;
+  ollama_online: boolean;
+  channels_processed: number;
+  trends_discovered: number;
+  drafts_queued: number;
+  waiting_for_internet_resumed: number;
+  report_status: string | null;
+  channel_summaries: Array<{
+    channel_id: number;
+    channel_name: string;
+    platform: string;
+    action: string;
+    trends_found: number;
+    draft_id: number | null;
+    job_id: number | null;
+  }>;
+}
+
+export async function runDailyWorkflowForOwner(
+  db: Database.Database,
+  ownerUid: string,
+  options: {
+    channelId?: number;
+    includeReport?: boolean;
+    fetchFn?: typeof fetch;
+    connectivityOverride?: ConnectivitySnapshot;
+  } = {},
+): Promise<DailyWorkflowResult> {
+  const startedAt = nowIso();
+  const { snapshot, recovery } = options.connectivityOverride
+    ? {
+        snapshot: options.connectivityOverride,
+        recovery: resumeWaitingForInternetJobs(db, options.connectivityOverride),
+      }
+    : await checkConnectivityAndResume(db, { force: true, fetchFn: options.fetchFn });
+
+  const userSettings = getOrInitUserSettings(db, ownerUid);
+  const channels = options.channelId
+    ? (db
+        .prepare('SELECT * FROM channels WHERE owner_uid = ? AND id = ? AND active = 1')
+        .all(ownerUid, options.channelId) as Array<Record<string, unknown>>)
+    : (db
+        .prepare("SELECT * FROM channels WHERE owner_uid = ? AND active = 1 AND automation_mode != 'manual' ORDER BY id ASC")
+        .all(ownerUid) as Array<Record<string, unknown>>);
+
+  const channelSummaries: DailyWorkflowResult['channel_summaries'] = [];
+  let totalTrends = 0;
+  let totalDraftsQueued = 0;
+
+  for (const ch of channels) {
+    const chId = Number(ch.id);
+    const chName = String(ch.name || `Channel ${chId}`);
+    const platform = String(ch.platform || 'youtube');
+    const tz = String(ch.timezone || userSettings.timezone || 'Asia/Kolkata');
+    const postsPerDay = Math.max(1, Number(ch.posts_per_day || 1));
+    const localDayStart = getChannelLocalDayStartIso(tz);
+    const localDateKey = getLocalDatePartsInTimezone(new Date(), tz).dateKey;
+
+    const existingToday = (
+      db
+        .prepare(
+          `SELECT COUNT(*) as c FROM content_projects
+           WHERE owner_uid = ? AND channel_id = ? AND created_at >= ? AND status != 'canceled'`,
+        )
+        .get(ownerUid, chId, localDayStart) as { c: number }
+    ).c;
+
+    if (existingToday >= postsPerDay) {
+      channelSummaries.push({
+        channel_id: chId,
+        channel_name: chName,
+        platform,
+        action: `daily_target_met (${existingToday}/${postsPerDay})`,
+        trends_found: 0,
+        draft_id: null,
+        job_id: null,
+      });
+      continue;
+    }
+
+    let trendsFound = 0;
+    let selectedTrendId: number | null = null;
+    let topic = String(ch.content_brief || ch.agent_goal || `${chName} daily ${platform} insight`).trim().slice(0, 160);
+
+    if (snapshot.internet_online) {
+      try {
+        const niche = db.prepare('SELECT id, name FROM niches WHERE id = ?').get(Number(ch.niche_id)) as
+          | { id: number; name: string }
+          | undefined;
+        if (niche) {
+          const discovered = await discoverNicheTrends(
+            db,
+            ownerUid,
+            niche.id,
+            chId,
+            typeof ch.preferred_feed_url === 'string' && ch.preferred_feed_url.trim()
+              ? ch.preferred_feed_url.trim()
+              : undefined,
+          );
+          trendsFound = discovered.discovered;
+          totalTrends += trendsFound;
+          const latestTrend = db
+            .prepare(
+              'SELECT id, source_title FROM trends WHERE owner_uid = ? AND niche_id = ? ORDER BY trend_score DESC, fetched_at DESC LIMIT 1',
+            )
+            .get(ownerUid, niche.id) as { id: number; source_title: string } | undefined;
+          if (latestTrend?.id) {
+            selectedTrendId = Number(latestTrend.id);
+            topic = String(latestTrend.source_title || topic).slice(0, 160);
+          }
+        }
+      } catch (err) {
+        addOwnerLog(db, ownerUid, 'daily_workflow', `Online trend research skipped for ${chName}: ${err instanceof Error ? err.message : String(err)}`, chId, 'WARN');
+      }
+    }
+
+    const canQueueLocalGen =
+      String(userSettings.routing_mode || 'intelligent') === 'ollama_only'
+        ? snapshot.ollama_online || Boolean(userSettings.ollama_url)
+        : snapshot.internet_online || snapshot.ollama_online;
+
+    if (!canQueueLocalGen) {
+      channelSummaries.push({
+        channel_id: chId,
+        channel_name: chName,
+        platform,
+        action: 'deferred_no_ai_backend',
+        trends_found: trendsFound,
+        draft_id: null,
+        job_id: null,
+      });
+      continue;
+    }
+
+    const ts = nowIso();
+    const tenantId = String(ch.tenant_id || '');
+    const provider =
+      config.enableLegacyOllama &&
+      (String(userSettings.routing_mode || '') === 'ollama_only' ||
+        String(userSettings.routing_mode || '') === 'ollama_preferred')
+        ? 'ollama'
+        : !config.enableLegacyOllama
+          ? 'gemini'
+          : String(userSettings.llm_provider || 'gemini');
+    const modelId =
+      provider === 'ollama'
+        ? String(ch.ai_model_override || userSettings.ollama_model || config.ollamaModel || 'qwen3:8b')
+        : String(userSettings.gemini_model || getDefaultGeminiModel());
+
+    const projInfo = db
+      .prepare(
+        `INSERT INTO content_projects (
+           tenant_id, owner_uid, channel_id, trend_id, topic, title, language, duration_seconds,
+           tone, subtitle_style, content_format, aspect_ratio, provider_name, model_id,
+           auto_render, auto_publish, approval_status, status, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 'pending_review', 'draft', ?, ?)`,
+      )
+      .run(
+        tenantId,
+        ownerUid,
+        chId,
+        selectedTrendId,
+        topic,
+        topic.slice(0, 120),
+        String(ch.language || 'English'),
+        Math.max(15, Number(ch.duration_seconds || 45)),
+        String(ch.tone || 'Engaging'),
+        String(ch.subtitle_style || 'Bold'),
+        String(ch.content_format || 'short'),
+        String(ch.content_format || '').toLowerCase().includes('long') ? '16:9' : '9:16',
+        provider,
+        modelId,
+        ts,
+        ts,
+      );
+    const draftId = Number(projInfo.lastInsertRowid);
+    const idemKey = createDeterministicIdempotencyKey({
+      ownerUid,
+      channelId: chId,
+      contentId: draftId,
+      platform,
+      jobType: 'generate',
+      scheduledSlot: localDateKey,
+    });
+    const jobInfo = db
+      .prepare(
+        `INSERT OR IGNORE INTO publishing_jobs (
+           tenant_id, owner_uid, channel_id, content_id, job_type, status, stage,
+           progress, scheduled_at, original_scheduled_at, idempotency_key, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, 'generate', 'pending', 'daily_workflow_queued', 0, ?, ?, ?, ?, ?)`,
+      )
+      .run(tenantId, ownerUid, chId, draftId, ts, ts, idemKey, ts, ts);
+    const jobId = Number(jobInfo.lastInsertRowid || 0) || null;
+    totalDraftsQueued += 1;
+
+    channelSummaries.push({
+      channel_id: chId,
+      channel_name: chName,
+      platform,
+      action: snapshot.internet_online ? 'queued_online_research_and_draft' : 'queued_offline_local_draft',
+      trends_found: trendsFound,
+      draft_id: draftId,
+      job_id: jobId,
+    });
+  }
+
+  let reportStatus: string | null = null;
+  if (options.includeReport !== false) {
+    try {
+      const rep = await dispatchDailyReportForOwner(db, {
+        ownerUid,
+        timezone: userSettings.timezone || 'Asia/Kolkata',
+        fetchFn: options.fetchFn,
+      });
+      reportStatus = rep.status;
+    } catch (err) {
+      reportStatus = `failed: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
+  db.prepare('UPDATE system_runtime_state SET last_daily_workflow_at = ?, updated_at = ? WHERE id = 1').run(
+    nowIso(),
+    nowIso(),
+  );
+  addOwnerLog(
+    db,
+    ownerUid,
+    'daily_workflow',
+    `Daily workflow finished: ${channelSummaries.length} channel(s), ${totalDraftsQueued} draft job(s) queued, ${recovery.resumed} offline job(s) resumed.`,
+  );
+
+  return {
+    started_at: startedAt,
+    internet_online: snapshot.internet_online,
+    ollama_online: snapshot.ollama_online,
+    channels_processed: channelSummaries.length,
+    trends_discovered: totalTrends,
+    drafts_queued: totalDraftsQueued,
+    waiting_for_internet_resumed: recovery.resumed,
+    report_status: reportStatus,
+    channel_summaries: channelSummaries,
+  };
 }

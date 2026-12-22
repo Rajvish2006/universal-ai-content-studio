@@ -737,6 +737,260 @@ const MIGRATIONS: Migration[] = [
       ALTER TABLE channels ADD COLUMN schedule_timer_time TEXT NOT NULL DEFAULT '';
     `,
   },
+  {
+    version: 17,
+    name: 'phase2_routing_mode_data_deletion_and_daily_reports',
+    sql: `
+      UPDATE user_settings SET routing_mode = 'ollama_preferred' WHERE routing_mode = 'ollama_first';
+
+      CREATE TABLE IF NOT EXISTS data_deletion_requests (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        confirmation_code TEXT NOT NULL UNIQUE,
+        signed_request_hash TEXT NOT NULL,
+        meta_user_id TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'completed', 'failed')),
+        revoked_accounts_count INTEGER NOT NULL DEFAULT 0,
+        affected_tenants_json TEXT NOT NULL DEFAULT '[]',
+        error_message TEXT,
+        requested_at TEXT NOT NULL,
+        completed_at TEXT,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_data_deletion_hash ON data_deletion_requests(signed_request_hash);
+      CREATE INDEX IF NOT EXISTS idx_data_deletion_meta_user ON data_deletion_requests(meta_user_id);
+
+      CREATE TABLE IF NOT EXISTS daily_reports_v2 (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tenant_id TEXT NOT NULL DEFAULT '',
+        owner_uid TEXT NOT NULL,
+        report_date TEXT NOT NULL,
+        timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
+        recipient_email TEXT NOT NULL,
+        subject TEXT NOT NULL DEFAULT '',
+        summary_json TEXT NOT NULL DEFAULT '{}',
+        delivery_status TEXT NOT NULL DEFAULT 'generated' CHECK(delivery_status IN ('pending', 'generated', 'stored_in_app', 'sent', 'delivered', 'failed', 'skipped')),
+        delivery_provider TEXT NOT NULL DEFAULT '',
+        error_message TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        locked_at TEXT,
+        sent_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL DEFAULT '',
+        UNIQUE(owner_uid, report_date)
+      );
+
+      INSERT INTO daily_reports_v2 (
+        id, tenant_id, owner_uid, report_date, timezone, recipient_email, subject,
+        summary_json, delivery_status, delivery_provider, error_message, attempts,
+        locked_at, sent_at, created_at, updated_at
+      )
+      SELECT
+        id, tenant_id, owner_uid, report_date, timezone, recipient_email, subject,
+        summary_json,
+        CASE
+          WHEN delivery_status = 'sent' AND delivery_provider = 'in_app' THEN 'stored_in_app'
+          ELSE delivery_status
+        END,
+        delivery_provider, error_message,
+        CASE WHEN delivery_status IN ('sent', 'failed') THEN 1 ELSE 0 END,
+        NULL, sent_at, created_at, COALESCE(sent_at, created_at)
+      FROM daily_reports;
+
+      DROP TABLE daily_reports;
+      ALTER TABLE daily_reports_v2 RENAME TO daily_reports;
+      CREATE INDEX IF NOT EXISTS idx_daily_reports_owner ON daily_reports(owner_uid, report_date DESC);
+    `,
+  },
+  {
+    version: 18,
+    name: 'offline_first_queue_statuses_and_runtime_state',
+    sql: `
+      CREATE TABLE IF NOT EXISTS publishing_jobs_v2 (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        owner_uid TEXT NOT NULL,
+        channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+        content_id INTEGER REFERENCES content_projects(id) ON DELETE CASCADE,
+        job_type TEXT NOT NULL DEFAULT 'render',
+        status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN (
+          'draft',
+          'pending',
+          'generating',
+          'rendering',
+          'running',
+          'ready',
+          'scheduled',
+          'waiting_for_internet',
+          'uploading',
+          'published',
+          'failed',
+          'needs_review',
+          'canceled'
+        )),
+        stage TEXT NOT NULL DEFAULT 'queued',
+        progress INTEGER NOT NULL DEFAULT 0,
+        scheduled_at TEXT,
+        original_scheduled_at TEXT,
+        next_retry_at TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 3,
+        error TEXT,
+        last_error_code TEXT,
+        is_permanent_error INTEGER NOT NULL DEFAULT 0,
+        status_reason TEXT NOT NULL DEFAULT '',
+        network_blocked_at TEXT,
+        logs_json TEXT NOT NULL DEFAULT '[]',
+        history_json TEXT NOT NULL DEFAULT '[]',
+        platform_container_id TEXT,
+        platform_post_id TEXT,
+        platform_url TEXT,
+        external_post_id TEXT,
+        external_post_url TEXT,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        tenant_id TEXT NOT NULL DEFAULT '',
+        execution_target TEXT NOT NULL DEFAULT 'cloud',
+        worker_id TEXT,
+        lease_token TEXT,
+        lease_expires_at TEXT,
+        heartbeat_at TEXT,
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        result_json TEXT NOT NULL DEFAULT '{}'
+      );
+
+      INSERT INTO publishing_jobs_v2 (
+        id, owner_uid, channel_id, content_id, job_type, status, stage, progress,
+        scheduled_at, original_scheduled_at, next_retry_at, attempts, max_attempts,
+        error, last_error_code, is_permanent_error, status_reason, network_blocked_at,
+        logs_json, history_json, platform_container_id, platform_post_id, platform_url,
+        external_post_id, external_post_url, idempotency_key, created_at, updated_at,
+        tenant_id, execution_target, worker_id, lease_token, lease_expires_at,
+        heartbeat_at, payload_json, result_json
+      )
+      SELECT
+        id, owner_uid, channel_id, content_id, job_type, status, stage, progress,
+        scheduled_at, scheduled_at, next_retry_at, attempts, max_attempts,
+        error, NULL, 0, '', NULL,
+        logs_json, history_json, platform_container_id, platform_post_id, platform_url,
+        platform_post_id, platform_url, idempotency_key, created_at, updated_at,
+        COALESCE(tenant_id, ''), COALESCE(execution_target, 'cloud'), worker_id, lease_token,
+        lease_expires_at, heartbeat_at, COALESCE(payload_json, '{}'), COALESCE(result_json, '{}')
+      FROM publishing_jobs;
+
+      DROP TABLE publishing_jobs;
+      ALTER TABLE publishing_jobs_v2 RENAME TO publishing_jobs;
+      CREATE INDEX IF NOT EXISTS idx_jobs_owner ON publishing_jobs(owner_uid);
+      CREATE INDEX IF NOT EXISTS idx_jobs_status_sched ON publishing_jobs(status, scheduled_at, next_retry_at);
+      CREATE INDEX IF NOT EXISTS idx_jobs_tenant_status ON publishing_jobs(tenant_id, status);
+
+      CREATE TABLE IF NOT EXISTS system_runtime_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        automation_state TEXT NOT NULL DEFAULT 'running' CHECK(automation_state IN ('running', 'paused', 'stopped')),
+        internet_online INTEGER NOT NULL DEFAULT 0,
+        youtube_api_status TEXT NOT NULL DEFAULT 'unknown' CHECK(youtube_api_status IN ('unknown', 'available', 'unavailable', 'degraded')),
+        instagram_api_status TEXT NOT NULL DEFAULT 'unknown' CHECK(instagram_api_status IN ('unknown', 'available', 'unavailable', 'degraded')),
+        ollama_online INTEGER NOT NULL DEFAULT 0,
+        ollama_url TEXT NOT NULL DEFAULT '',
+        ollama_models_json TEXT NOT NULL DEFAULT '[]',
+        last_connectivity_check_at TEXT,
+        last_internet_recovery_at TEXT,
+        last_daily_workflow_at TEXT,
+        last_error TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      INSERT OR IGNORE INTO system_runtime_state (
+        id, automation_state, internet_online, youtube_api_status, instagram_api_status,
+        ollama_online, ollama_url, ollama_models_json, updated_at
+      ) VALUES (1, 'running', 0, 'unknown', 'unknown', 0, '', '[]', datetime('now'));
+
+      ALTER TABLE channels ADD COLUMN ai_model_override TEXT NOT NULL DEFAULT '';
+    `,
+  },
+  {
+    version: 19,
+    name: 'restore_paused_emergency_job_status',
+    sql: `
+      CREATE TABLE IF NOT EXISTS publishing_jobs_v3 (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        owner_uid TEXT NOT NULL,
+        channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+        content_id INTEGER REFERENCES content_projects(id) ON DELETE CASCADE,
+        job_type TEXT NOT NULL DEFAULT 'render',
+        status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN (
+          'draft',
+          'pending',
+          'generating',
+          'rendering',
+          'running',
+          'ready',
+          'scheduled',
+          'waiting_for_internet',
+          'uploading',
+          'published',
+          'paused_emergency',
+          'failed',
+          'needs_review',
+          'canceled'
+        )),
+        stage TEXT NOT NULL DEFAULT 'queued',
+        progress INTEGER NOT NULL DEFAULT 0,
+        scheduled_at TEXT,
+        original_scheduled_at TEXT,
+        next_retry_at TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 3,
+        error TEXT,
+        last_error_code TEXT,
+        is_permanent_error INTEGER NOT NULL DEFAULT 0,
+        status_reason TEXT NOT NULL DEFAULT '',
+        network_blocked_at TEXT,
+        logs_json TEXT NOT NULL DEFAULT '[]',
+        history_json TEXT NOT NULL DEFAULT '[]',
+        platform_container_id TEXT,
+        platform_post_id TEXT,
+        platform_url TEXT,
+        external_post_id TEXT,
+        external_post_url TEXT,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        tenant_id TEXT NOT NULL DEFAULT '',
+        execution_target TEXT NOT NULL DEFAULT 'cloud',
+        worker_id TEXT,
+        lease_token TEXT,
+        lease_expires_at TEXT,
+        heartbeat_at TEXT,
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        result_json TEXT NOT NULL DEFAULT '{}'
+      );
+
+      INSERT INTO publishing_jobs_v3 (
+        id, owner_uid, channel_id, content_id, job_type, status, stage, progress,
+        scheduled_at, original_scheduled_at, next_retry_at, attempts, max_attempts,
+        error, last_error_code, is_permanent_error, status_reason, network_blocked_at,
+        logs_json, history_json, platform_container_id, platform_post_id, platform_url,
+        external_post_id, external_post_url, idempotency_key, created_at, updated_at,
+        tenant_id, execution_target, worker_id, lease_token, lease_expires_at,
+        heartbeat_at, payload_json, result_json
+      )
+      SELECT
+        id, owner_uid, channel_id, content_id, job_type, status, stage, progress,
+        scheduled_at, original_scheduled_at, next_retry_at, attempts, max_attempts,
+        error, last_error_code, is_permanent_error, status_reason, network_blocked_at,
+        logs_json, history_json, platform_container_id, platform_post_id, platform_url,
+        external_post_id, external_post_url, idempotency_key, created_at, updated_at,
+        tenant_id, execution_target, worker_id, lease_token, lease_expires_at,
+        heartbeat_at, payload_json, result_json
+      FROM publishing_jobs;
+
+      DROP TABLE publishing_jobs;
+      ALTER TABLE publishing_jobs_v3 RENAME TO publishing_jobs;
+      CREATE INDEX IF NOT EXISTS idx_jobs_owner ON publishing_jobs(owner_uid);
+      CREATE INDEX IF NOT EXISTS idx_jobs_status_sched ON publishing_jobs(status, scheduled_at, next_retry_at);
+      CREATE INDEX IF NOT EXISTS idx_jobs_tenant_status ON publishing_jobs(tenant_id, status);
+    `,
+  },
 ];
 
 export function createCloudId(prefix: 'ch' | 'tr' | 'dr' | 'pub'): string {
@@ -1058,16 +1312,19 @@ export function getOrInitUserSettings(db: Database.Database, ownerUid: string) {
 
   if (!row) {
     const now = nowIso();
+    const initialGeminiModel = (
+      config.geminiModel || (config.geminiApiKey ? config.geminiAgentModel : '')
+    ).trim();
     db.prepare(
       `INSERT INTO user_settings (owner_uid, simulation_mode, automation_enabled, free_tier_only, llm_provider, gemini_model, ollama_url, ollama_model, tts_provider, tts_voice, timezone, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       ownerUid,
       config.simulationMode ? 1 : 0,
-      0, // automation always off until explicitly enabled
+      config.automationEnabled ? 1 : 0,
       config.freeTierOnly ? 1 : 0,
       config.llmProvider,
-      config.geminiModel,
+      initialGeminiModel,
       config.ollamaUrl,
       config.ollamaModel,
       config.ttsProvider,

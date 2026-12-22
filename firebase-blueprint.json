@@ -13,16 +13,19 @@
     },
     "Tenant": {
       "title": "Tenant",
-      "description": "Isolated studio workspace tenant with publishing safety limits and emergency stop control.",
+      "description": "Isolated studio workspace tenant with publishing safety limits and emergency stop control (SQLite: tenants).",
       "type": "object",
       "properties": {
         "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "slug": { "type": "string", "maxLength": 120 },
         "plan": { "type": "string", "enum": ["free_autonomous", "pro", "enterprise"] },
         "dailyPublishLimit": { "type": "integer" },
         "emergencyStop": { "type": "boolean" },
         "reportEmail": { "type": "string", "maxLength": 254 },
+        "reportTimezone": { "type": "string", "maxLength": 80 },
+        "legacyId": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -30,7 +33,7 @@
     },
     "TenantMember": {
       "title": "TenantMember",
-      "description": "RBAC membership binding a Firebase Auth UID to a tenant workspace with one of 7 explicit roles.",
+      "description": "RBAC membership binding a Firebase Auth UID to a tenant workspace with deterministic ID {tenantId}_{uid} (SQLite: tenant_members).",
       "type": "object",
       "properties": {
         "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -39,6 +42,7 @@
         "role": { "type": "string", "enum": ["Super Admin", "Tenant Admin", "Channel Manager", "Editor", "Creator", "Viewer", "Worker"] },
         "active": { "type": "boolean" },
         "invitedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "legacyId": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -46,7 +50,7 @@
     },
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Authenticated user profile with isolated PII and non-self-assignable role.",
+      "description": "Authenticated user profile with isolated PII and non-self-assignable role. Password hashes and token versions are excluded (SQLite: users).",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -58,6 +62,32 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "email", "displayName", "role", "active", "createdAt", "updatedAt"]
+    },
+    "AdminCredential": {
+      "title": "AdminCredential",
+      "description": "Server-only admin credential vault; strictly denied to client SDK (SQLite: admin_credentials).",
+      "type": "object",
+      "properties": {
+        "credentialId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "secretRef": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["credentialId", "email", "secretRef", "updatedAt"]
+    },
+    "OAuthNonce": {
+      "title": "OAuthNonce",
+      "description": "Server-only one-time OAuth CSRF nonce store; strictly denied to client SDK (SQLite: oauth_nonces).",
+      "type": "object",
+      "properties": {
+        "nonceHash": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channelId": { "type": "string", "maxLength": 128 },
+        "platform": { "type": "string", "enum": ["youtube", "instagram"] },
+        "consumed": { "type": "boolean" },
+        "expiresAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["nonceHash", "ownerId", "platform", "consumed", "expiresAt"]
     },
     "StudioUser": {
       "title": "StudioUser",
@@ -76,7 +106,7 @@
     },
     "UserSettings": {
       "title": "UserSettings",
-      "description": "Persistent per-user workspace settings including AI provider, routing, and safety flags.",
+      "description": "Persistent per-user workspace settings including AI provider, routing, reporting, and safety flags (SQLite: user_settings).",
       "type": "object",
       "properties": {
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -89,6 +119,18 @@
         "ollamaModel": { "type": "string", "maxLength": 120 },
         "ttsProvider": { "type": "string", "enum": ["none", "gemini", "elevenlabs"] },
         "ttsVoice": { "type": "string", "enum": ["Kore", "Puck", "Charon", "Fenrir", "Zephyr"], "maxLength": 32 },
+        "ttsEffect": { "type": "string", "maxLength": 40 },
+        "presenterMode": { "type": "string", "enum": ["auto", "character_only", "photo_first"] },
+        "routingMode": { "type": "string", "enum": ["intelligent", "gemini_only", "ollama_preferred", "ollama_only"] },
+        "ollamaTimeoutMs": { "type": "integer" },
+        "cloudFallbackEnabled": { "type": "boolean" },
+        "localFallbackEnabled": { "type": "boolean" },
+        "reportEmail": { "type": "string", "maxLength": 254 },
+        "dailyReportEnabled": { "type": "boolean" },
+        "emergencyStop": { "type": "boolean" },
+        "metaFbAppId": { "type": "string", "maxLength": 30 },
+        "metaFbConfigId": { "type": "string", "maxLength": 30 },
+        "timezone": { "type": "string", "minLength": 1, "maxLength": 80 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -98,9 +140,26 @@
         "createdAt", "updatedAt"
       ]
     },
+    "Niche": {
+      "title": "Niche",
+      "description": "Content niche taxonomy with research rules and sensitivity level (SQLite: niches).",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "sensitivity": { "type": "string", "enum": ["low", "standard", "high", "sensitive"] },
+        "researchRulesJson": { "type": "string", "maxLength": 10000 },
+        "legacyId": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "description", "sensitivity", "createdAt", "updatedAt"]
+    },
     "Channel": {
       "title": "Channel",
-      "description": "Creator YouTube or Instagram channel profile with publishing and AI manager policies.",
+      "description": "Creator YouTube or Instagram channel profile with publishing and AI manager policies (SQLite: channels).",
       "type": "object",
       "properties": {
         "tenantId": { "type": "string", "maxLength": 128 },
@@ -110,22 +169,31 @@
         "nicheName": { "type": "string", "minLength": 1, "maxLength": 100 },
         "language": { "type": "string", "minLength": 1, "maxLength": 40 },
         "audience": { "type": "string", "maxLength": 200 },
+        "style": { "type": "string", "maxLength": 80 },
         "contentKind": { "type": "string", "maxLength": 80 },
         "contentFormat": { "type": "string", "enum": ["short", "long_video", "storyteller"] },
         "defaultPrivacyStatus": { "type": "string", "enum": ["private", "unlisted", "public"] },
+        "executionPreference": { "type": "string", "enum": ["auto", "cloud", "local_worker"] },
         "contentBrief": { "type": "string", "maxLength": 300 },
         "preferredFeedUrl": { "type": "string", "maxLength": 300 },
         "tone": { "type": "string", "maxLength": 80 },
         "durationSeconds": { "type": "integer" },
+        "voice": { "type": "string", "maxLength": 80 },
         "subtitleStyle": { "type": "string", "enum": ["Bold", "Minimal", "High Contrast", "None"] },
         "postsPerDay": { "type": "integer" },
+        "preferredTimesJson": { "type": "string", "maxLength": 500 },
         "publishWindowStart": { "type": "string", "maxLength": 5 },
         "publishWindowEnd": { "type": "string", "maxLength": 5 },
         "timezone": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "scheduleTimerTime": { "type": "string", "maxLength": 5 },
+        "automationMode": { "type": "string", "enum": ["manual", "auto"] },
+        "approvalRequired": { "type": "boolean" },
+        "seriesMemoryJson": { "type": "string", "maxLength": 20000 },
         "agentEnabled": { "type": "boolean" },
         "agentGoal": { "type": "string", "maxLength": 400 },
         "agentAutoApprove": { "type": "boolean" },
         "active": { "type": "boolean" },
+        "legacyId": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -139,7 +207,7 @@
     },
     "ChannelCredential": {
       "title": "ChannelCredential",
-      "description": "Server-only OAuth credential metadata vault (client read/write strictly denied).",
+      "description": "Server-only OAuth credential metadata vault; client read/write strictly denied (SQLite: platform_accounts).",
       "type": "object",
       "properties": {
         "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -152,7 +220,7 @@
     },
     "WorkerDevice": {
       "title": "WorkerDevice",
-      "description": "Windows local AI worker registration, GPU/RAM telemetry, and Ollama model status.",
+      "description": "Windows local AI worker registration, telemetry, and model status. Token hashes are excluded (SQLite: worker_devices).",
       "type": "object",
       "properties": {
         "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -163,6 +231,7 @@
         "activeOllamaModel": { "type": "string", "maxLength": 120 },
         "renderProgress": { "type": "integer" },
         "lastHeartbeatAt": { "type": "string", "format": "date-time" },
+        "legacyId": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -170,7 +239,7 @@
     },
     "ResearchTrend": {
       "title": "ResearchTrend",
-      "description": "Verified RSS research source discovered and reviewed by a creator.",
+      "description": "Verified RSS research source discovered and reviewed by a creator (SQLite: trends).",
       "type": "object",
       "properties": {
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -183,7 +252,9 @@
         "publishedAt": { "type": "string", "maxLength": 64 },
         "verified": { "type": "boolean" },
         "reviewStatus": { "type": "string", "enum": ["pending", "approved", "rejected"] },
-        "summary": { "type": "string", "maxLength": 2000 },
+        "reviewedAt": { "type": "string", "maxLength": 64 },
+        "summary": { "type": "string", "maxLength": 4000 },
+        "legacyId": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -195,26 +266,34 @@
     },
     "ContentDraft": {
       "title": "ContentDraft",
-      "description": "Video script draft, format metadata, captions, and cloud-staged media links.",
+      "description": "Video script draft, format metadata, captions, and cloud-staged media links (SQLite: content_projects).",
       "type": "object",
       "properties": {
         "tenantId": { "type": "string", "maxLength": 128 },
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "channelId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "title": { "type": "string", "minLength": 1, "maxLength": 300 },
-        "hook": { "type": "string", "maxLength": 500 },
+        "hook": { "type": "string", "maxLength": 1000 },
         "topic": { "type": "string", "minLength": 1, "maxLength": 300 },
         "language": { "type": "string", "minLength": 1, "maxLength": 40 },
         "contentFormat": { "type": "string", "enum": ["short", "long_video", "storyteller"] },
         "aspectRatio": { "type": "string", "enum": ["9:16", "16:9", "1:1"] },
         "durationSeconds": { "type": "integer" },
         "tone": { "type": "string", "maxLength": 80 },
-        "script": { "type": "string", "maxLength": 8000 },
-        "description": { "type": "string", "maxLength": 5000 },
+        "script": { "type": "string", "maxLength": 100000 },
+        "description": { "type": "string", "maxLength": 20000 },
         "hashtags": { "type": "array" },
+        "scenesJson": { "type": "string", "maxLength": 60000 },
+        "chaptersJson": { "type": "string", "maxLength": 20000 },
+        "seriesId": { "type": "string", "maxLength": 128 },
+        "episodeNumber": { "type": "integer" },
+        "qualityChecked": { "type": "boolean" },
+        "privacyStatus": { "type": "string", "enum": ["private", "unlisted", "public"] },
+        "presenterMode": { "type": "string", "enum": ["auto", "character_only", "photo_first"] },
         "subtitleStyle": { "type": "string", "enum": ["Bold", "Minimal", "High Contrast", "None"] },
-        "captionText": { "type": "string", "maxLength": 5000 },
+        "captionText": { "type": "string", "maxLength": 20000 },
         "approvalStatus": { "type": "string", "enum": ["pending_review", "approved", "rejected"] },
+        "approvedAt": { "type": "string", "maxLength": 64 },
         "status": { "type": "string", "enum": ["queued", "draft", "rendering", "ready", "published", "failed", "canceled"] },
         "stagedVideoUrl": { "type": "string", "maxLength": 1500 },
         "stagedStoragePath": { "type": "string", "maxLength": 500 },
@@ -223,9 +302,11 @@
         "autoRender": { "type": "boolean" },
         "includeNarration": { "type": "boolean" },
         "autoPublish": { "type": "boolean" },
+        "generateAt": { "type": "string", "maxLength": 64 },
         "scheduledPublishAt": { "type": "string", "maxLength": 64 },
         "providerName": { "type": "string", "maxLength": 40 },
         "modelId": { "type": "string", "maxLength": 120 },
+        "legacyId": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -240,7 +321,7 @@
     },
     "VideoEpisode": {
       "title": "VideoEpisode",
-      "description": "Episodic storyteller chapter with continuity notes, recap, and recurring cast.",
+      "description": "Episodic storyteller chapter with continuity notes, recap, and recurring cast (SQLite: video_episodes).",
       "type": "object",
       "properties": {
         "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -252,39 +333,70 @@
         "recapSummary": { "type": "string", "maxLength": 2000 },
         "continuityNotes": { "type": "string", "maxLength": 2000 },
         "status": { "type": "string", "enum": ["planned", "drafted", "rendered", "published"] },
+        "legacyId": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["tenantId", "ownerId", "channelId", "seriesId", "episodeNumber", "title", "status", "createdAt", "updatedAt"]
     },
+    "VideoTemplate": {
+      "title": "VideoTemplate",
+      "description": "Reusable video layout, aspect ratio, duration, and subtitle preset (SQLite: video_templates).",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "contentFormat": { "type": "string", "enum": ["short", "long_video", "storyteller"] },
+        "aspectRatio": { "type": "string", "enum": ["9:16", "16:9", "1:1"] },
+        "durationSeconds": { "type": "integer" },
+        "subtitleStyle": { "type": "string", "enum": ["Bold", "Minimal", "High Contrast", "None"] },
+        "presenterMode": { "type": "string", "enum": ["auto", "character_only", "photo_first"] },
+        "templateConfigJson": { "type": "string", "maxLength": 20000 },
+        "isSystem": { "type": "boolean" },
+        "legacyId": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "contentFormat", "aspectRatio", "durationSeconds", "subtitleStyle", "isSystem", "createdAt", "updatedAt"]
+    },
     "MediaAsset": {
       "title": "MediaAsset",
-      "description": "Authorized source video, audio, thumbnail, or background music asset.",
+      "description": "Authorized source video, audio, thumbnail, or subtitle asset stored in Firebase Storage (SQLite: media_assets).",
       "type": "object",
       "properties": {
         "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "channelId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128 },
         "assetType": { "type": "string", "enum": ["video", "audio", "image", "subtitle"] },
+        "mimeType": { "type": "string", "maxLength": 100 },
+        "sizeBytes": { "type": "integer" },
+        "sha256": { "type": "string", "maxLength": 64 },
         "rights": { "type": "string", "enum": ["user_owned", "licensed", "original_ai"] },
         "storagePath": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "legacyId": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["tenantId", "ownerId", "channelId", "assetType", "rights", "storagePath", "createdAt"]
     },
     "JobRecord": {
       "title": "JobRecord",
-      "description": "Orchestration job record (cloud or leased by Windows local worker).",
+      "description": "Orchestration job record without sensitive lease tokens (SQLite: publishing_jobs).",
       "type": "object",
       "properties": {
         "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "channelId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "contentId": { "type": "string", "maxLength": 128 },
         "jobType": { "type": "string", "maxLength": 64 },
         "executionTarget": { "type": "string", "enum": ["cloud", "local_worker"] },
-        "status": { "type": "string", "enum": ["pending", "running", "ready", "published", "failed", "canceled"] },
+        "status": { "type": "string", "enum": ["pending", "scheduled", "running", "ready", "published", "paused_emergency", "failed", "canceled"] },
         "progress": { "type": "integer" },
         "workerId": { "type": "string", "maxLength": 128 },
+        "scheduledAt": { "type": "string", "maxLength": 64 },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "legacyId": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -292,7 +404,7 @@
     },
     "PublishedPost": {
       "title": "PublishedPost",
-      "description": "Immutable record of an API-confirmed YouTube or Instagram publication.",
+      "description": "Immutable record of an API-confirmed YouTube or Instagram publication (SQLite: published_posts).",
       "type": "object",
       "properties": {
         "tenantId": { "type": "string", "maxLength": 128 },
@@ -303,7 +415,9 @@
         "platformPostId": { "type": "string", "minLength": 1, "maxLength": 200 },
         "platformUrl": { "type": "string", "maxLength": 500 },
         "privacyStatus": { "type": "string", "maxLength": 40 },
+        "scheduledPublishAt": { "type": "string", "maxLength": 64 },
         "publishedAt": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "legacyId": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": [
@@ -313,7 +427,7 @@
     },
     "AnalyticsDaily": {
       "title": "AnalyticsDaily",
-      "description": "Daily aggregated views, likes, comments, and watch time metrics.",
+      "description": "Daily aggregated views, likes, comments, and watch time metrics (SQLite: analytics_snapshots).",
       "type": "object",
       "properties": {
         "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -323,13 +437,14 @@
         "views": { "type": "integer" },
         "likes": { "type": "integer" },
         "comments": { "type": "integer" },
+        "legacyId": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["tenantId", "ownerId", "channelId", "dateKey", "views", "likes", "comments", "createdAt"]
     },
     "TrainingProfile": {
       "title": "TrainingProfile",
-      "description": "Channel persona, style rules, character design, and fine-tuned model registry entry.",
+      "description": "Channel persona, style rules, character design, and model registry entry (SQLite: ai_training_profiles).",
       "type": "object",
       "properties": {
         "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -337,6 +452,7 @@
         "name": { "type": "string", "minLength": 2, "maxLength": 80 },
         "baseProvider": { "type": "string", "enum": ["gemini", "ollama"] },
         "baseModel": { "type": "string", "maxLength": 120 },
+        "legacyId": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -344,21 +460,22 @@
     },
     "TrainingExample": {
       "title": "TrainingExample",
-      "description": "Curated prompt/completion training pair with quality score.",
+      "description": "Curated prompt/completion training pair with quality score (SQLite: training_examples).",
       "type": "object",
       "properties": {
         "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "profileId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "profileId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "promptText": { "type": "string", "minLength": 1, "maxLength": 4000 },
         "completionText": { "type": "string", "minLength": 1, "maxLength": 8000 },
+        "legacyId": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["tenantId", "ownerId", "profileId", "promptText", "completionText", "createdAt"]
     },
     "KnowledgeChunk": {
       "title": "KnowledgeChunk",
-      "description": "Tenant & channel-scoped RAG vector chunk extracted from feedback, transcripts, and guidelines.",
+      "description": "Tenant- and channel-scoped RAG vector chunk extracted from feedback, transcripts, and guidelines (SQLite: knowledge_chunks).",
       "type": "object",
       "properties": {
         "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -368,13 +485,14 @@
         "title": { "type": "string", "maxLength": 200 },
         "content": { "type": "string", "minLength": 1, "maxLength": 6000 },
         "embeddingModel": { "type": "string", "maxLength": 120 },
+        "legacyId": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["tenantId", "ownerId", "sourceType", "content", "createdAt"]
     },
     "ModelProvider": {
       "title": "ModelProvider",
-      "description": "Configured cloud Gemini or local Ollama model provider health and routing state.",
+      "description": "Configured cloud Gemini or legacy Ollama provider health and routing state without API keys (SQLite: model_providers_config).",
       "type": "object",
       "properties": {
         "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -382,28 +500,68 @@
         "providerType": { "type": "string", "enum": ["gemini", "ollama"] },
         "defaultModel": { "type": "string", "maxLength": 120 },
         "enabled": { "type": "boolean" },
+        "legacyId": { "type": "integer" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["tenantId", "ownerId", "providerType", "defaultModel", "enabled", "updatedAt"]
     },
     "VoiceProfile": {
       "title": "VoiceProfile",
-      "description": "Reusable narration and character voice configuration.",
+      "description": "Reusable narration and character voice configuration (SQLite: voice_profiles).",
       "type": "object",
       "properties": {
         "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channelId": { "type": "string", "maxLength": 128 },
         "name": { "type": "string", "minLength": 1, "maxLength": 100 },
         "provider": { "type": "string", "enum": ["gemini", "elevenlabs", "local_tts", "piper", "coqui"] },
         "voiceId": { "type": "string", "minLength": 1, "maxLength": 80 },
         "language": { "type": "string", "maxLength": 40 },
+        "legacyId": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["tenantId", "ownerId", "name", "provider", "voiceId", "createdAt"]
     },
+    "AgentRun": {
+      "title": "AgentRun",
+      "description": "Channel automation agent run summary and status (SQLite: agent_runs).",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channelId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "triggerType": { "type": "string", "maxLength": 64 },
+        "provider": { "type": "string", "maxLength": 40 },
+        "model": { "type": "string", "maxLength": 120 },
+        "goal": { "type": "string", "maxLength": 1000 },
+        "status": { "type": "string", "enum": ["pending", "running", "completed", "failed", "canceled"] },
+        "summary": { "type": "string", "maxLength": 8000 },
+        "error": { "type": "string", "maxLength": 2000 },
+        "legacyId": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "completedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["ownerId", "channelId", "triggerType", "status", "createdAt"]
+    },
+    "AgentMessage": {
+      "title": "AgentMessage",
+      "description": "Agent conversation message nested under an agentRun parent (SQLite: agent_messages).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channelId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["user", "assistant", "system"] },
+        "text": { "type": "string", "minLength": 1, "maxLength": 12000 },
+        "provider": { "type": "string", "maxLength": 40 },
+        "model": { "type": "string", "maxLength": 120 },
+        "legacyId": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "channelId", "role", "text", "createdAt"]
+    },
     "UsageLedgerEntry": {
       "title": "UsageLedgerEntry",
-      "description": "Immutable AI/TTS/render usage and quota accounting entry.",
+      "description": "Immutable AI/TTS/render usage and quota accounting entry (SQLite: usage_ledger).",
       "type": "object",
       "properties": {
         "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -413,40 +571,93 @@
         "operation": { "type": "string", "minLength": 1, "maxLength": 80 },
         "inputTokens": { "type": "integer" },
         "outputTokens": { "type": "integer" },
+        "legacyId": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["tenantId", "ownerId", "provider", "operation", "createdAt"]
     },
     "DailyReport": {
       "title": "DailyReport",
-      "description": "Daily 10:00 AM IST operational digest record preventing duplicate email delivery.",
+      "description": "Daily 10:00 AM IST operational digest record preventing duplicate email delivery (SQLite: daily_reports).",
       "type": "object",
       "properties": {
         "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "reportDate": { "type": "string", "minLength": 10, "maxLength": 10 },
         "recipientEmail": { "type": "string", "format": "email", "maxLength": 254 },
-        "deliveryStatus": { "type": "string", "enum": ["generated", "sent", "failed", "skipped"] },
+        "deliveryStatus": { "type": "string", "enum": ["pending", "generated", "stored_in_app", "sent", "delivered", "failed", "skipped"] },
+        "legacyId": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["tenantId", "ownerId", "reportDate", "recipientEmail", "deliveryStatus", "createdAt"]
     },
     "AuditLog": {
       "title": "AuditLog",
-      "description": "Append-only security and governance audit trail event.",
+      "description": "Append-only security and governance audit trail event (SQLite: audit_logs).",
       "type": "object",
       "properties": {
         "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "actorUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "action": { "type": "string", "minLength": 1, "maxLength": 120 },
         "resourceType": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "legacyId": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["tenantId", "actorUid", "action", "resourceType", "createdAt"]
     },
+    "SystemLog": {
+      "title": "SystemLog",
+      "description": "Admin-only operational diagnostic log entry (SQLite: system_logs).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "level": { "type": "string", "enum": ["debug", "info", "warn", "warning", "error", "critical"] },
+        "component": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "channelId": { "type": "string", "maxLength": 128 },
+        "legacyId": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "level", "component", "message", "createdAt"]
+    },
+    "SystemRuntimeState": {
+      "title": "SystemRuntimeState",
+      "description": "Server-only automation runtime heartbeat and connectivity state; strictly denied to client SDK (SQLite: system_runtime_state).",
+      "type": "object",
+      "properties": {
+        "stateKey": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "automationState": { "type": "string", "maxLength": 64 },
+        "internetOnline": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["stateKey", "automationState", "internetOnline", "updatedAt"]
+    },
+    "DataDeletionRequest": {
+      "title": "DataDeletionRequest",
+      "description": "Server-only Meta/user data deletion compliance record; strictly denied to client SDK (SQLite: data_deletion_requests).",
+      "type": "object",
+      "properties": {
+        "confirmationCode": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "status": { "type": "string", "maxLength": 40 },
+        "requestedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["confirmationCode", "status", "requestedAt", "updatedAt"]
+    },
+    "SchemaMigration": {
+      "title": "SchemaMigration",
+      "description": "Server-only schema migration ledger; strictly denied to client SDK (SQLite: schema_migrations).",
+      "type": "object",
+      "properties": {
+        "version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "appliedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["version", "name", "appliedAt"]
+    },
     "Notification": {
       "title": "Notification",
-      "description": "Operational alert for quality gate blocks, publish failures, or worker offline events.",
+      "description": "Operational alert for quality gate blocks, publish failures, or worker offline events (SQLite: notifications).",
       "type": "object",
       "properties": {
         "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -455,6 +666,7 @@
         "title": { "type": "string", "minLength": 1, "maxLength": 180 },
         "message": { "type": "string", "minLength": 1, "maxLength": 1000 },
         "read": { "type": "boolean" },
+        "legacyId": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["tenantId", "ownerId", "severity", "title", "message", "read", "createdAt"]
@@ -465,17 +677,37 @@
       "schema": { "$ref": "#/entities/AdminMarker" },
       "description": "Admin role marker documents keyed by Firebase Auth UID."
     },
+    "/adminCredentials/{credentialId}": {
+      "schema": { "$ref": "#/entities/AdminCredential" },
+      "description": "Server-only admin credential metadata; strictly blocked from client reads/writes (SQLite: admin_credentials)."
+    },
+    "/oauthNonces/{nonceId}": {
+      "schema": { "$ref": "#/entities/OAuthNonce" },
+      "description": "Server-only OAuth CSRF nonces; strictly blocked from client reads/writes (SQLite: oauth_nonces)."
+    },
+    "/systemState/{stateId}": {
+      "schema": { "$ref": "#/entities/SystemRuntimeState" },
+      "description": "Server-only runtime state; strictly blocked from client reads/writes (SQLite: system_runtime_state)."
+    },
+    "/dataDeletionRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/DataDeletionRequest" },
+      "description": "Server-only deletion compliance records; strictly blocked from client reads/writes (SQLite: data_deletion_requests)."
+    },
+    "/schemaMigrations/{version}": {
+      "schema": { "$ref": "#/entities/SchemaMigration" },
+      "description": "Server-only migration ledger; strictly blocked from client reads/writes (SQLite: schema_migrations)."
+    },
     "/tenants/{tenantId}": {
       "schema": { "$ref": "#/entities/Tenant" },
-      "description": "Tenant workspaces isolating channels, workers, and publishing state."
+      "description": "Tenant workspaces isolating channels, workers, and publishing state (SQLite: tenants)."
     },
     "/tenantMembers/{memberId}": {
       "schema": { "$ref": "#/entities/TenantMember" },
-      "description": "Tenant RBAC role assignments across the 7 supported studio roles."
+      "description": "Tenant RBAC role assignments keyed deterministically as {tenantId}_{uid} (SQLite: tenant_members)."
     },
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "User profiles containing email PII, accessible only to owner or admin."
+      "description": "User profiles containing email PII, accessible only to owner or admin; no password hashes (SQLite: users)."
     },
     "/studioUsers/{studioUserId}": {
       "schema": { "$ref": "#/entities/StudioUser" },
@@ -483,103 +715,123 @@
     },
     "/userSettings/{userId}": {
       "schema": { "$ref": "#/entities/UserSettings" },
-      "description": "Owner-isolated workspace settings persisted across server restarts and republishes."
+      "description": "Owner-isolated workspace settings persisted across restarts (SQLite: user_settings)."
+    },
+    "/niches/{nicheId}": {
+      "schema": { "$ref": "#/entities/Niche" },
+      "description": "Owner-isolated content niche taxonomy and research rules (SQLite: niches)."
     },
     "/channels/{channelId}": {
       "schema": { "$ref": "#/entities/Channel" },
-      "description": "User-owned YouTube and Instagram channel profiles."
+      "description": "User-owned YouTube and Instagram channel profiles (SQLite: channels)."
     },
     "/channelCredentials/{credentialId}": {
       "schema": { "$ref": "#/entities/ChannelCredential" },
-      "description": "Encrypted OAuth refresh-token metadata; strictly blocked from client reads/writes."
+      "description": "Encrypted OAuth credential vault; strictly blocked from client reads/writes (SQLite: platform_accounts)."
     },
     "/workerDevices/{deviceId}": {
       "schema": { "$ref": "#/entities/WorkerDevice" },
-      "description": "Registered local Windows AI worker telemetry and lease states."
+      "description": "Registered local Windows AI worker telemetry without token hashes (SQLite: worker_devices)."
     },
     "/trends/{trendId}": {
       "schema": { "$ref": "#/entities/ResearchTrend" },
-      "description": "User-owned RSS research sources and approval statuses."
+      "description": "User-owned RSS research sources and approval statuses (SQLite: trends)."
     },
     "/contentDrafts/{draftId}": {
       "schema": { "$ref": "#/entities/ContentDraft" },
-      "description": "AI-generated video script drafts, captions, and staged storage links."
+      "description": "AI-generated video script drafts, captions, and staged storage links (SQLite: content_projects)."
     },
     "/videoProjects/{projectId}": {
       "schema": { "$ref": "#/entities/ContentDraft" },
-      "description": "Video project documents spanning Shorts, Long-form, and Storyteller formats."
+      "description": "Video project documents mirroring Shorts, Long-form, and Storyteller formats (SQLite: content_projects)."
     },
     "/videoEpisodes/{episodeId}": {
       "schema": { "$ref": "#/entities/VideoEpisode" },
-      "description": "Storyteller episodic series continuity and recap memory."
+      "description": "Storyteller episodic series continuity and recap memory (SQLite: video_episodes)."
+    },
+    "/videoTemplates/{templateId}": {
+      "schema": { "$ref": "#/entities/VideoTemplate" },
+      "description": "Reusable video preset templates (SQLite: video_templates)."
     },
     "/assets/{assetId}": {
       "schema": { "$ref": "#/entities/MediaAsset" },
-      "description": "Authorized media assets owned or licensed by the tenant."
+      "description": "Authorized media assets referencing Firebase Storage paths (SQLite: media_assets)."
     },
     "/jobs/{jobId}": {
       "schema": { "$ref": "#/entities/JobRecord" },
-      "description": "Cloud and Windows local worker orchestration jobs."
+      "description": "Cloud and Windows local worker orchestration jobs without lease tokens (SQLite: publishing_jobs)."
     },
     "/renderJobs/{jobId}": {
       "schema": { "$ref": "#/entities/JobRecord" },
-      "description": "FFmpeg and GPU render job execution telemetry."
+      "description": "FFmpeg and GPU render job execution telemetry (SQLite: publishing_jobs)."
     },
     "/publishJobs/{jobId}": {
       "schema": { "$ref": "#/entities/JobRecord" },
-      "description": "Platform upload and verification jobs."
+      "description": "Platform upload and verification jobs (SQLite: publishing_jobs)."
     },
     "/publishedPosts/{postId}": {
       "schema": { "$ref": "#/entities/PublishedPost" },
-      "description": "Confirmed publication history linked to channels and drafts."
+      "description": "Confirmed publication history linked to channels and drafts (SQLite: published_posts)."
     },
     "/publishRecords/{recordId}": {
       "schema": { "$ref": "#/entities/PublishedPost" },
-      "description": "Immutable publication ledger mirroring confirmed uploads."
+      "description": "Immutable publication ledger mirroring confirmed uploads (SQLite: published_posts)."
     },
     "/analyticsDaily/{snapshotId}": {
       "schema": { "$ref": "#/entities/AnalyticsDaily" },
-      "description": "Daily synced YouTube and Instagram analytics snapshots."
+      "description": "Daily synced YouTube and Instagram analytics snapshots (SQLite: analytics_snapshots)."
     },
     "/trainingProfiles/{profileId}": {
       "schema": { "$ref": "#/entities/TrainingProfile" },
-      "description": "Channel AI persona and model customization profiles."
+      "description": "Channel AI persona and model customization profiles (SQLite: ai_training_profiles)."
     },
     "/trainingExamples/{exampleId}": {
       "schema": { "$ref": "#/entities/TrainingExample" },
-      "description": "Curated training examples for fine-tuning and evaluation."
+      "description": "Curated training examples for fine-tuning and evaluation (SQLite: training_examples)."
     },
     "/knowledgeChunks/{chunkId}": {
       "schema": { "$ref": "#/entities/KnowledgeChunk" },
-      "description": "Tenant- and channel-isolated RAG knowledge vectors."
+      "description": "Tenant- and channel-isolated RAG knowledge chunks (SQLite: knowledge_chunks)."
     },
     "/modelProviders/{providerId}": {
       "schema": { "$ref": "#/entities/ModelProvider" },
-      "description": "Configured Gemini and Ollama provider health state."
+      "description": "Configured Gemini and legacy Ollama provider health state without secrets (SQLite: model_providers_config)."
     },
     "/modelSettings/{settingId}": {
       "schema": { "$ref": "#/entities/UserSettings" },
-      "description": "Model routing, quota fallback, and timeout settings."
+      "description": "Model routing, quota fallback, and timeout settings (SQLite: user_settings)."
     },
     "/voiceProfiles/{profileId}": {
       "schema": { "$ref": "#/entities/VoiceProfile" },
-      "description": "Saved character and narrator voice configurations."
+      "description": "Saved character and narrator voice configurations (SQLite: voice_profiles)."
+    },
+    "/agentRuns/{runId}": {
+      "schema": { "$ref": "#/entities/AgentRun" },
+      "description": "Channel automation agent run summaries (SQLite: agent_runs)."
+    },
+    "/agentRuns/{runId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/AgentMessage" },
+      "description": "Agent conversation messages protected by parent agentRun ownership (SQLite: agent_messages)."
     },
     "/usageLedger/{entryId}": {
       "schema": { "$ref": "#/entities/UsageLedgerEntry" },
-      "description": "Append-only AI token and render usage ledger."
+      "description": "Append-only AI token and render usage ledger (SQLite: usage_ledger)."
     },
     "/dailyReports/{reportId}": {
       "schema": { "$ref": "#/entities/DailyReport" },
-      "description": "Daily 10:00 AM IST email report status and summaries."
+      "description": "Daily 10:00 AM IST email report status and summaries (SQLite: daily_reports)."
     },
     "/auditLogs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLog" },
-      "description": "Immutable governance and security audit log."
+      "description": "Immutable governance and security audit log (SQLite: audit_logs)."
+    },
+    "/systemLogs/{logId}": {
+      "schema": { "$ref": "#/entities/SystemLog" },
+      "description": "Admin-only system diagnostic logs (SQLite: system_logs)."
     },
     "/notifications/{notificationId}": {
       "schema": { "$ref": "#/entities/Notification" },
-      "description": "Per-tenant alerts for quality gate blocks and failures."
+      "description": "Per-tenant alerts for quality gate blocks and failures (SQLite: notifications)."
     }
   }
 }

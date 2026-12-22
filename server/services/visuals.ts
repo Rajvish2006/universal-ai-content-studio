@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Resvg } from '@resvg/resvg-js';
-import { assertSafeExternalHttpUrl } from '../security.ts';
+import { assertSafeExternalHttpUrl, safeFetchExternalUrl } from '../security.ts';
 import {
   DEFAULT_CHARACTER_DESIGN,
   type CharacterDesignConfig,
@@ -240,13 +240,17 @@ async function fetchJsonWithTimeout(url: string, fetchFn: typeof fetch, timeoutM
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetchFn(url, {
-      signal: ctrl.signal,
-      headers: {
-        'User-Agent': 'UniversalAIContentStudio/1.0 (+https://ai.studio)',
-        Accept: 'application/json',
+    const res = await safeFetchExternalUrl(
+      url,
+      {
+        signal: ctrl.signal,
+        headers: {
+          'User-Agent': 'UniversalAIContentStudio/1.0 (+https://ai.studio)',
+          Accept: 'application/json',
+        },
       },
-    });
+      { fetchFn, label: 'Visual API URL', maxRedirects: 2 },
+    );
     if (!res.ok) return null;
     return await res.json();
   } catch {
@@ -267,13 +271,17 @@ async function downloadPhotoBuffer(
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
-      const res = await fetchFn(parsed.toString(), {
-        signal: ctrl.signal,
-        headers: {
-          'User-Agent': 'UniversalAIContentStudio/1.0',
-          Accept: 'image/jpeg,image/png,*/*',
+      const res = await safeFetchExternalUrl(
+        parsed.toString(),
+        {
+          signal: ctrl.signal,
+          headers: {
+            'User-Agent': 'UniversalAIContentStudio/1.0',
+            Accept: 'image/jpeg,image/png,*/*',
+          },
         },
-      });
+        { fetchFn, requireHttps: true, label: 'Photo URL', maxRedirects: 3 },
+      );
       if (!res.ok) return null;
       const contentLen = Number(res.headers.get('content-length') || 0);
       if (contentLen > 8_000_000) return null;

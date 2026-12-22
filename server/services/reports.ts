@@ -3,10 +3,16 @@ import tls from 'node:tls';
 import type Database from 'better-sqlite3';
 import { config, redactSecrets } from '../config.ts';
 import { createNotification, nowIso } from '../db.ts';
+import { normalizeTimezone } from './timezone.ts';
+
+export const DAILY_REPORT_TIMEZONE = 'Asia/Kolkata';
+export const DAILY_REPORT_HOUR = 10;
+export const DAILY_REPORT_MINUTE = 0;
+export const DAILY_REPORT_CRON = '0 10 * * *';
 
 export interface DailyReportDigest {
   reportDate: string;
-  timezone: 'Asia/Kolkata';
+  timezone: string;
   ownerUid: string;
   tenantId: string;
   publishedCount: number;
@@ -24,9 +30,12 @@ export interface DailyReportDigest {
   htmlBody: string;
 }
 
-export function getIstDateString(date: Date = new Date()): string {
+let reportDispatchInFlight = false;
+
+export function getDateStringInTimeZone(date: Date = new Date(), timezone = 'Asia/Kolkata'): string {
+  const tz = normalizeTimezone(timezone, 'Asia/Kolkata');
   const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Kolkata',
+    timeZone: tz,
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
@@ -37,24 +46,38 @@ export function getIstDateString(date: Date = new Date()): string {
   return `${y}-${m}-${d}`;
 }
 
-export function getIstHourMinute(date: Date = new Date()): { hour: number; minute: number } {
+export function getHourMinuteInTimeZone(
+  date: Date = new Date(),
+  timezone = 'Asia/Kolkata',
+): { hour: number; minute: number } {
+  const tz = normalizeTimezone(timezone, 'Asia/Kolkata');
   const parts = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Asia/Kolkata',
+    timeZone: tz,
     hour: '2-digit',
     minute: '2-digit',
     hour12: false,
   }).formatToParts(date);
+  const rawHour = Number(parts.find((p) => p.type === 'hour')?.value || '0');
   return {
-    hour: Number(parts.find((p) => p.type === 'hour')?.value || '0'),
+    hour: rawHour === 24 ? 0 : rawHour,
     minute: Number(parts.find((p) => p.type === 'minute')?.value || '0'),
   };
 }
 
+export function getIstDateString(date: Date = new Date()): string {
+  return getDateStringInTimeZone(date, 'Asia/Kolkata');
+}
+
+export function getIstHourMinute(date: Date = new Date()): { hour: number; minute: number } {
+  return getHourMinuteInTimeZone(date, 'Asia/Kolkata');
+}
+
 export function buildDailyReportDigest(
   db: Database.Database,
-  params: { ownerUid: string; tenantId?: string; reportDate?: string },
+  params: { ownerUid: string; tenantId?: string; reportDate?: string; timezone?: string },
 ): DailyReportDigest {
-  const reportDate = params.reportDate || getIstDateString();
+  const timezone = normalizeTimezone(params.timezone, 'Asia/Kolkata');
+  const reportDate = params.reportDate || getDateStringInTimeZone(new Date(), timezone);
   const sinceIso = new Date(Date.now() - 24 * 3_600_000).toISOString();
 
   const publishedRows = db
@@ -127,7 +150,7 @@ export function buildDailyReportDigest(
       : '- Zero failed jobs.';
 
   const textBody = [
-    `Daily Autonomous Channel Manager Report (${reportDate} · 10:00 AM IST)`,
+    `Daily Autonomous Channel Manager Report (${reportDate} · 10:00 AM ${timezone})`,
     '',
     `Summary (Last 24h):`,
     `- Published videos: ${publishedRows.length}`,
@@ -145,10 +168,32 @@ export function buildDailyReportDigest(
     failedText,
   ].join('\n');
 
+  const escapeHtml = (val: unknown): string =>
+    String(val ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+
+  const safeHttpUrl = (raw: string): string => {
+    try {
+      const parsed = new URL(String(raw || '').trim());
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return escapeHtml(parsed.toString());
+      }
+      return '';
+    } catch {
+      return '';
+    }
+  };
+
+  const safeReportDate = escapeHtml(reportDate);
+  const safeTimezone = escapeHtml(timezone);
   const htmlBody = `
     <div style="font-family:Inter,Arial,sans-serif;max-width:640px;margin:0 auto;padding:24px;background:#0b1020;color:#e2e8f0;border-radius:12px;">
       <h2 style="margin:0 0 8px;color:#ffffff;">Daily Channel Automation Report</h2>
-      <p style="margin:0 0 20px;color:#94a3b8;font-size:13px;">Date: ${reportDate} · Schedule: 10:00 AM IST</p>
+      <p style="margin:0 0 20px;color:#94a3b8;font-size:13px;">Date: ${safeReportDate} · Schedule: 10:00 AM ${safeTimezone}</p>
       <table style="width:100%;border-collapse:collapse;margin-bottom:20px;">
         <tr>
           <td style="padding:10px;background:#111827;border:1px solid #1f2937;"><strong>Published (24h)</strong><br/>${publishedRows.length}</td>
@@ -161,17 +206,19 @@ export function buildDailyReportDigest(
       <ul style="padding-left:18px;margin:0 0 16px;">${
         publishedRows.length > 0
           ? publishedRows
-              .map(
-                (p) =>
-                  `<li style="margin-bottom:6px;">[${p.platform.toUpperCase()}] ${p.title} ${p.platform_url ? `— <a href="${p.platform_url}" style="color:#38bdf8;">View</a>` : ''}</li>`,
-              )
+              .map((p) => {
+                const href = safeHttpUrl(p.platform_url);
+                return `<li style="margin-bottom:6px;">[${escapeHtml(p.platform.toUpperCase())}] ${escapeHtml(p.title)} ${href ? `— <a href="${href}" style="color:#38bdf8;">View</a>` : ''}</li>`;
+              })
               .join('')
           : '<li>No videos published in the last 24 hours.</li>'
       }</ul>
       <h3 style="margin:16px 0 8px;color:#f87171;">Failed / Attention Items</h3>
       <ul style="padding-left:18px;margin:0;">${
         failedRows.length > 0
-          ? failedRows.map((f) => `<li>Job #${f.id} (${f.job_type}): ${f.error.slice(0, 140)}</li>`).join('')
+          ? failedRows
+              .map((f) => `<li>Job #${Number(f.id)} (${escapeHtml(f.job_type)}): ${escapeHtml(f.error.slice(0, 140))}</li>`)
+              .join('')
           : '<li>All systems healthy — zero failed jobs.</li>'
       }</ul>
     </div>
@@ -179,7 +226,7 @@ export function buildDailyReportDigest(
 
   return {
     reportDate,
-    timezone: 'Asia/Kolkata',
+    timezone,
     ownerUid: params.ownerUid,
     tenantId: params.tenantId || '',
     publishedCount: publishedRows.length,
@@ -207,9 +254,11 @@ export function buildDailyReportDigest(
   };
 }
 
-async function sendSmtpEmailRaw(params: {
+export async function sendSmtpEmailRaw(params: {
   host: string;
   port: number;
+  secure?: boolean;
+  requireTls?: boolean;
   user: string;
   pass: string;
   from: string;
@@ -218,14 +267,36 @@ async function sendSmtpEmailRaw(params: {
   textBody: string;
   htmlBody: string;
 }): Promise<void> {
-  const useDirectTls = params.port === 465;
+  const useDirectTls = params.port === 465 || Boolean(params.secure);
+  const requireTls = params.requireTls ?? (config.isProduction || config.smtpRequireTls);
+
+  const redactSmtpMessage = (raw: string): string => {
+    let out = redactSecrets(raw);
+    const candidates = [
+      params.user,
+      params.pass,
+      params.user ? Buffer.from(params.user, 'utf8').toString('base64') : '',
+      params.pass ? Buffer.from(params.pass, 'utf8').toString('base64') : '',
+    ].filter((v) => v && v.length >= 4);
+    for (const secret of candidates) {
+      out = out.split(secret).join('[REDACTED]');
+    }
+    return out;
+  };
 
   await new Promise<void>((resolve, reject) => {
     const socket: net.Socket | tls.TLSSocket = useDirectTls
-      ? tls.connect({ host: params.host, port: params.port, rejectUnauthorized: true })
+      ? tls.connect({
+          host: params.host,
+          port: params.port,
+          servername: params.host,
+          rejectUnauthorized: true,
+          minVersion: 'TLSv1.2',
+        })
       : net.connect({ host: params.host, port: params.port });
 
     let activeSock: net.Socket | tls.TLSSocket = socket;
+    let isEncrypted = useDirectTls;
     let settled = false;
     let step = 0;
     let buffer = '';
@@ -238,30 +309,40 @@ async function sendSmtpEmailRaw(params: {
       } catch {
         // ignore
       }
-      reject(err);
+      reject(new Error(redactSmtpMessage(err.message)));
     };
 
     const sendLine = (line: string) => {
       activeSock.write(`${line}\r\n`);
     };
 
+    const sanitizeHeader = (value: string): string => String(value || '').replace(/[\r\n\0]+/g, ' ').trim();
+    const dotStuff = (body: string): string =>
+      String(body || '')
+        .replace(/\r?\n/g, '\r\n')
+        .replace(/(^|\r\n)\./g, '$1..');
+
+    const safeFrom = sanitizeHeader(params.from);
+    const safeTo = sanitizeHeader(params.to);
+    const safeSubject = sanitizeHeader(params.subject);
+
     const boundary = `b_${Date.now().toString(16)}`;
     const mimePayload = [
-      `From: ${params.from}`,
-      `To: ${params.to}`,
-      `Subject: ${params.subject}`,
+      `From: ${safeFrom}`,
+      `To: ${safeTo}`,
+      `Subject: ${safeSubject}`,
       'MIME-Version: 1.0',
       `Content-Type: multipart/alternative; boundary="${boundary}"`,
       '',
       `--${boundary}`,
       'Content-Type: text/plain; charset=UTF-8',
       '',
-      params.textBody,
+      dotStuff(params.textBody),
       '',
       `--${boundary}`,
       'Content-Type: text/html; charset=UTF-8',
       '',
-      params.htmlBody,
+      dotStuff(params.htmlBody),
       '',
       `--${boundary}--`,
       '.',
@@ -272,6 +353,7 @@ async function sendSmtpEmailRaw(params: {
       sock.on('data', (chunk) => {
         buffer += chunk.toString('utf8');
         if (!buffer.endsWith('\n')) return;
+        const rawBlock = buffer;
         const lines = buffer.trim().split(/\r?\n/);
         const last = lines[lines.length - 1] || '';
         if (last.length >= 4 && last[3] === '-') return; // multiline SMTP response continues
@@ -287,35 +369,74 @@ async function sendSmtpEmailRaw(params: {
           step = 1;
           sendLine('EHLO aichannelstudio.local');
         } else if (step === 1) {
-          if (!useDirectTls && last.toUpperCase().includes('STARTTLS')) {
+          const supportsStartTls = /\bSTARTTLS\b/i.test(rawBlock);
+          if (!useDirectTls && supportsStartTls) {
             step = 2;
             sendLine('STARTTLS');
+          } else if (!useDirectTls && requireTls) {
+            finishErr(
+              new Error(
+                'SMTP server does not advertise STARTTLS; refusing to transmit credentials over an unencrypted connection.',
+              ),
+            );
+            return;
           } else {
+            if (!isEncrypted && requireTls) {
+              finishErr(new Error('Refusing to authenticate over an unencrypted SMTP connection.'));
+              return;
+            }
             step = 3;
             sendLine('AUTH LOGIN');
           }
         } else if (step === 2) {
-          const upgraded = tls.connect({ socket: activeSock, servername: params.host, rejectUnauthorized: true });
+          const upgraded = tls.connect(
+            {
+              socket: activeSock,
+              servername: params.host,
+              rejectUnauthorized: true,
+              minVersion: 'TLSv1.2',
+            },
+            () => {
+              if (!upgraded.encrypted || !upgraded.authorized) {
+                finishErr(new Error('SMTP STARTTLS upgrade failed certificate or encryption verification.'));
+                return;
+              }
+              isEncrypted = true;
+              step = 3;
+              sendLine('EHLO aichannelstudio.local');
+            },
+          );
           activeSock = upgraded;
+          activeSock.setTimeout(15000, () => finishErr(new Error('SMTP TLS connection timed out.')));
           attachReader(upgraded);
-          step = 3;
-          sendLine('EHLO aichannelstudio.local');
         } else if (step === 3) {
           if (code === 250) {
+            if (requireTls && !isEncrypted) {
+              finishErr(new Error('Refusing to send AUTH LOGIN before TLS encryption is established.'));
+              return;
+            }
             sendLine('AUTH LOGIN');
+            return;
+          }
+          if (requireTls && !isEncrypted) {
+            finishErr(new Error('Refusing to send SMTP username before TLS encryption is established.'));
             return;
           }
           step = 4;
           sendLine(Buffer.from(params.user, 'utf8').toString('base64'));
         } else if (step === 4) {
+          if (requireTls && !isEncrypted) {
+            finishErr(new Error('Refusing to send SMTP password before TLS encryption is established.'));
+            return;
+          }
           step = 5;
           sendLine(Buffer.from(params.pass, 'utf8').toString('base64'));
         } else if (step === 5) {
           step = 6;
-          sendLine(`MAIL FROM:<${params.from.replace(/.*</, '').replace(/>.*/, '').trim()}>`);
+          sendLine(`MAIL FROM:<${sanitizeHeader(params.from).replace(/.*</, '').replace(/>.*/, '').trim()}>`);
         } else if (step === 6) {
           step = 7;
-          sendLine(`RCPT TO:<${params.to.trim()}>`);
+          sendLine(`RCPT TO:<${sanitizeHeader(params.to).replace(/[<>]/g, '').trim()}>`);
         } else if (step === 7) {
           step = 8;
           sendLine('DATA');
@@ -339,11 +460,20 @@ async function sendSmtpEmailRaw(params: {
   });
 }
 
+export type ReportDeliveryMode = 'resend' | 'smtp' | 'in_app';
+
+export function getConfiguredReportDeliveryMode(): ReportDeliveryMode {
+  if (config.resendApiKey) return 'resend';
+  if (config.smtpHost && config.smtpUser && config.smtpPass) return 'smtp';
+  return 'in_app';
+}
+
 export async function deliverReportEmail(params: {
   recipientEmail: string;
   digest: DailyReportDigest;
+  allowInAppFallback?: boolean;
   fetchFn?: typeof fetch;
-}): Promise<{ provider: 'resend' | 'smtp'; messageId: string }> {
+}): Promise<{ provider: 'resend' | 'smtp' | 'in_app'; messageId: string }> {
   const fetchFn = params.fetchFn || fetch;
 
   if (config.resendApiKey) {
@@ -373,6 +503,8 @@ export async function deliverReportEmail(params: {
     await sendSmtpEmailRaw({
       host: config.smtpHost,
       port: config.smtpPort || 587,
+      secure: config.smtpSecure,
+      requireTls: config.isProduction || config.smtpRequireTls,
       user: config.smtpUser,
       pass: config.smtpPass,
       from: config.smtpFrom || config.smtpUser,
@@ -382,6 +514,10 @@ export async function deliverReportEmail(params: {
       htmlBody: params.digest.htmlBody,
     });
     return { provider: 'smtp', messageId: `smtp_${Date.now()}` };
+  }
+
+  if (params.allowInAppFallback !== false) {
+    return { provider: 'in_app', messageId: `in_app_${Date.now()}` };
   }
 
   throw Object.assign(
@@ -397,87 +533,159 @@ export async function dispatchDailyReportForOwner(
     tenantId?: string;
     recipientEmail?: string;
     reportDate?: string;
+    timezone?: string;
     force?: boolean;
     dryRun?: boolean;
     fetchFn?: typeof fetch;
   },
 ): Promise<{
-  status: 'sent' | 'duplicate_skipped' | 'preview' | 'failed';
+  status: 'sent' | 'stored_in_app' | 'duplicate_skipped' | 'locked_skipped' | 'preview' | 'failed';
+  deliveryStatus?: string;
   reportDate: string;
+  timezone: string;
   recipientEmail: string;
   provider?: string;
   digest: DailyReportDigest;
   error?: string;
 }> {
-  const reportDate = params.reportDate || getIstDateString();
+  const settingsRow = db
+    .prepare('SELECT timezone, report_email FROM user_settings WHERE owner_uid = ?')
+    .get(params.ownerUid) as { timezone?: string; report_email?: string } | undefined;
+  const timezone = normalizeTimezone(params.timezone || settingsRow?.timezone, 'Asia/Kolkata');
+  const reportDate = params.reportDate || getDateStringInTimeZone(new Date(), timezone);
   const userRow = db
     .prepare('SELECT email FROM users WHERE uid = ?')
     .get(params.ownerUid) as { email?: string } | undefined;
+  const deliveryMode = getConfiguredReportDeliveryMode();
   const recipientEmail = (
     params.recipientEmail ||
+    settingsRow?.report_email ||
     config.reportRecipientEmail ||
     userRow?.email ||
-    ''
+    (deliveryMode === 'in_app' ? 'in-app-cloud-digest' : '')
   ).trim();
 
   const digest = buildDailyReportDigest(db, {
     ownerUid: params.ownerUid,
     tenantId: params.tenantId,
     reportDate,
+    timezone,
   });
 
   if (params.dryRun) {
     return {
       status: 'preview',
+      deliveryStatus: 'generated',
       reportDate,
+      timezone,
       recipientEmail,
+      provider: deliveryMode,
       digest,
     };
   }
 
-  const existing = db
-    .prepare("SELECT id, delivery_status FROM daily_reports WHERE owner_uid = ? AND report_date = ? AND delivery_status = 'sent'")
-    .get(params.ownerUid, reportDate) as { id: number; delivery_status: string } | undefined;
-
-  if (existing && !params.force) {
-    return {
-      status: 'duplicate_skipped',
-      reportDate,
-      recipientEmail,
-      digest,
-    };
-  }
-
-  if (!recipientEmail) {
+  if (!recipientEmail && deliveryMode !== 'in_app') {
     throw Object.assign(new Error('No recipient email configured for daily reports.'), { status: 422 });
   }
-
+  const effectiveRecipient = recipientEmail || 'in-app-cloud-digest';
   const ts = nowIso();
-  try {
-    const delivered = await deliverReportEmail({
-      recipientEmail,
-      digest,
-      fetchFn: params.fetchFn,
-    });
+  const staleLockIso = new Date(Date.now() - 5 * 60_000).toISOString();
+
+  // Atomic DB claim prevents concurrent duplicate dispatches for the same (owner_uid, report_date).
+  const claim = db.transaction((): 'claimed' | 'already_done' | 'locked' => {
+    const existing = db
+      .prepare(
+        'SELECT id, delivery_status, locked_at, attempts FROM daily_reports WHERE owner_uid = ? AND report_date = ? LIMIT 1',
+      )
+      .get(params.ownerUid, reportDate) as
+      | { id: number; delivery_status: string; locked_at: string | null; attempts: number }
+      | undefined;
+
+    if (existing) {
+      if (['sent', 'delivered', 'stored_in_app'].includes(existing.delivery_status) && !params.force) {
+        return 'already_done';
+      }
+      if (existing.delivery_status === 'pending' && existing.locked_at && existing.locked_at >= staleLockIso && !params.force) {
+        return 'locked';
+      }
+      db.prepare(
+        `UPDATE daily_reports
+         SET delivery_status = 'pending',
+             locked_at = ?,
+             attempts = attempts + 1,
+             updated_at = ?
+         WHERE id = ?`,
+      ).run(ts, ts, existing.id);
+      return 'claimed';
+    }
 
     db.prepare(
       `INSERT INTO daily_reports (
          tenant_id, owner_uid, report_date, timezone, recipient_email, subject,
-         summary_json, delivery_status, delivery_provider, sent_at, created_at
-       ) VALUES (?, ?, ?, 'Asia/Kolkata', ?, ?, ?, 'sent', ?, ?, ?)
-       ON CONFLICT(owner_uid, report_date) DO UPDATE SET
-         recipient_email = excluded.recipient_email,
-         subject = excluded.subject,
-         summary_json = excluded.summary_json,
-         delivery_status = 'sent',
-         delivery_provider = excluded.delivery_provider,
-         error_message = NULL,
-         sent_at = excluded.sent_at`,
+         summary_json, delivery_status, delivery_provider, attempts, locked_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', '', 1, ?, ?, ?)`,
     ).run(
       params.tenantId || digest.tenantId,
       params.ownerUid,
       reportDate,
-      recipientEmail,
+      timezone,
+      effectiveRecipient,
+      digest.subject,
+      '{}',
+      ts,
+      ts,
+      ts,
+    );
+    return 'claimed';
+  })();
+
+  if (claim === 'already_done') {
+    return {
+      status: 'duplicate_skipped',
+      reportDate,
+      timezone,
+      recipientEmail: effectiveRecipient,
+      digest,
+    };
+  }
+  if (claim === 'locked') {
+    return {
+      status: 'locked_skipped',
+      reportDate,
+      timezone,
+      recipientEmail: effectiveRecipient,
+      digest,
+    };
+  }
+
+  try {
+    const delivered = await deliverReportEmail({
+      recipientEmail: effectiveRecipient,
+      digest,
+      allowInAppFallback: true,
+      fetchFn: params.fetchFn,
+    });
+    const finalStatus: 'sent' | 'stored_in_app' = delivered.provider === 'in_app' ? 'stored_in_app' : 'sent';
+    const doneTs = nowIso();
+
+    db.prepare(
+      `UPDATE daily_reports
+       SET tenant_id = ?,
+           timezone = ?,
+           recipient_email = ?,
+           subject = ?,
+           summary_json = ?,
+           delivery_status = ?,
+           delivery_provider = ?,
+           error_message = NULL,
+           locked_at = NULL,
+           sent_at = ?,
+           updated_at = ?
+       WHERE owner_uid = ? AND report_date = ?`,
+    ).run(
+      params.tenantId || digest.tenantId,
+      timezone,
+      effectiveRecipient,
       digest.subject,
       JSON.stringify({
         publishedCount: digest.publishedCount,
@@ -486,10 +694,18 @@ export async function dispatchDailyReportForOwner(
         failedJobsCount: digest.failedJobsCount,
         qualityBlockedCount: digest.qualityBlockedCount,
         usageUnits: digest.usageUnits,
+        onlineWorkers: digest.onlineWorkers,
+        totalWorkers: digest.totalWorkers,
+        publishedItems: digest.publishedItems.slice(0, 15),
+        failedItems: digest.failedItems.slice(0, 15),
+        textBody: digest.textBody.slice(0, 8000),
       }),
+      finalStatus,
       delivered.provider,
-      ts,
-      ts,
+      finalStatus === 'sent' ? doneTs : null,
+      doneTs,
+      params.ownerUid,
+      reportDate,
     );
 
     createNotification(db, {
@@ -497,41 +713,53 @@ export async function dispatchDailyReportForOwner(
       tenantId: params.tenantId,
       severity: 'info',
       category: 'daily_report',
-      title: `Daily 10:00 AM IST Report sent`,
-      message: `Delivered to ${recipientEmail} (${digest.publishedCount} published, ${digest.failedJobsCount} failed).`,
+      title:
+        finalStatus === 'stored_in_app'
+          ? `Daily 10:00 AM ${timezone} In-App Digest ready`
+          : `Daily 10:00 AM ${timezone} Report emailed`,
+      message:
+        finalStatus === 'stored_in_app'
+          ? `Stored inside Studio (no email provider configured): ${digest.publishedCount} published, ${digest.readyCount} ready, ${digest.failedJobsCount} failed.`
+          : `Delivered via ${delivered.provider} to ${effectiveRecipient} (${digest.publishedCount} published, ${digest.failedJobsCount} failed).`,
     });
 
     return {
-      status: 'sent',
+      status: finalStatus,
+      deliveryStatus: finalStatus,
       reportDate,
-      recipientEmail,
+      timezone,
+      recipientEmail: effectiveRecipient,
       provider: delivered.provider,
       digest,
     };
   } catch (err) {
     const msg = redactSecrets(err);
     db.prepare(
-      `INSERT INTO daily_reports (
-         tenant_id, owner_uid, report_date, timezone, recipient_email, subject,
-         summary_json, delivery_status, error_message, created_at
-       ) VALUES (?, ?, ?, 'Asia/Kolkata', ?, ?, ?, 'failed', ?, ?)
-       ON CONFLICT(owner_uid, report_date) DO UPDATE SET
-         delivery_status = 'failed',
-         error_message = excluded.error_message`,
+      `UPDATE daily_reports
+       SET delivery_status = 'failed',
+           error_message = ?,
+           summary_json = ?,
+           locked_at = NULL,
+           updated_at = ?
+       WHERE owner_uid = ? AND report_date = ?`,
     ).run(
-      params.tenantId || digest.tenantId,
+      msg.slice(0, 500),
+      JSON.stringify({
+        publishedCount: digest.publishedCount,
+        readyCount: digest.readyCount,
+        draftsCount: digest.draftsCount,
+        failedJobsCount: digest.failedJobsCount,
+      }),
+      nowIso(),
       params.ownerUid,
       reportDate,
-      recipientEmail,
-      digest.subject,
-      JSON.stringify({ publishedCount: digest.publishedCount, failedJobsCount: digest.failedJobsCount }),
-      msg.slice(0, 500),
-      ts,
     );
     return {
       status: 'failed',
+      deliveryStatus: 'failed',
       reportDate,
-      recipientEmail,
+      timezone,
+      recipientEmail: effectiveRecipient,
       digest,
       error: msg,
     };
@@ -541,37 +769,55 @@ export async function dispatchDailyReportForOwner(
 export async function dispatchDueMorningReportsIST(
   db: Database.Database,
   nowDate: Date = new Date(),
+  options?: { maxRetries?: number },
 ): Promise<number> {
-  if (!db.open) return 0;
-  if (!config.resendApiKey && !(config.smtpHost && config.smtpUser && config.smtpPass)) {
-    return 0;
+  if (!db.open || reportDispatchInFlight) return 0;
+  reportDispatchInFlight = true;
+  const maxRetries = Math.max(1, Math.min(5, options?.maxRetries ?? 3));
+
+  try {
+    const owners = db
+      .prepare(
+        `SELECT u.uid,
+                COALESCE(NULLIF(TRIM(us.timezone), ''), 'Asia/Kolkata') AS timezone,
+                COALESCE(NULLIF(TRIM(us.report_email), ''), NULLIF(TRIM(u.email), ''), 'in-app-cloud-digest') AS target_email
+         FROM users u
+         LEFT JOIN user_settings us ON us.owner_uid = u.uid
+         WHERE COALESCE(us.daily_report_enabled, 1) = 1
+         LIMIT 50`,
+      )
+      .all() as Array<{ uid: string; timezone: string; target_email: string }>;
+
+    let sentCount = 0;
+    for (const owner of owners) {
+      const tz = normalizeTimezone(owner.timezone, DAILY_REPORT_TIMEZONE);
+      const { hour } = getHourMinuteInTimeZone(nowDate, tz);
+      if (hour < DAILY_REPORT_HOUR) continue;
+
+      const reportDate = getDateStringInTimeZone(nowDate, tz);
+      const existing = db
+        .prepare('SELECT delivery_status, attempts FROM daily_reports WHERE owner_uid = ? AND report_date = ? LIMIT 1')
+        .get(owner.uid, reportDate) as { delivery_status: string; attempts: number } | undefined;
+
+      if (existing) {
+        if (['sent', 'delivered', 'stored_in_app', 'pending', 'skipped'].includes(existing.delivery_status)) {
+          continue;
+        }
+        if (existing.delivery_status === 'failed' && existing.attempts >= maxRetries) {
+          continue;
+        }
+      }
+
+      const res = await dispatchDailyReportForOwner(db, {
+        ownerUid: owner.uid,
+        recipientEmail: owner.target_email,
+        reportDate,
+        timezone: tz,
+      });
+      if (res.status === 'sent' || res.status === 'stored_in_app') sentCount++;
+    }
+    return sentCount;
+  } finally {
+    reportDispatchInFlight = false;
   }
-
-  const { hour } = getIstHourMinute(nowDate);
-  if (hour < 10) return 0;
-
-  const reportDate = getIstDateString(nowDate);
-  const owners = db
-    .prepare(
-      `SELECT u.uid, u.email
-       FROM users u
-       WHERE u.email IS NOT NULL AND u.email != ''
-         AND NOT EXISTS (
-           SELECT 1 FROM daily_reports dr
-           WHERE dr.owner_uid = u.uid AND dr.report_date = ? AND dr.delivery_status = 'sent'
-         )
-       LIMIT 20`,
-    )
-    .all(reportDate) as Array<{ uid: string; email: string }>;
-
-  let sentCount = 0;
-  for (const owner of owners) {
-    const res = await dispatchDailyReportForOwner(db, {
-      ownerUid: owner.uid,
-      recipientEmail: owner.email,
-      reportDate,
-    });
-    if (res.status === 'sent') sentCount++;
-  }
-  return sentCount;
 }

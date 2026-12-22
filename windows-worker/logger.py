@@ -29,12 +29,38 @@ class RingBufferHandler(logging.Handler):
 _ring_handler = RingBufferHandler(maxlen=120)
 
 
+import re
+
+_SECRET_PATTERNS = [
+    re.compile(r"Bearer\s+[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE),
+    re.compile(r"\bwkt_[A-Za-z0-9_.\-]{8,}", re.IGNORECASE),
+    re.compile(r"\bAIza[0-9A-Za-z\-_]{20,}"),
+    re.compile(r"\bEA[A-Za-z0-9]{20,}"),
+]
+
+
+class _SecretRedactingFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+            clean = msg
+            for pat in _SECRET_PATTERNS:
+                clean = pat.sub("[REDACTED]", clean)
+            if clean != msg:
+                record.msg = clean
+                record.args = ()
+        except Exception:
+            pass
+        return True
+
+
 def setup_logger(log_dir: Path, name: str = "aichannel_worker") -> logging.Logger:
     logger = logging.getLogger(name)
     if logger.handlers:
         return logger
 
     logger.setLevel(logging.INFO)
+    logger.addFilter(_SecretRedactingFilter())
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S")
 
     console = logging.StreamHandler()

@@ -30,10 +30,12 @@ import {
   getStorage,
   ref as storageRef,
   uploadBytes,
+  uploadBytesResumable,
   getDownloadURL,
   deleteObject,
 } from 'firebase/storage';
 import firebaseConfig from '../../../firebase-applet-config.json';
+import { normalizeRoutingMode } from './routingMode.js';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -350,8 +352,20 @@ export async function syncWorkspaceToFirestore(uid, exported, syncState) {
       geminiModel: clampStr(s.gemini_model, 120),
       ollamaUrl: clampStr(s.ollama_url, 300),
       ollamaModel: clampStr(s.ollama_model, 120),
+      routingMode: normalizeRoutingMode(s.routing_mode, 'intelligent'),
+      ollamaTimeoutMs: clampInt(s.ollama_timeout_ms, 5000, 300000, 45000),
+      cloudFallbackEnabled: s.cloud_fallback_enabled === undefined ? true : Boolean(s.cloud_fallback_enabled),
+      localFallbackEnabled: s.local_fallback_enabled === undefined ? true : Boolean(s.local_fallback_enabled),
       ttsProvider: ['none', 'gemini', 'elevenlabs'].includes(s.tts_provider) ? s.tts_provider : 'none',
       ttsVoice: ['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr'].includes(s.tts_voice) ? s.tts_voice : 'Kore',
+      ttsEffect: clampStr(s.tts_effect, 40, 'studio'),
+      presenterMode: ['auto', 'character_only', 'photo_first'].includes(s.presenter_mode) ? s.presenter_mode : 'auto',
+      reportEmail: clampStr(s.report_email, 254),
+      dailyReportEnabled: s.daily_report_enabled === undefined ? true : Boolean(s.daily_report_enabled),
+      emergencyStop: Boolean(s.emergency_stop),
+      metaFbAppId: clampStr(s.meta_fb_app_id, 30),
+      metaFbConfigId: clampStr(s.meta_fb_config_id, 30),
+      timezone: clampNonEmpty(s.timezone, 80, 'Asia/Kolkata'),
     };
     const settingsHash = JSON.stringify(mutableSettings);
     await upsertDocGuarded('userSettings', uid, mutableSettings, { ownerId: uid }, settingsHash, syncState);
@@ -366,19 +380,29 @@ export async function syncWorkspaceToFirestore(uid, exported, syncState) {
       nicheName: clampNonEmpty(c.niche_name, 100, 'Other'),
       language: clampNonEmpty(c.language, 40, 'English'),
       audience: clampStr(c.audience, 200),
+      style: clampStr(c.style || c.content_kind, 80, 'Educational Explainer'),
       contentKind: clampStr(c.content_kind, 80, 'Educational Explainer'),
+      contentFormat: ['short', 'long_video', 'storyteller'].includes(c.content_format) ? c.content_format : 'short',
+      defaultPrivacyStatus: ['public', 'unlisted', 'private'].includes(c.default_privacy_status) ? c.default_privacy_status : 'private',
+      executionPreference: ['auto', 'cloud', 'local_worker'].includes(c.execution_preference) ? c.execution_preference : 'cloud',
       contentBrief: clampStr(c.content_brief, 300),
       preferredFeedUrl: clampStr(c.preferred_feed_url, 300),
       tone: clampStr(c.tone, 80, 'Clear and informative'),
-      durationSeconds: clampInt(c.duration_seconds, 10, 180, 35),
+      durationSeconds: clampInt(c.duration_seconds, 10, 7200, 35),
+      voice: clampStr(c.voice, 80),
       subtitleStyle: VALID_SUBTITLE_STYLES.includes(c.subtitle_style) ? c.subtitle_style : 'Bold',
       postsPerDay: clampInt(c.posts_per_day, 1, 20, 1),
+      preferredTimesJson: clampStr(c.preferred_times_json, 500, '["12:30"]'),
       publishWindowStart: clampStr(c.publish_window_start, 5, '08:00'),
       publishWindowEnd: clampStr(c.publish_window_end, 5, '22:00'),
       timezone: clampNonEmpty(c.timezone, 80, 'Asia/Kolkata'),
+      scheduleTimerTime: clampStr(c.schedule_timer_time, 5),
+      automationMode: c.automation_mode === 'auto' ? 'auto' : 'manual',
+      approvalRequired: c.approval_required === undefined ? true : Boolean(c.approval_required),
       agentEnabled: Boolean(c.agent_enabled),
       agentGoal: clampStr(c.agent_goal, 400),
       agentAutoApprove: Boolean(c.agent_auto_approve),
+      seriesMemoryJson: clampStr(c.series_memory_json, 20000, '{}'),
       active: Boolean(c.active),
     };
     const createOnlyChannel = {
@@ -398,7 +422,8 @@ export async function syncWorkspaceToFirestore(uid, exported, syncState) {
       topic: clampNonEmpty(t.topic, 300, 'Topic'),
       verified: Boolean(t.verified),
       reviewStatus: VALID_REVIEW_STATUSES.includes(t.review_status) ? t.review_status : 'pending',
-      summary: clampStr(t.summary, 2000),
+      reviewedAt: clampStr(t.reviewed_at, 64),
+      summary: clampStr(t.summary, 4000),
     };
     const createOnlyTrend = {
       ownerId: uid,
@@ -413,7 +438,7 @@ export async function syncWorkspaceToFirestore(uid, exported, syncState) {
     await upsertDocGuarded('trends', t.cloud_id, mutableTrend, createOnlyTrend, hash, syncState);
   }
 
-  // 4. Content Drafts
+  // 4. Content Drafts (Full long-form script & duration preservation — safe inside Firestore 1 MiB doc cap)
   const syncedDraftIds = new Set();
   for (const d of exported.drafts || []) {
     if (!isValidFirestoreId(d.cloud_id) || !isValidFirestoreId(d.channel_cloud_id)) continue;
@@ -422,21 +447,31 @@ export async function syncWorkspaceToFirestore(uid, exported, syncState) {
       ? d.hashtags
           .map((x) => clampStr(x, 60).trim())
           .filter(Boolean)
-          .slice(0, 20)
+          .slice(0, 40)
       : [];
     const mutableDraft = {
       title: clampNonEmpty(d.title, 300, 'Untitled Draft'),
-      hook: clampStr(d.hook, 500),
+      hook: clampStr(d.hook, 1000),
       topic: clampNonEmpty(d.topic, 300, 'General'),
       language: clampNonEmpty(d.language, 40, 'English'),
-      durationSeconds: clampInt(d.duration_seconds, 5, 180, 35),
+      contentFormat: ['short', 'long_video', 'storyteller'].includes(d.content_format) ? d.content_format : 'short',
+      aspectRatio: ['9:16', '16:9', '1:1'].includes(d.aspect_ratio) ? d.aspect_ratio : '9:16',
+      durationSeconds: clampInt(d.duration_seconds, 5, 7200, 35),
       tone: clampStr(d.tone, 80, 'Educational'),
-      script: clampStr(d.script, 8000),
-      description: clampStr(d.description, 5000),
+      script: clampStr(d.script, 100000),
+      description: clampStr(d.description, 20000),
       hashtags: tags,
+      scenesJson: clampStr(d.scenes_json, 60000, '[]'),
+      chaptersJson: clampStr(d.chapters_json, 20000, '[]'),
+      seriesId: clampStr(d.series_id, 128),
+      episodeNumber: clampInt(d.episode_number, 0, 10000, 0),
+      qualityChecked: Boolean(d.quality_checked),
+      privacyStatus: ['public', 'unlisted', 'private'].includes(d.privacy_status) ? d.privacy_status : 'private',
+      presenterMode: ['auto', 'character_only', 'photo_first'].includes(d.presenter_mode) ? d.presenter_mode : 'auto',
       subtitleStyle: VALID_SUBTITLE_STYLES.includes(d.subtitle_style) ? d.subtitle_style : 'Bold',
-      captionText: clampStr(d.caption_text, 5000),
+      captionText: clampStr(d.caption_text, 20000),
       approvalStatus: VALID_APPROVAL_STATUSES.includes(d.approval_status) ? d.approval_status : 'pending_review',
+      approvedAt: clampStr(d.approved_at, 64),
       status: VALID_DRAFT_STATUSES.includes(d.status) ? d.status : 'draft',
       stagedVideoUrl: clampStr(d.staged_video_url, 1500),
       stagedStoragePath: clampStr(d.staged_storage_path, 500),
@@ -445,6 +480,7 @@ export async function syncWorkspaceToFirestore(uid, exported, syncState) {
       autoRender: Boolean(d.auto_render),
       includeNarration: Boolean(d.include_narration),
       autoPublish: Boolean(d.auto_publish),
+      generateAt: clampStr(d.generate_at, 64),
       scheduledPublishAt: clampStr(d.scheduled_publish_at, 64),
       providerName: clampStr(d.provider_name, 40),
       modelId: clampStr(d.model_id, 120),
@@ -470,6 +506,7 @@ export async function syncWorkspaceToFirestore(uid, exported, syncState) {
       platformPostId: clampNonEmpty(p.platform_post_id, 200, 'post'),
       platformUrl: clampStr(p.platform_url, 500),
       privacyStatus: clampStr(p.privacy_status, 40, 'private'),
+      scheduledPublishAt: clampStr(p.scheduled_publish_at, 64),
       publishedAt: clampNonEmpty(p.published_at, 64, new Date().toISOString()),
     };
     const hash = JSON.stringify(createPost);
@@ -536,9 +573,185 @@ export async function purgeUserWorkspaceFromFirestore(uid) {
   }
 }
 
-export async function uploadVideoBlobToDefaultBucket(uid, channelId, contentId, blob) {
+export const PROJECT_STORAGE_RULES = Object.freeze({
+  source: {
+    maxBytes: 250 * 1024 * 1024,
+    allowPrefixes: ['video/', 'audio/', 'image/'],
+    allowExact: ['text/plain'],
+  },
+  audio: {
+    maxBytes: 100 * 1024 * 1024,
+    allowPrefixes: ['audio/'],
+    allowExact: [],
+  },
+  subtitles: {
+    maxBytes: 2 * 1024 * 1024,
+    allowPrefixes: [],
+    allowExact: ['application/x-subrip', 'text/vtt', 'text/plain'],
+  },
+  thumbnails: {
+    maxBytes: 15 * 1024 * 1024,
+    allowPrefixes: ['image/'],
+    allowExact: [],
+  },
+  exports: {
+    maxBytes: 500 * 1024 * 1024,
+    allowPrefixes: ['video/'],
+    allowExact: [],
+  },
+});
+
+function sanitizeStorageSegment(raw, fallback = 'item') {
+  const cleaned = String(raw || '')
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .replace(/\.{2,}/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 80);
+  return cleaned || fallback;
+}
+
+function makeUniqueSuffix() {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID().slice(0, 12);
+  }
+  return Math.random().toString(36).slice(2, 14);
+}
+
+export function validateProjectUpload({ folder, contentType, sizeBytes }) {
+  const rule = PROJECT_STORAGE_RULES[folder];
+  if (!rule) {
+    throw new Error(`Unsupported project storage folder: ${String(folder)}`);
+  }
+  const normalizedType = String(contentType || '').split(';', 1)[0].trim().toLowerCase();
+  const allowedMime =
+    rule.allowPrefixes.some((p) => normalizedType.startsWith(p)) ||
+    rule.allowExact.includes(normalizedType);
+  if (!allowedMime) {
+    throw new Error(`File type "${normalizedType || 'unknown'}" is not allowed for folder "${folder}".`);
+  }
+  const size = Number(sizeBytes || 0);
+  if (!Number.isFinite(size) || size <= 0) {
+    throw new Error('Cannot upload an empty file.');
+  }
+  if (size > rule.maxBytes) {
+    throw new Error(
+      `File exceeds maximum allowed size for "${folder}" (${Math.round(rule.maxBytes / (1024 * 1024))} MB).`,
+    );
+  }
+  return { normalizedType, size };
+}
+
+export function buildProjectStoragePath(uid, projectId, folder, fileName) {
+  if (!PROJECT_STORAGE_RULES[folder]) {
+    throw new Error(`Unsupported project storage folder: ${String(folder)}`);
+  }
+  const safeUid = sanitizeStorageSegment(uid, 'user');
+  const safeProject = sanitizeStorageSegment(projectId, 'project');
+  const safeName = sanitizeStorageSegment(fileName, 'asset');
+  return `users/${safeUid}/projects/${safeProject}/${folder}/${Date.now()}-${makeUniqueSuffix()}-${safeName}`;
+}
+
+export function uploadProjectAssetToStorage({
+  uid,
+  projectId,
+  folder,
+  file,
+  fileName,
+  contentType,
+  onProgress,
+  signal,
+}) {
+  if (!auth.currentUser || !uid || auth.currentUser.uid !== uid) {
+    return Promise.reject(new Error('Sign in with the matching Firebase account before uploading assets.'));
+  }
+  if (!auth.currentUser.emailVerified) {
+    return Promise.reject(new Error('Verify your email address before uploading assets to Firebase Storage.'));
+  }
+  const resolvedName = fileName || file?.name || `${folder}.bin`;
+  const resolvedType = contentType || file?.type || 'application/octet-stream';
+  let validated;
+  try {
+    validated = validateProjectUpload({ folder, contentType: resolvedType, sizeBytes: file?.size });
+  } catch (err) {
+    return Promise.reject(err);
+  }
+
+  const objectPath = buildProjectStoragePath(uid, projectId, folder, resolvedName);
+  const fileRef = storageRef(storage, objectPath);
+  const task = uploadBytesResumable(fileRef, file, {
+    contentType: validated.normalizedType,
+    customMetadata: {
+      ownerId: uid,
+      projectId: sanitizeStorageSegment(projectId, 'project'),
+      folder,
+    },
+  });
+
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      task.cancel();
+    };
+    if (signal) {
+      if (signal.aborted) {
+        task.cancel();
+        reject(new Error('Upload canceled by user.'));
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    task.on(
+      'state_changed',
+      (snapshot) => {
+        if (typeof onProgress === 'function' && snapshot.totalBytes > 0) {
+          onProgress({
+            bytesTransferred: snapshot.bytesTransferred,
+            totalBytes: snapshot.totalBytes,
+            percent: Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100),
+            state: snapshot.state,
+          });
+        }
+      },
+      (error) => {
+        if (signal) signal.removeEventListener('abort', onAbort);
+        const code = error?.code || 'storage/upload-failed';
+        reject(new Error(`Storage upload failed (${code}): ${error?.message || String(error)}`));
+      },
+      async () => {
+        if (signal) signal.removeEventListener('abort', onAbort);
+        try {
+          const downloadUrl = await getDownloadURL(task.snapshot.ref);
+          resolve({
+            objectPath,
+            downloadUrl,
+            bucket: defaultStorageBucket,
+            contentType: validated.normalizedType,
+            sizeBytes: validated.size,
+            folder,
+          });
+        } catch (err) {
+          reject(new Error(`Uploaded to ${objectPath} but failed to fetch download URL: ${err?.message || String(err)}`));
+        }
+      },
+    );
+  });
+}
+
+export async function uploadVideoBlobToDefaultBucket(uid, channelId, contentId, blob, options = {}) {
   if (!auth.currentUser || !uid) {
     throw new Error('Sign in with Firebase before staging video assets to the default bucket.');
+  }
+  if (options?.useProjectLayout) {
+    return uploadProjectAssetToStorage({
+      uid,
+      projectId: `channel-${channelId}-content-${contentId}`,
+      folder: 'exports',
+      file: blob,
+      fileName: `content-${contentId}.mp4`,
+      contentType: 'video/mp4',
+      onProgress: options.onProgress,
+      signal: options.signal,
+    });
   }
   const safeUid = String(uid).replace(/[^a-zA-Z0-9_-]/g, '_');
   const objectPath = `reels/${safeUid}/channel-${channelId}/content-${contentId}-${Date.now()}.mp4`;

@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3';
-import { assertSafeExternalHttpUrl } from '../security.ts';
+import { assertSafeExternalHttpUrl, safeFetchExternalUrl } from '../security.ts';
 import { nowIso } from '../db.ts';
 
 export const STARTER_FEEDS: Record<string, Array<{ url: string; publisher: string }>> = {
@@ -183,10 +183,14 @@ export async function discoverNicheTrends(
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 12000);
     try {
-      const res = await fetch(feed.url, {
-        signal: ctrl.signal,
-        headers: { 'User-Agent': 'UniversalAIContentStudio/1.0' },
-      });
+      const res = await safeFetchExternalUrl(
+        feed.url,
+        {
+          signal: ctrl.signal,
+          headers: { 'User-Agent': 'UniversalAIContentStudio/1.0' },
+        },
+        { label: 'RSS feed URL', maxRedirects: 3 },
+      );
       if (!res.ok) {
         errors.push(`${feed.publisher} returned HTTP ${res.status}`);
         continue;

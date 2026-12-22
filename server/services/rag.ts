@@ -1,8 +1,17 @@
 import crypto from 'node:crypto';
-import { GoogleGenAI } from '@google/genai';
 import type Database from 'better-sqlite3';
 import { config, validateOllamaUrl } from '../config.ts';
 import { nowIso, recordUsageEntry } from '../db.ts';
+import {
+  assertGeminiQuotaAvailable,
+  classifyGeminiApiError,
+  createGeminiRequestId,
+  GeminiGatewayError,
+  getDefaultGeminiEmbeddingModel,
+  getGeminiClient,
+  recordGeminiUsage,
+  withGeminiRetry,
+} from './geminiGateway.ts';
 
 export function chunkDocumentText(text: string, chunkSize = 600, overlap = 80): string[] {
   const clean = String(text || '').replace(/\r\n/g, '\n').trim();
@@ -61,20 +70,35 @@ export function cosineSimilarity(a: number[], b: number[]): number {
   return dot / (Math.sqrt(normA) * Math.sqrt(normB));
 }
 
+const QUERY_EMBED_CACHE_MAX = 200;
+const queryEmbedCache = new Map<string, { vector: number[]; model: string; provider: 'ollama' | 'gemini' | 'lexical'; createdAt: number }>();
+const QUERY_EMBED_CACHE_TTL_MS = 10 * 60 * 1000;
+
+export function clearRagEmbeddingCache(): void {
+  queryEmbedCache.clear();
+}
+
 export async function generateEmbeddingVector(
   text: string,
   options?: {
     ollamaUrl?: string;
     ollamaEmbedModel?: string;
     preferProvider?: 'ollama' | 'gemini';
+    strict?: boolean;
+    requestId?: string;
+    db?: Database.Database | null;
     fetchFn?: typeof fetch;
   },
-): Promise<{ vector: number[]; model: string; provider: 'ollama' | 'gemini' | 'lexical' }> {
+): Promise<{ vector: number[]; model: string; provider: 'ollama' | 'gemini' | 'lexical'; dims: number }> {
   const clean = String(text || '').trim().slice(0, 8000);
   const fetchFn = options?.fetchFn || fetch;
-  const preferOllama = options?.preferProvider !== 'gemini';
+  // Phase B: Gemini-first by default; Ollama only when explicitly requested AND enabled.
+  const preferOllama = options?.preferProvider === 'ollama' && Boolean(config.enableLegacyOllama);
+  const geminiEmbedModel = getDefaultGeminiEmbeddingModel();
+  const embedDims = config.geminiEmbeddingDimensions > 0 ? config.geminiEmbeddingDimensions : undefined;
 
   const tryOllama = async () => {
+    if (!config.enableLegacyOllama) return null;
     const rawUrl = (options?.ollamaUrl || config.ollamaUrl || '').trim();
     if (!rawUrl) return null;
     const baseUrl = validateOllamaUrl(rawUrl);
@@ -91,7 +115,8 @@ export async function generateEmbeddingVector(
       if (!res.ok) return null;
       const body = (await res.json()) as { embedding?: number[] };
       if (Array.isArray(body.embedding) && body.embedding.length > 0) {
-        return { vector: body.embedding.map(Number), model, provider: 'ollama' as const };
+        const vector = body.embedding.map(Number);
+        return { vector, model, provider: 'ollama' as const, dims: vector.length };
       }
       return null;
     } catch {
@@ -102,22 +127,46 @@ export async function generateEmbeddingVector(
   };
 
   const tryGemini = async () => {
-    if (!config.geminiApiKey) return null;
+    const ai = getGeminiClient();
+    if (!ai) return null;
+    assertGeminiQuotaAvailable(options?.db);
     try {
-      const ai = new GoogleGenAI({
-        apiKey: config.geminiApiKey,
-        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-      });
-      const res = await ai.models.embedContent({
-        model: 'gemini-embedding-2',
-        contents: clean,
-      });
+      const { result: res, latencyMs } = await withGeminiRetry(
+        'embed_content',
+        () =>
+          ai.models.embedContent({
+            model: geminiEmbedModel,
+            contents: clean,
+            ...(embedDims ? { config: { outputDimensionality: embedDims } } : {}),
+          }),
+        { model: geminiEmbedModel, timeoutMs: 20000 },
+      );
       const values = res.embeddings?.[0]?.values;
       if (Array.isArray(values) && values.length > 0) {
-        return { vector: values.map(Number), model: 'gemini-embedding-2', provider: 'gemini' as const };
+        const vector = values.map(Number);
+        recordGeminiUsage({
+          db: options?.db,
+          model: geminiEmbedModel,
+          operation: 'rag_embed',
+          requestId: options?.requestId,
+          countedRequest: Boolean(options?.requestId),
+          latencyMs,
+          status: 'ok',
+          metadata: { dims: vector.length },
+        });
+        return { vector, model: geminiEmbedModel, provider: 'gemini' as const, dims: vector.length };
       }
       return null;
-    } catch {
+    } catch (err) {
+      const classified = classifyGeminiApiError(err, geminiEmbedModel);
+      if (
+        options?.strict ||
+        classified.code === 'DAILY_QUOTA_EXCEEDED' ||
+        classified.code === 'INVALID_API_KEY' ||
+        classified.code === 'PAID_MODEL_BLOCKED'
+      ) {
+        throw classified;
+      }
       return null;
     }
   };
@@ -130,14 +179,27 @@ export async function generateEmbeddingVector(
   } else {
     const g = await tryGemini();
     if (g) return g;
-    const o = await tryOllama();
-    if (o) return o;
+    if (options?.preferProvider === 'ollama' || (config.enableLegacyOllama && options?.ollamaUrl)) {
+      const o = await tryOllama();
+      if (o) return o;
+    }
   }
 
+  if (options?.strict) {
+    throw new GeminiGatewayError(
+      'Embedding provider unavailable and strict embedding mode prevented lexical fallback.',
+      503,
+      'EMBEDDING_UNAVAILABLE',
+      true,
+    );
+  }
+
+  const vector = computeDeterministicHashEmbedding(clean);
   return {
-    vector: computeDeterministicHashEmbedding(clean),
+    vector,
     model: 'lexical-hash-v1',
     provider: 'lexical',
+    dims: vector.length,
   };
 }
 
@@ -161,16 +223,30 @@ export async function ingestKnowledgeDocument(
   if (chunks.length === 0) return { insertedChunks: 0, embeddingModel: 'none' };
 
   const ts = nowIso();
+  const reqId = createGeminiRequestId('rag_ingest');
   let lastModel = 'lexical-hash-v1';
+  let lastProvider: 'gemini' | 'ollama' | 'lexical' = 'lexical';
 
   for (let i = 0; i < chunks.length; i++) {
     const chunkText = chunks[i];
     const emb = await generateEmbeddingVector(`${params.title}\n${chunkText}`, {
       ollamaUrl: params.ollamaUrl,
       ollamaEmbedModel: params.ollamaEmbedModel,
+      requestId: reqId,
+      db,
       fetchFn: params.fetchFn,
     });
     lastModel = emb.model;
+    lastProvider = emb.provider;
+
+    const mergedMeta = {
+      ...(params.metadata || {}),
+      embedding_provider: emb.provider,
+      embedding_model: emb.model,
+      embedding_version: emb.provider === 'gemini' ? 'v2' : emb.provider === 'lexical' ? 'v1' : 'ollama',
+      embedding_dims: emb.dims,
+      embedding_status: emb.provider === 'lexical' ? 'lexical_fallback' : 'ok',
+    };
 
     db.prepare(
       `INSERT INTO knowledge_chunks (
@@ -188,7 +264,7 @@ export async function ingestKnowledgeDocument(
       i,
       JSON.stringify(emb.vector),
       emb.model,
-      JSON.stringify(params.metadata || {}),
+      JSON.stringify(mergedMeta),
       ts,
     );
   }
@@ -196,10 +272,11 @@ export async function ingestKnowledgeDocument(
   recordUsageEntry(db, {
     tenantId: params.tenantId,
     ownerUid: params.ownerUid,
-    provider: lastModel.includes('gemini') ? 'gemini' : 'ollama',
+    provider: lastProvider,
     model: lastModel,
     operation: 'rag_ingest',
     units: chunks.length,
+    metadata: { request_id: reqId, counted_request: 0 },
   });
 
   return { insertedChunks: chunks.length, embeddingModel: lastModel };
@@ -261,6 +338,13 @@ export async function retrieveChannelRagContext(
     const existing = queryVecCache.get(key);
     if (existing) return existing;
 
+    const globalKey = `${key}:${params.query.trim().toLowerCase().slice(0, 240)}`;
+    const cached = queryEmbedCache.get(globalKey);
+    if (cached && Date.now() - cached.createdAt < QUERY_EMBED_CACHE_TTL_MS) {
+      queryVecCache.set(key, cached.vector);
+      return cached.vector;
+    }
+
     let vec: number[];
     if (key === 'lexical') {
       vec = computeDeterministicHashEmbedding(params.query);
@@ -269,9 +353,20 @@ export async function retrieveChannelRagContext(
         ollamaUrl: params.ollamaUrl,
         ollamaEmbedModel: targetModel,
         preferProvider: key === 'gemini' ? 'gemini' : 'ollama',
+        db,
         fetchFn: params.fetchFn,
       });
       vec = emb.vector;
+      if (queryEmbedCache.size >= QUERY_EMBED_CACHE_MAX) {
+        const oldest = queryEmbedCache.keys().next().value;
+        if (oldest) queryEmbedCache.delete(oldest);
+      }
+      queryEmbedCache.set(globalKey, {
+        vector: vec,
+        model: emb.model,
+        provider: emb.provider,
+        createdAt: Date.now(),
+      });
     }
     queryVecCache.set(key, vec);
     return vec;

@@ -2,29 +2,99 @@ rules_version = '2';
 
 service firebase.storage {
   match /b/{bucket}/o {
-    match /reels/{userId}/{allPaths=**} {
-      allow read: if true;
-      allow create, update: if request.auth != null
-        && request.auth.uid == userId
-        && request.resource != null
-        && request.resource.size < 1024 * 1024 * 1024
-        && (
-          request.resource.contentType.matches('video/.*')
-          || request.resource.contentType.matches('image/.*')
-          || request.resource.contentType.matches('audio/.*')
-          || request.resource.contentType == 'application/x-subrip'
-          || request.resource.contentType == 'text/plain'
-        );
-      allow delete: if request.auth != null && request.auth.uid == userId;
+    function isVerifiedOwner(userId) {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.uid == userId;
     }
 
-    match /tenants/{tenantId}/{userId}/{allPaths=**} {
-      allow read: if request.auth != null;
-      allow create, update: if request.auth != null
-        && request.auth.uid == userId
+    function isValidSegment(seg) {
+      return seg is string
+        && seg.size() >= 1
+        && seg.size() <= 160
+        && seg.matches('^[a-zA-Z0-9._\\-]+$');
+    }
+
+    function isAllowedLegacyMediaType() {
+      return request.resource.contentType.matches('video/.*')
+        || request.resource.contentType.matches('image/.*')
+        || request.resource.contentType.matches('audio/.*')
+        || request.resource.contentType == 'application/x-subrip'
+        || request.resource.contentType == 'text/vtt'
+        || request.resource.contentType == 'text/plain';
+    }
+
+    function isAllowedProjectAsset(folder) {
+      return (folder == 'source'
+          && request.resource.size > 0
+          && request.resource.size <= 250 * 1024 * 1024
+          && (
+            request.resource.contentType.matches('video/.*')
+            || request.resource.contentType.matches('audio/.*')
+            || request.resource.contentType.matches('image/.*')
+            || request.resource.contentType == 'text/plain'
+          ))
+        || (folder == 'audio'
+          && request.resource.size > 0
+          && request.resource.size <= 100 * 1024 * 1024
+          && request.resource.contentType.matches('audio/.*'))
+        || (folder == 'subtitles'
+          && request.resource.size > 0
+          && request.resource.size <= 2 * 1024 * 1024
+          && (
+            request.resource.contentType == 'application/x-subrip'
+            || request.resource.contentType == 'text/vtt'
+            || request.resource.contentType == 'text/plain'
+          ))
+        || (folder == 'thumbnails'
+          && request.resource.size > 0
+          && request.resource.size <= 15 * 1024 * 1024
+          && request.resource.contentType.matches('image/.*'))
+        || (folder == 'exports'
+          && request.resource.size > 0
+          && request.resource.size <= 500 * 1024 * 1024
+          && request.resource.contentType.matches('video/.*'));
+    }
+
+    // Target structured project media layout
+    match /users/{userId}/projects/{projectId}/{folder}/{fileName} {
+      allow read: if isVerifiedOwner(userId)
+        && isValidSegment(projectId)
+        && folder in ['source', 'audio', 'subtitles', 'thumbnails', 'exports']
+        && isValidSegment(fileName);
+      allow create, update: if isVerifiedOwner(userId)
+        && isValidSegment(projectId)
+        && folder in ['source', 'audio', 'subtitles', 'thumbnails', 'exports']
+        && isValidSegment(fileName)
         && request.resource != null
-        && request.resource.size < 1024 * 1024 * 1024;
-      allow delete: if request.auth != null && request.auth.uid == userId;
+        && isAllowedProjectAsset(folder);
+      allow delete: if isVerifiedOwner(userId)
+        && isValidSegment(projectId)
+        && folder in ['source', 'audio', 'subtitles', 'thumbnails', 'exports']
+        && isValidSegment(fileName);
+    }
+
+    // Legacy path compatibility preserved during migration window
+    match /reels/{userId}/{allPaths=**} {
+      allow read: if isVerifiedOwner(userId);
+      allow create, update: if isVerifiedOwner(userId)
+        && request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 500 * 1024 * 1024
+        && isAllowedLegacyMediaType();
+      allow delete: if isVerifiedOwner(userId);
+    }
+
+    // Starter Tier safe: owner-only (removed reliance on unminted custom JWT claims)
+    match /tenants/{tenantId}/{userId}/{allPaths=**} {
+      allow read: if isVerifiedOwner(userId) && isValidSegment(tenantId);
+      allow create, update: if isVerifiedOwner(userId)
+        && isValidSegment(tenantId)
+        && request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 500 * 1024 * 1024
+        && isAllowedLegacyMediaType();
+      allow delete: if isVerifiedOwner(userId) && isValidSegment(tenantId);
     }
 
     match /{allPaths=**} {

@@ -2,7 +2,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import ffmpegStatic from 'ffmpeg-static';
 import { GoogleGenAI } from '@google/genai';
 import type Database from 'better-sqlite3';
 import { ASSETS_DIR, EXPORTS_DIR, config, redactSecrets } from '../config.ts';
@@ -17,6 +16,20 @@ import {
 } from './visuals.ts';
 import type { CharacterAction, SceneEmotion } from './llm.ts';
 import { type CharacterDesignConfig } from './training.ts';
+import {
+  assertGeminiQuotaAvailable,
+  classifyGeminiApiError,
+  createGeminiRequestId,
+  GeminiGatewayError,
+  getDefaultGeminiTranscribeModel,
+  getDefaultGeminiTtsModel,
+  getGeminiAudioClient,
+  isDeprecatedGeminiModel,
+  isPaidOnlyGeminiModel,
+  isServerFreeTierEnforced,
+  recordGeminiUsage,
+  withGeminiRetry,
+} from './geminiGateway.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -59,15 +72,6 @@ export function resolveFfmpegBinary(): { bin: string; source: 'env' | 'bundled' 
   const envPath = (process.env.FFMPEG_PATH || '').trim();
   if (envPath && fs.existsSync(envPath)) {
     return { bin: envPath, source: 'env' };
-  }
-  const bundled = typeof ffmpegStatic === 'string' ? ffmpegStatic : '';
-  if (bundled && fs.existsSync(bundled)) {
-    try {
-      if (process.platform !== 'win32') fs.chmodSync(bundled, 0o755);
-    } catch {
-      // ignore chmod errors if read-only
-    }
-    return { bin: bundled, source: 'bundled' };
   }
   return { bin: 'ffmpeg', source: 'path' };
 }
@@ -282,11 +286,7 @@ export function buildSpokenNarrationScript(params: {
 
 function createV1BetaGeminiClient(): GoogleGenAI | null {
   if (!config.geminiApiKey) return null;
-  return new GoogleGenAI({
-    apiKey: config.geminiApiKey,
-    apiVersion: 'v1beta',
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
+  return getGeminiAudioClient();
 }
 
 function createTtsClient(): GoogleGenAI | null {
@@ -294,7 +294,7 @@ function createTtsClient(): GoogleGenAI | null {
 }
 
 export function buildGeminiTtsModelChain(): string[] {
-  const preferred = (config.geminiTtsModel || 'gemini-3.8-flash-lite-tts').trim();
+  const preferred = getDefaultGeminiTtsModel();
   const candidates = [
     preferred,
     'gemini-3.8-flash-lite-tts',
@@ -306,16 +306,22 @@ export function buildGeminiTtsModelChain(): string[] {
 }
 
 export function buildGeminiTranscribeModelChain(): string[] {
-  const preferred = (config.geminiTranscribeModel || 'gemini-3.5-transcribe').trim();
-  const safePreferred = /^(gemini-1\.|gemini-2\.0|gemini-2\.5-flash$)/i.test(preferred) ? 'gemini-3.5-transcribe' : preferred;
+  const safePreferred = getDefaultGeminiTranscribeModel();
   const candidates = [
     safePreferred,
     'gemini-3.5-transcribe',
-    'gemini-transcribe-1',
     'gemini-3.5-flash-lite',
     'gemini-3.5-flash',
   ];
-  return Array.from(new Set(candidates.filter(Boolean)));
+  return Array.from(
+    new Set(
+      candidates.filter((m) => {
+        if (!m || isDeprecatedGeminiModel(m)) return false;
+        if (isServerFreeTierEnforced() && isPaidOnlyGeminiModel(m)) return false;
+        return true;
+      }),
+    ),
+  );
 }
 
 export function resolveTtsStyleTone(
@@ -622,6 +628,7 @@ export async function synthesizeShortVoiceReply(
 export async function transcribeAudioBuffer(
   audioBuffer: Buffer,
   mimeType = 'audio/webm',
+  options?: { clientOverride?: Pick<GoogleGenAI, 'interactions'> | null; requestId?: string },
 ): Promise<{ text: string; model: string }> {
   if (!audioBuffer || audioBuffer.length === 0) {
     throw Object.assign(new Error('Audio payload is empty.'), { status: 400 });
@@ -648,16 +655,18 @@ export async function transcribeAudioBuffer(
     throw Object.assign(new Error(`Unsupported audio mime type: ${cleanMime}`), { status: 415 });
   }
 
-  const ai = createV1BetaGeminiClient();
+  const ai = options?.clientOverride !== undefined ? options.clientOverride : createV1BetaGeminiClient();
   if (!ai) {
     throw Object.assign(
       new Error('Voice transcription requires GEMINI_API_KEY in server Secrets (or use browser voice / typing).'),
       { status: 422 },
     );
   }
+  assertGeminiQuotaAvailable();
   const normalizedMime = cleanMime === 'video/webm' ? 'audio/webm' : cleanMime;
   const models = buildGeminiTranscribeModelChain();
   const base64Audio = audioBuffer.toString('base64');
+  const reqId = options?.requestId || createGeminiRequestId('transcribe');
   let lastErrMsg = '';
   let sawRateLimit = false;
   let sawInvalidKey = false;
@@ -665,38 +674,51 @@ export async function transcribeAudioBuffer(
 
   for (const model of models) {
     try {
-      const response = await ai.models.generateContent({
-        model,
-        contents: [
-          {
-            role: 'user',
-            parts: [
+      const { result: interaction, latencyMs } = await withGeminiRetry(
+        'transcribe_audio',
+        () =>
+          ai.interactions.create({
+            model,
+            input: [
               {
-                inlineData: {
-                  mimeType: normalizedMime,
-                  data: base64Audio,
-                },
+                type: 'audio',
+                data: base64Audio,
+                mime_type: normalizedMime,
               },
               {
+                type: 'text',
                 text: 'Transcribe the creator voice command verbatim in plain text. Return only the spoken words without extra commentary.',
               },
             ],
-          },
-        ],
-      });
-      const transcript = (response.text || '').trim();
+            store: false,
+          }),
+        { model, timeoutMs: Math.min(60000, config.geminiTimeoutMs) },
+      );
+      const transcript = String((interaction as { output_text?: string })?.output_text || '').trim();
       if (transcript) {
+        recordGeminiUsage({
+          model,
+          operation: 'transcribe_audio',
+          requestId: reqId,
+          countedRequest: true,
+          latencyMs,
+          status: 'ok',
+          metadata: { mime_type: normalizedMime, bytes: audioBuffer.length },
+        });
         return { text: transcript, model };
       }
       sawEmptyTranscript = true;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      lastErrMsg = redactSecrets(msg);
-      if (/401|403|API_KEY_INVALID|invalid api key/i.test(msg)) {
+      if (err instanceof GeminiGatewayError && err.code === 'DAILY_QUOTA_EXCEEDED') {
+        throw Object.assign(new Error(err.message), { status: 429, code: err.code });
+      }
+      const classified = classifyGeminiApiError(err, model);
+      lastErrMsg = classified.message;
+      if (classified.code === 'INVALID_API_KEY') {
         sawInvalidKey = true;
         break;
       }
-      if (/429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(msg)) {
+      if (classified.code === 'RATE_LIMITED') {
         sawRateLimit = true;
       }
     }
@@ -732,7 +754,12 @@ export async function transcribeAudioToSrt(params: {
   language?: string;
   durationSeconds?: number;
   fallbackScript?: string;
-}): Promise<{ srt: string; engine: 'whisper_cli' | 'gemini_transcribe' | 'aligned_script' }> {
+  clientOverride?: Pick<GoogleGenAI, 'interactions'> | null;
+}): Promise<{
+  srt: string;
+  engine: 'whisper_cli' | 'gemini_transcribe' | 'aligned_script';
+  warning?: string;
+}> {
   const srtOutPath = `${params.audioPath}.whisper.srt`;
   if (fs.existsSync(params.audioPath) && config.whisperCmd) {
     try {
@@ -766,41 +793,68 @@ export async function transcribeAudioToSrt(params: {
     fs.rmSync(srtOutPath, { force: true });
   }
 
-  const ai = createV1BetaGeminiClient();
+  let transcriptionWarning = '';
+  const ai = params.clientOverride !== undefined ? params.clientOverride : createV1BetaGeminiClient();
   if (fs.existsSync(params.audioPath) && ai) {
     try {
-      const audioBuf = fs.readFileSync(params.audioPath);
-      if (audioBuf.length > 0 && audioBuf.length < 15_000_000) {
+      const stats = fs.statSync(params.audioPath);
+      if (stats.size > 15_000_000) {
+        transcriptionWarning = `Audio file (${Math.round(stats.size / 1_048_576)} MB) exceeded 15 MB inline transcription limit; used aligned script fallback.`;
+      } else if (stats.size > 0) {
+        assertGeminiQuotaAvailable();
+        const audioBuf = fs.readFileSync(params.audioPath);
         const ext = path.extname(params.audioPath).toLowerCase();
-        const mimeType = ext === '.mp3' ? 'audio/mpeg' : ext === '.ogg' ? 'audio/ogg' : 'audio/wav';
+        const mimeType =
+          ext === '.mp3' ? 'audio/mpeg' : ext === '.ogg' ? 'audio/ogg' : ext === '.webm' ? 'audio/webm' : 'audio/wav';
         const base64Data = audioBuf.toString('base64');
+        const reqId = createGeminiRequestId('transcribe_srt');
         for (const model of buildGeminiTranscribeModelChain()) {
           try {
-            const res = await ai.models.generateContent({
-              model,
-              contents: [
-                {
-                  role: 'user',
-                  parts: [
+            const { result: interaction, latencyMs } = await withGeminiRetry(
+              'transcribe_srt',
+              () =>
+                ai.interactions.create({
+                  model,
+                  input: [
                     {
+                      type: 'audio',
+                      data: base64Data,
+                      mime_type: mimeType,
+                    },
+                    {
+                      type: 'text',
                       text: `Transcribe the spoken narration cleanly in ${params.language || 'English'} as standard SRT subtitles with accurate timestamps.`,
                     },
-                    { inlineData: { data: base64Data, mimeType } },
                   ],
-                },
-              ],
-            });
-            const txt = (res.text || '').trim();
+                  store: false,
+                }),
+              { model, timeoutMs: Math.min(90000, Math.max(30000, config.geminiTimeoutMs)) },
+            );
+            const txt = String((interaction as { output_text?: string })?.output_text || '').trim();
             if (txt.includes('-->')) {
+              recordGeminiUsage({
+                model,
+                operation: 'transcribe_srt',
+                requestId: reqId,
+                countedRequest: true,
+                audioSeconds: params.durationSeconds || 0,
+                latencyMs,
+                status: 'ok',
+                metadata: { language: params.language || 'English', bytes: stats.size },
+              });
               return { srt: txt.endsWith('\n') ? txt : `${txt}\n`, engine: 'gemini_transcribe' };
             }
-          } catch {
-            // Try next available transcription model
+          } catch (err) {
+            const classified = classifyGeminiApiError(err, model);
+            transcriptionWarning = classified.message;
+            if (classified.code === 'INVALID_API_KEY' || classified.code === 'DAILY_QUOTA_EXCEEDED') {
+              break;
+            }
           }
         }
       }
-    } catch {
-      // Fall back cleanly to aligned script segments
+    } catch (err) {
+      transcriptionWarning = redactSecrets(err);
     }
   }
 
@@ -808,7 +862,9 @@ export async function transcribeAudioToSrt(params: {
     duration: Math.max(5, params.durationSeconds || 35),
     scriptText: params.fallbackScript || 'Video breakdown.',
   });
-  return { srt, engine: 'aligned_script' };
+  return transcriptionWarning
+    ? { srt, engine: 'aligned_script', warning: transcriptionWarning }
+    : { srt, engine: 'aligned_script' };
 }
 
 function formatAssTime(totalSeconds: number): string {

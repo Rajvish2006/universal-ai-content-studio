@@ -1,5 +1,23 @@
 import { GoogleGenAI, Type } from '@google/genai';
 import { config, redactSecrets, validateOllamaUrl } from '../config.ts';
+import { normalizeRoutingMode, type RoutingMode } from '../routingMode.ts';
+import {
+  assertGeminiModelAllowed,
+  assertGeminiQuotaAvailable,
+  buildCentralGeminiFallbackChain,
+  classifyGeminiApiError,
+  createGeminiRequestId,
+  extractGeminiUsageMetadata,
+  FREE_TIER_GEMINI_MODELS,
+  GeminiGatewayError,
+  getDefaultGeminiModel,
+  isDeprecatedGeminiModel as gatewayIsDeprecatedGeminiModel,
+  isGeminiFreeTierOnly,
+  isPaidOnlyGeminiModel as gatewayIsPaidOnlyGeminiModel,
+  PAID_ONLY_GEMINI_MODELS as GATEWAY_PAID_ONLY_GEMINI_MODELS,
+  recordGeminiUsage,
+  withGeminiRetry,
+} from './geminiGateway.ts';
 
 export interface DraftGenerationInput {
   platform: 'youtube' | 'instagram';
@@ -101,56 +119,20 @@ export interface AvailableModelInfo {
   supportedActions?: string[];
 }
 
-export const FREE_TIER_GEMINI_FALLBACK_MODELS = [
-  'gemini-4-hydrogen',
-  'gemini-3.5-flash-lite',
-  'gemini-3.5-flash',
-  'gemini-3.6-flash',
-  'gemini-3.1-flash-lite',
-] as const;
+export const FREE_TIER_GEMINI_FALLBACK_MODELS = FREE_TIER_GEMINI_MODELS;
 
-export const PAID_ONLY_GEMINI_MODELS = new Set([
-  'gemini-4-carbon',
-  'gemini-4-neon',
-  'gemini-4-argon',
-  'gemini-3-pro-image',
-  'gemini-nano-banana-2.1',
-  'gemini-3.1-flash-lite-image',
-  'gemini-omni-1.2-flash',
-  'genie-4',
-  'lyria-3-clip-preview',
-  'lyria-3-pro-preview',
-]);
+export const PAID_ONLY_GEMINI_MODELS = GATEWAY_PAID_ONLY_GEMINI_MODELS;
 
 export function isPaidOnlyGeminiModel(modelId: string): boolean {
-  const clean = modelId.trim().replace(/^models\//, '').toLowerCase();
-  if (PAID_ONLY_GEMINI_MODELS.has(clean)) return true;
-  return /^(gemini-4-(carbon|neon|argon)|veo-|lyria-|genie-|.*-pro-image)/.test(clean);
+  return gatewayIsPaidOnlyGeminiModel(modelId);
 }
 
 export function isDeprecatedGeminiModel(modelId: string): boolean {
-  const clean = modelId.trim().replace(/^models\//, '').toLowerCase();
-  return /^(gemini-1\.|gemini-2\.0)/.test(clean);
+  return gatewayIsDeprecatedGeminiModel(modelId);
 }
 
 export function buildGeminiFallbackChain(primaryModel: string, freeTierOnly = true): string[] {
-  const seen = new Set<string>();
-  const rawList = [
-    primaryModel,
-    config.geminiModel,
-    config.geminiAgentModel,
-    ...FREE_TIER_GEMINI_FALLBACK_MODELS,
-  ];
-  const out: string[] = [];
-  for (const candidate of rawList) {
-    const clean = String(candidate || '').trim().replace(/^models\//, '');
-    if (!clean || seen.has(clean)) continue;
-    if (isDeprecatedGeminiModel(clean)) continue;
-    if (freeTierOnly && isPaidOnlyGeminiModel(clean)) continue;
-    seen.add(clean);
-    out.push(clean);
-  }
-  return out;
+  return buildCentralGeminiFallbackChain(primaryModel, freeTierOnly);
 }
 
 export class ProviderError extends Error {
@@ -547,11 +529,11 @@ export function validateStructuredDraftPayload(
   }
 
   if (!description && script) {
-    description = [hook, script].filter(Boolean).join(' ').slice(0, 480);
+    description = [hook, script].filter(Boolean).join(' ').slice(0, 2000);
   }
 
   const claims_to_check = Array.isArray(obj.claims_to_check)
-    ? obj.claims_to_check.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 20)
+    ? obj.claims_to_check.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 40)
     : [];
 
   const rawCited = Array.isArray(obj.cited_source_urls)
@@ -563,10 +545,10 @@ export function validateStructuredDraftPayload(
   }
 
   return {
-    title: title.slice(0, 200),
-    hook: hook.slice(0, 500),
-    script: script.slice(0, 36000),
-    description: description.slice(0, 4000),
+    title: title.slice(0, 300),
+    hook: hook.slice(0, 1000),
+    script: script.slice(0, 200000),
+    description: description.slice(0, 20000),
     hashtags,
     suggested_scenes,
     sourced_facts,
@@ -628,8 +610,13 @@ export class GeminiProvider implements LLMProvider {
         false,
       );
     }
+    const enforceFreeTier = isGeminiFreeTierOnly(options?.freeTierOnly);
     try {
-      const pager = await withTimeout(this.client.models.list(), 15000, 'Timed out listing Gemini models');
+      const { result: pager } = await withGeminiRetry(
+        'list_models',
+        () => this.client!.models.list(),
+        { timeoutMs: 15000, maxRetries: 1 },
+      );
       const models: AvailableModelInfo[] = [];
       for await (const m of pager) {
         const actions = Array.isArray(m.supportedActions) ? m.supportedActions : [];
@@ -638,7 +625,7 @@ export class GeminiProvider implements LLMProvider {
           if (cleanId) {
             if (isDeprecatedGeminiModel(cleanId)) continue;
             const tier: 'free' | 'paid' = isPaidOnlyGeminiModel(cleanId) ? 'paid' : 'free';
-            if (options?.freeTierOnly && tier === 'paid') continue;
+            if (enforceFreeTier && tier === 'paid') continue;
             models.push({
               id: cleanId,
               displayName: String(m.displayName || cleanId),
@@ -659,16 +646,22 @@ export class GeminiProvider implements LLMProvider {
     targetModel: string,
     promptText: string,
     input: DraftGenerationInput,
+    meta?: { freeTierOnly?: boolean; requestId?: string; countedRequest?: boolean; operation?: string },
   ): Promise<StructuredDraftOutput> {
+    const enforceFreeTier = isGeminiFreeTierOnly(meta?.freeTierOnly);
+    assertGeminiModelAllowed(targetModel, { freeTierOnly: enforceFreeTier });
+    assertGeminiQuotaAvailable();
+
     const isLongFormat =
       input.formatMode === 'long_form' || input.formatMode === 'storyteller' || (Number(input.durationSeconds) || 0) > 180;
-    const requestTimeoutMs = isLongFormat ? 95000 : 45000;
-    const maxAttempts = 2;
-    let lastError: ProviderError | null = null;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      try {
-        const response = await withTimeout(
-          this.client!.models.generateContent({
+    const requestTimeoutMs = isLongFormat ? Math.max(95000, config.geminiTimeoutMs) : config.geminiTimeoutMs;
+    const reqId = meta?.requestId || createGeminiRequestId('draft');
+
+    try {
+      const { result: draft, latencyMs } = await withGeminiRetry(
+        meta?.operation || 'generate_draft',
+        async () => {
+          const response = await this.client!.models.generateContent({
             model: targetModel,
             contents: promptText,
             config: {
@@ -733,46 +726,67 @@ export class GeminiProvider implements LLMProvider {
                 ],
               },
             },
-          }),
-          requestTimeoutMs,
-          `Gemini request timed out using model "${targetModel}".`,
-        );
+          });
 
-        const text = (response.text ?? '').trim();
-        if (!text) {
-          throw new ProviderError('Gemini returned an empty response body.', 502, 'EMPTY_OUTPUT', true);
-        }
-        let parsed: unknown;
-        try {
-          parsed = extractJsonFromModelText(text);
-        } catch {
-          throw new ProviderError('Gemini returned malformed JSON output.', 502, 'MALFORMED_OUTPUT', true);
-        }
-        return validateStructuredDraftPayload(
-          parsed,
-          'gemini',
-          targetModel,
-          input.sourceMaterial?.url,
-          input.durationSeconds,
-          input.topic,
-          input.formatMode,
-        );
-      } catch (err) {
-        const classified = err instanceof ProviderError ? err : this.classifyGeminiError(err, targetModel);
-        lastError = classified;
-        if (!classified.retryable || attempt === maxAttempts) {
-          throw classified;
-        }
-        await new Promise((r) => setTimeout(r, 600 * attempt));
+          const text = (response.text ?? '').trim();
+          if (!text) {
+            throw new ProviderError('Gemini returned an empty response body.', 502, 'EMPTY_OUTPUT', true);
+          }
+          let parsed: unknown;
+          try {
+            parsed = extractJsonFromModelText(text);
+          } catch {
+            throw new ProviderError('Gemini returned malformed JSON output.', 502, 'MALFORMED_OUTPUT', true);
+          }
+          const validated = validateStructuredDraftPayload(
+            parsed,
+            'gemini',
+            targetModel,
+            input.sourceMaterial?.url,
+            input.durationSeconds,
+            input.topic,
+            input.formatMode,
+          );
+          return { validated, usage: extractGeminiUsageMetadata(response) };
+        },
+        {
+          model: targetModel,
+          timeoutMs: requestTimeoutMs,
+        },
+      );
+
+      recordGeminiUsage({
+        model: targetModel,
+        operation: meta?.operation || 'generate_draft',
+        requestId: reqId,
+        countedRequest: meta?.countedRequest,
+        inputTokens: draft.usage.inputTokens,
+        outputTokens: draft.usage.outputTokens,
+        latencyMs,
+        status: 'ok',
+        metadata: { format_mode: input.formatMode || 'shorts', platform: input.platform },
+      });
+      return draft.validated;
+    } catch (err) {
+      const classified = err instanceof ProviderError ? err : this.classifyGeminiError(err, targetModel);
+      if (classified.code === 'RATE_LIMITED') {
+        recordGeminiUsage({
+          model: targetModel,
+          operation: meta?.operation || 'generate_draft',
+          requestId: reqId,
+          countedRequest: false,
+          status: 'rate_limited',
+          metadata: { code: classified.code },
+        });
       }
+      throw classified;
     }
-    throw lastError || new ProviderError('Gemini draft generation failed.', 502, 'PROVIDER_ERROR', false);
   }
 
   async generateDraft(
     input: DraftGenerationInput,
     modelOverride?: string,
-    options?: { freeTierOnly?: boolean },
+    options?: { freeTierOnly?: boolean; requestId?: string },
   ): Promise<StructuredDraftOutput> {
     if (!this.client) {
       throw new ProviderError(
@@ -791,15 +805,9 @@ export class GeminiProvider implements LLMProvider {
         false,
       );
     }
-    const freeTierOnly = options?.freeTierOnly ?? true;
-    if (freeTierOnly && isPaidOnlyGeminiModel(primaryModelId)) {
-      throw new ProviderError(
-        `Model "${primaryModelId}" requires a paid Gemini API billing tier and is blocked while All-Free Mode is active. Choose a free-tier model or disable All-Free Mode in Settings.`,
-        403,
-        'PAID_MODEL_BLOCKED',
-        false,
-      );
-    }
+    const freeTierOnly = isGeminiFreeTierOnly(options?.freeTierOnly);
+    assertGeminiModelAllowed(primaryModelId, { freeTierOnly });
+    assertGeminiQuotaAvailable();
 
     // Build ordered free-tier fallback chain starting with requested primary model
     const fallbackChain = buildGeminiFallbackChain(primaryModelId, freeTierOnly);
@@ -807,6 +815,7 @@ export class GeminiProvider implements LLMProvider {
       ? fallbackChain
       : [primaryModelId, ...fallbackChain];
 
+    const requestId = options?.requestId || createGeminiRequestId('draft');
     const initialPrompt = buildDraftPrompt(input);
     let baseDraft: StructuredDraftOutput | null = null;
     let activeModelId = candidateModels[0];
@@ -815,13 +824,24 @@ export class GeminiProvider implements LLMProvider {
     for (const candidateModel of candidateModels) {
       if (freeTierOnly && isPaidOnlyGeminiModel(candidateModel)) continue;
       try {
-        baseDraft = await this.requestStructuredJsonOnModel(candidateModel, initialPrompt, input);
+        baseDraft = await this.requestStructuredJsonOnModel(candidateModel, initialPrompt, input, {
+          freeTierOnly,
+          requestId,
+          countedRequest: true,
+          operation: 'generate_draft',
+        });
         activeModelId = candidateModel;
         break;
       } catch (err) {
         const classified = err instanceof ProviderError ? err : this.classifyGeminiError(err, candidateModel);
         lastError = classified;
-        if (classified.code === 'INVALID_API_KEY' || classified.code === 'MISSING_GEMINI_KEY' || classified.code === 'PAID_MODEL_BLOCKED') {
+        if (
+          classified.code === 'INVALID_API_KEY' ||
+          classified.code === 'MISSING_GEMINI_KEY' ||
+          classified.code === 'PAID_MODEL_BLOCKED' ||
+          classified.code === 'DAILY_QUOTA_EXCEEDED' ||
+          classified.code === 'DEPRECATED_MODEL_BLOCKED'
+        ) {
           throw classified;
         }
         // Automatic fallback to next valid free-tier model on 404/429/5xx/timeout/malformed/schema errors
@@ -859,7 +879,12 @@ export class GeminiProvider implements LLMProvider {
           `Current thin draft JSON:\n${JSON.stringify(baseDraft)}`,
         ].join('\n');
 
-        const enriched = await this.requestStructuredJsonOnModel(activeModelId, expandPrompt, input);
+        const enriched = await this.requestStructuredJsonOnModel(activeModelId, expandPrompt, input, {
+          freeTierOnly,
+          requestId,
+          countedRequest: false,
+          operation: 'generate_draft_expand',
+        });
         return {
           ...enriched,
           hook: enriched.hook.length >= baseDraft.hook.length ? enriched.hook : baseDraft.hook,
@@ -890,36 +915,11 @@ export class GeminiProvider implements LLMProvider {
   }
 
   private classifyGeminiError(err: unknown, modelId: string): ProviderError {
-    const raw = err instanceof Error ? err.message : String(err);
-    const msg = redactSecrets(raw);
-    if (/404|NOT_FOUND|not found|is not supported/i.test(msg)) {
-      return new ProviderError(
-        `Gemini model "${modelId}" is unavailable for this API key.`,
-        400,
-        'UNSUPPORTED_MODEL',
-        false,
-      );
+    if (err instanceof GeminiGatewayError) {
+      return new ProviderError(err.message, err.status, err.code, err.retryable);
     }
-    if (/429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(msg)) {
-      return new ProviderError(
-        'Gemini API rate limit or quota exceeded (429).',
-        429,
-        'RATE_LIMITED',
-        true,
-      );
-    }
-    if (/401|403|PERMISSION_DENIED|API_KEY_INVALID|invalid api key/i.test(msg)) {
-      return new ProviderError(
-        'Gemini API key was rejected (401/403). Verify GEMINI_API_KEY in server Secrets.',
-        403,
-        'INVALID_API_KEY',
-        false,
-      );
-    }
-    if (/timeout|ETIMEDOUT|ECONNRESET|ENOTFOUND|fetch failed/i.test(msg)) {
-      return new ProviderError(`Gemini network/provider outage: ${msg.slice(0, 240)}`, 503, 'PROVIDER_OUTAGE', true);
-    }
-    return new ProviderError(`Gemini error: ${msg.slice(0, 300)}`, 502, 'PROVIDER_ERROR', true);
+    const classified = classifyGeminiApiError(err, modelId);
+    return new ProviderError(classified.message, classified.status, classified.code, classified.retryable);
   }
 }
 
@@ -1499,6 +1499,9 @@ export function createLlmProvider(
 export async function generateDraftWithProviderFallback(params: {
   input: DraftGenerationInput;
   primaryProvider: 'gemini' | 'ollama';
+  routingMode?: RoutingMode | string;
+  allowCloudFallback?: boolean;
+  allowLocalFallback?: boolean;
   geminiModel?: string;
   ollamaUrl?: string;
   ollamaModel?: string;
@@ -1506,11 +1509,31 @@ export async function generateDraftWithProviderFallback(params: {
   freeTierOnly?: boolean;
 }): Promise<StructuredDraftOutput & { fallback_from?: string }> {
   const freeTierOnly = params.freeTierOnly ?? true;
-  const effectiveGeminiModel = (params.geminiModel || config.geminiModel || config.geminiAgentModel || 'gemini-4-hydrogen').trim();
+  const effectiveRoutingMode = normalizeRoutingMode(
+    params.routingMode,
+    params.primaryProvider === 'ollama' ? 'ollama_preferred' : 'intelligent',
+  );
+  const resolvedPrimary: 'gemini' | 'ollama' =
+    effectiveRoutingMode === 'ollama_only' || effectiveRoutingMode === 'ollama_preferred'
+      ? 'ollama'
+      : effectiveRoutingMode === 'gemini_only'
+        ? 'gemini'
+        : params.primaryProvider;
+
+  const effectiveGeminiModel = (params.geminiModel || getDefaultGeminiModel()).trim();
   const effectiveOllamaUrl = (params.ollamaUrl || config.ollamaUrl || '').trim();
   const effectiveOllamaModel = (params.ollamaModel || config.ollamaModel || 'llama3.2').trim();
 
-  const primary = createLlmProvider(params.primaryProvider, {
+  if (resolvedPrimary === 'ollama' && !config.enableLegacyOllama) {
+    throw new ProviderError(
+      'Local Ollama runtime is disabled in this environment. Switch routing mode to Gemini Cloud Only or Intelligent.',
+      503,
+      'LEGACY_OLLAMA_DISABLED',
+      false,
+    );
+  }
+
+  const primary = createLlmProvider(resolvedPrimary, {
     geminiModel: effectiveGeminiModel,
     ollamaUrl: effectiveOllamaUrl,
     ollamaModel: effectiveOllamaModel,
@@ -1520,13 +1543,29 @@ export async function generateDraftWithProviderFallback(params: {
     return await primary.generateDraft(params.input, params.modelOverride, { freeTierOnly });
   } catch (primaryErr) {
     const classified = primaryErr instanceof ProviderError ? primaryErr : null;
-    if (classified?.code === 'PAID_MODEL_BLOCKED') {
+    if (
+      classified?.code === 'PAID_MODEL_BLOCKED' ||
+      classified?.code === 'DAILY_QUOTA_EXCEEDED' ||
+      classified?.code === 'DEPRECATED_MODEL_BLOCKED'
+    ) {
       throw primaryErr;
     }
 
-    const alternateProvider: 'gemini' | 'ollama' = params.primaryProvider === 'gemini' ? 'ollama' : 'gemini';
-    const canTryOllama = alternateProvider === 'ollama' && Boolean(effectiveOllamaUrl && effectiveOllamaModel);
-    const canTryGemini = alternateProvider === 'gemini' && Boolean(config.geminiApiKey);
+    // Strict single-provider modes NEVER silently cross over to another provider.
+    if (effectiveRoutingMode === 'ollama_only' || effectiveRoutingMode === 'gemini_only') {
+      throw primaryErr;
+    }
+
+    const alternateProvider: 'gemini' | 'ollama' = resolvedPrimary === 'gemini' ? 'ollama' : 'gemini';
+    const canTryOllama =
+      alternateProvider === 'ollama' &&
+      config.enableLegacyOllama &&
+      params.allowLocalFallback !== false &&
+      Boolean(effectiveOllamaUrl && effectiveOllamaModel);
+    const canTryGemini =
+      alternateProvider === 'gemini' &&
+      params.allowCloudFallback !== false &&
+      Boolean(config.geminiApiKey);
 
     if (!canTryOllama && !canTryGemini) {
       throw primaryErr;
@@ -1541,7 +1580,7 @@ export async function generateDraftWithProviderFallback(params: {
       const result = await backup.generateDraft(params.input, undefined, { freeTierOnly });
       return {
         ...result,
-        fallback_from: `${params.primaryProvider}:${params.modelOverride || (params.primaryProvider === 'gemini' ? effectiveGeminiModel : effectiveOllamaModel)}`,
+        fallback_from: `${resolvedPrimary}:${params.modelOverride || (resolvedPrimary === 'gemini' ? effectiveGeminiModel : effectiveOllamaModel)}`,
       };
     } catch {
       throw primaryErr;
@@ -1758,6 +1797,7 @@ export interface RoutedAiJsonResult {
   data: Record<string, unknown>;
   provider: 'gemini' | 'ollama';
   model: string;
+  routingMode: RoutingMode;
   latencyMs: number;
   fallbackFrom?: string;
 }
@@ -1766,63 +1806,111 @@ export async function routeAiJsonTask(params: {
   taskKind: AiTaskKind;
   systemText: string;
   promptText: string;
+  routingMode?: RoutingMode | string;
   geminiModel?: string;
   ollamaUrl?: string;
   ollamaModel?: string;
   allowCloudFallback?: boolean;
+  allowLocalFallback?: boolean;
   freeTierOnly?: boolean;
   timeoutMs?: number;
   signal?: AbortSignal;
 }): Promise<RoutedAiJsonResult> {
+  const mode = normalizeRoutingMode(params.routingMode, 'intelligent');
   const preferGemini = GEMINI_PREFERRED_TASKS.has(params.taskKind);
-  const primary: 'gemini' | 'ollama' = preferGemini ? 'gemini' : 'ollama';
+
+  let primary: 'gemini' | 'ollama';
+  let allowFallback = true;
+  if (mode === 'gemini_only') {
+    primary = 'gemini';
+    allowFallback = false;
+  } else if (mode === 'ollama_only') {
+    primary = 'ollama';
+    allowFallback = false;
+  } else if (mode === 'ollama_preferred') {
+    primary = 'ollama';
+    allowFallback = params.allowCloudFallback !== false;
+  } else {
+    primary = preferGemini ? 'gemini' : 'ollama';
+    allowFallback = primary === 'gemini' ? params.allowLocalFallback !== false : params.allowCloudFallback !== false;
+  }
   const secondary: 'gemini' | 'ollama' = primary === 'gemini' ? 'ollama' : 'gemini';
-  const effectiveTimeoutMs = Math.max(15000, Math.min(240000, Number(params.timeoutMs) || 120000));
+  const effectiveTimeoutMs = Math.max(5000, Math.min(240000, Number(params.timeoutMs) || 120000));
 
   const runOnGemini = async (): Promise<RoutedAiJsonResult> => {
     if (!config.geminiApiKey) {
       throw new ProviderError('GEMINI_API_KEY is not configured.', 503, 'MISSING_GEMINI_KEY', false);
     }
+    const enforceFreeTier = isGeminiFreeTierOnly(params.freeTierOnly);
+    assertGeminiQuotaAvailable();
     const ai = new GoogleGenAI({
       apiKey: config.geminiApiKey,
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
     });
     const chain = buildGeminiFallbackChain(
-      params.geminiModel || config.geminiModel || config.geminiAgentModel || 'gemini-4-hydrogen',
-      params.freeTierOnly ?? true,
+      params.geminiModel || getDefaultGeminiModel(),
+      enforceFreeTier,
     );
+    const reqId = createGeminiRequestId(`task_${params.taskKind}`);
     let lastErr: unknown = null;
     for (const modelId of chain) {
       if (params.signal?.aborted) {
         throw Object.assign(new Error('Generation stopped by user.'), { name: 'AbortError', status: 499 });
       }
-      const started = Date.now();
       try {
-        const res = await withTimeout(
-          ai.models.generateContent({
+        assertGeminiModelAllowed(modelId, { freeTierOnly: enforceFreeTier });
+        const { result: res, latencyMs } = await withGeminiRetry(
+          `json_task:${params.taskKind}`,
+          () =>
+            ai.models.generateContent({
+              model: modelId,
+              contents: `${params.systemText}\n\n${params.promptText}\n\nReturn ONLY a valid JSON object.`,
+              config: {
+                responseMimeType: 'application/json',
+                ...(params.signal ? { abortSignal: params.signal } : {}),
+              },
+            }),
+          {
             model: modelId,
-            contents: `${params.systemText}\n\n${params.promptText}\n\nReturn ONLY a valid JSON object.`,
-            config: {
-              responseMimeType: 'application/json',
-              ...(params.signal ? { abortSignal: params.signal } : {}),
-            },
-          }),
-          effectiveTimeoutMs,
-          `Gemini task timed out using model "${modelId}".`,
+            timeoutMs: effectiveTimeoutMs,
+            signal: params.signal,
+          },
         );
         const parsed = extractJsonFromModelText(res.text || '');
         if (!parsed || typeof parsed !== 'object') {
           throw new ProviderError('Gemini returned non-object JSON.', 502, 'MALFORMED_OUTPUT', true);
         }
+        const usage = extractGeminiUsageMetadata(res);
+        recordGeminiUsage({
+          model: modelId,
+          operation: `json_task:${params.taskKind}`,
+          requestId: reqId,
+          countedRequest: true,
+          inputTokens: usage.inputTokens,
+          outputTokens: usage.outputTokens,
+          latencyMs,
+          status: 'ok',
+        });
         return {
           data: parsed as Record<string, unknown>,
           provider: 'gemini',
           model: modelId,
-          latencyMs: Math.max(1, Date.now() - started),
+          routingMode: mode,
+          latencyMs,
         };
       } catch (err) {
         if (params.signal?.aborted || (err as { name?: string })?.name === 'AbortError') {
           throw err;
+        }
+        if (err instanceof GeminiGatewayError) {
+          if (
+            err.code === 'INVALID_API_KEY' ||
+            err.code === 'PAID_MODEL_BLOCKED' ||
+            err.code === 'DAILY_QUOTA_EXCEEDED' ||
+            err.code === 'DEPRECATED_MODEL_BLOCKED'
+          ) {
+            throw new ProviderError(err.message, err.status, err.code, err.retryable);
+          }
         }
         lastErr = err;
       }
@@ -1831,15 +1919,28 @@ export async function routeAiJsonTask(params: {
   };
 
   const runOnOllama = async (): Promise<RoutedAiJsonResult> => {
+    if (!config.enableLegacyOllama) {
+      throw new ProviderError(
+        'Local Ollama runtime is disabled in this environment. Use Gemini Cloud mode instead.',
+        503,
+        'LEGACY_OLLAMA_DISABLED',
+        false,
+      );
+    }
     const url = (params.ollamaUrl || config.ollamaUrl || '').trim();
     const model = (params.ollamaModel || config.ollamaModel || 'qwen3:8b').trim();
     const provider = new OllamaProvider(url, model);
     const started = Date.now();
-    const res = await provider.generateJson(params.systemText, params.promptText, model, params.signal);
+    const res = await withTimeout(
+      provider.generateJson(params.systemText, params.promptText, model, params.signal),
+      effectiveTimeoutMs,
+      `Ollama task timed out using model "${model}".`,
+    );
     return {
       data: res.data,
       provider: 'ollama',
       model: res.model,
+      routingMode: mode,
       latencyMs: Math.max(1, Date.now() - started),
     };
   };
@@ -1850,7 +1951,17 @@ export async function routeAiJsonTask(params: {
     if (params.signal?.aborted || (primaryErr as { name?: string })?.name === 'AbortError') {
       throw primaryErr;
     }
+    const pCode = (primaryErr as { code?: string })?.code;
+    if (pCode === 'PAID_MODEL_BLOCKED' || pCode === 'DAILY_QUOTA_EXCEEDED' || pCode === 'DEPRECATED_MODEL_BLOCKED') {
+      throw primaryErr;
+    }
+    if (!allowFallback) {
+      throw primaryErr;
+    }
     if (secondary === 'gemini' && params.allowCloudFallback === false) {
+      throw primaryErr;
+    }
+    if (secondary === 'ollama' && (!config.enableLegacyOllama || params.allowLocalFallback === false)) {
       throw primaryErr;
     }
     try {
@@ -1868,15 +1979,22 @@ export async function routeAiJsonTask(params: {
 export async function generateLongFormVideoDraft(params: {
   input: DraftGenerationInput;
   primaryProvider: 'gemini' | 'ollama';
+  routingMode?: RoutingMode | string;
   geminiModel?: string;
   ollamaUrl?: string;
   ollamaModel?: string;
+  allowCloudFallback?: boolean;
+  allowLocalFallback?: boolean;
+  timeoutMs?: number;
   freeTierOnly?: boolean;
 }): Promise<StructuredDraftOutput & { chapters: LongFormChapter[]; thumbnail_title: string; intro_hook: string; outro_cta: string }> {
-  const durationSec = Math.min(2400, Math.max(180, Number(params.input.durationSeconds) || 480));
-  const chapterCount = Math.min(10, Math.max(4, Math.round(durationSec / 90)));
+  const durationSec = Math.min(7200, Math.max(180, Number(params.input.durationSeconds) || 480));
+  const chapterCount = Math.min(20, Math.max(4, Math.round(durationSec / 90)));
+  const effectiveRoutingMode =
+    params.routingMode || (params.primaryProvider === 'ollama' ? 'ollama_preferred' : 'intelligent');
   const routed = await routeAiJsonTask({
     taskKind: 'complex_scripts',
+    routingMode: effectiveRoutingMode,
     systemText:
       'You are an executive YouTube long-form scriptwriter and showrunner. Return ONLY valid JSON with keys: title, thumbnail_title, intro_hook, hook, script, description, hashtags, chapters, suggested_scenes, outro_cta, creative_suggestions, claims_to_check.',
     promptText: [
@@ -1887,11 +2005,14 @@ export async function generateLongFormVideoDraft(params: {
       `- Include "intro_hook": 2-sentence cold open teaser setting stakes.`,
       `- Include "outro_cta": memorable closing summary + next video tease.`,
       `- Include "chapters": ${chapterCount} structured chapters with fields: chapter_number, title, timestamp_range, summary.`,
-      `- Include ${Math.min(16, Math.max(8, chapterCount * 2))} detailed "suggested_scenes" distributed smoothly across 0-${durationSec}s with key_term, term_explanation, relevant_example, and narration_line.`,
+      `- Include ${Math.min(32, Math.max(8, chapterCount * 2))} detailed "suggested_scenes" distributed smoothly across 0-${durationSec}s with key_term, term_explanation, relevant_example, and narration_line.`,
     ].join('\n'),
     geminiModel: params.geminiModel,
     ollamaUrl: params.ollamaUrl,
     ollamaModel: params.ollamaModel,
+    allowCloudFallback: params.allowCloudFallback,
+    allowLocalFallback: params.allowLocalFallback,
+    timeoutMs: params.timeoutMs,
     freeTierOnly: params.freeTierOnly,
   });
 

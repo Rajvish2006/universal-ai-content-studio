@@ -6,11 +6,13 @@ Handles:
 - Local AI generation (scripts, rewrites, embeddings via Ollama)
 - Audio TTS + Whisper SRT + FFmpeg NVENC rendering
 - Crash/restart recovery via persisted state + server idempotency keys
+- Network & Ollama connectivity monitoring with offline pending-completion flush
 """
 from __future__ import annotations
 
 import json
 import logging
+import socket
 import threading
 import time
 import uuid
@@ -38,15 +40,27 @@ class JobManager:
         self.render = RenderEngine(cfg)
         self.storage = StorageClient(cfg, cloud)
         self._stop_event = threading.Event()
+        self._pending_completions_file = self.cfg.work_dir / "pending_completions.json"
+        self._last_online_state: Optional[bool] = None
 
     def stop(self) -> None:
         self._stop_event.set()
 
+    @staticmethod
+    def _check_network_online(timeout_sec: float = 2.5) -> bool:
+        try:
+            with socket.create_connection(("1.1.1.1", 443), timeout=timeout_sec):
+                return True
+        except OSError:
+            return False
+
     def collect_telemetry(self, active_job_id: Optional[int] = None) -> Dict[str, Any]:
         hw = self.render.get_hardware_telemetry()
         ollama_health = self.ollama.health_check()
+        internet_online = self._check_network_online()
         return {
             **hw,
+            "internet_online": internet_online,
             "ollama_ok": ollama_health["ok"],
             "ollama_latency_ms": ollama_health["latency_ms"],
             "ollama_models": ollama_health["models"],
@@ -77,10 +91,24 @@ class JobManager:
             "ffmpeg_render_long",
         ]
 
+        offline_streak = 0
         while not self._stop_event.is_set():
             try:
                 telemetry = self.collect_telemetry()
+                is_online = bool(telemetry.get("internet_online", True))
+                if self._last_online_state is None or self._last_online_state != is_online:
+                    self.log.info(
+                        "Connectivity state changed: internet=%s, ollama=%s (%s models)",
+                        "online" if is_online else "offline",
+                        "online" if telemetry.get("ollama_ok") else "offline",
+                        len(telemetry.get("ollama_models") or []),
+                    )
+                    self._last_online_state = is_online
+
+                self._flush_pending_completions()
+
                 job = self.cloud.lease_next_job(capabilities=capabilities, telemetry=telemetry)
+                offline_streak = 0
                 if not job:
                     self._stop_event.wait(self.cfg.poll_interval_seconds)
                     continue
@@ -90,8 +118,11 @@ class JobManager:
                 self.stop()
                 break
             except Exception as exc:
-                self.log.error("Worker poll loop error: %s", exc)
-                self._stop_event.wait(min(30, self.cfg.poll_interval_seconds * 2))
+                offline_streak = min(offline_streak + 1, 6)
+                backoff = min(60, self.cfg.poll_interval_seconds * (2 ** min(offline_streak, 4)))
+                if offline_streak <= 2 or offline_streak % 5 == 0:
+                    self.log.warning("Worker poll retry in %ss: %s", backoff, exc)
+                self._stop_event.wait(backoff)
 
     def execute_job(self, job: Dict[str, Any]) -> None:
         job_id = int(job.get("job_id") or job["id"])
@@ -140,13 +171,29 @@ class JobManager:
 
             progress_state["progress"] = 100
             progress_state["stage"] = "completed"
-            self.cloud.complete_job(
-                job_id=job_id,
-                lease_token=lease_token,
-                result=result,
-                idempotency_key=idempotency_key,
-            )
-            self.log.info("Completed job #%s successfully.", job_id)
+            try:
+                self.cloud.complete_job(
+                    job_id=job_id,
+                    lease_token=lease_token,
+                    result=result,
+                    idempotency_key=idempotency_key,
+                )
+                self.log.info("Completed job #%s successfully.", job_id)
+            except Exception as complete_err:
+                self.log.warning(
+                    "Job #%s completed locally but backend report failed; queued for replay on reconnect: %s",
+                    job_id,
+                    complete_err,
+                )
+                self._enqueue_pending_completion(
+                    {
+                        "job_id": job_id,
+                        "lease_token": lease_token,
+                        "result": result,
+                        "idempotency_key": idempotency_key,
+                        "saved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    }
+                )
         except Exception as exc:
             self.log.exception("Job #%s failed: %s", job_id, exc)
             try:
@@ -348,7 +395,48 @@ class JobManager:
         if self.cfg.state_file.exists():
             self.cfg.state_file.unlink(missing_ok=True)
 
+    def _load_pending_completions(self) -> List[Dict[str, Any]]:
+        if not self._pending_completions_file.exists():
+            return []
+        try:
+            data = json.loads(self._pending_completions_file.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    def _enqueue_pending_completion(self, entry: Dict[str, Any]) -> None:
+        items = self._load_pending_completions()
+        items = [x for x in items if x.get("idempotency_key") != entry.get("idempotency_key")]
+        items.append(entry)
+        self._pending_completions_file.write_text(json.dumps(items[-50:], indent=2), encoding="utf-8")
+
+    def _flush_pending_completions(self) -> None:
+        items = self._load_pending_completions()
+        if not items:
+            return
+        remaining: List[Dict[str, Any]] = []
+        for entry in items:
+            try:
+                self.cloud.complete_job(
+                    job_id=int(entry["job_id"]),
+                    lease_token=str(entry["lease_token"]),
+                    result=entry.get("result") or {},
+                    idempotency_key=str(entry["idempotency_key"]),
+                )
+                self.log.info("Replayed cached completion for job #%s after reconnect.", entry.get("job_id"))
+            except Exception as exc:
+                msg = str(exc)
+                if "409" in msg or "404" in msg:
+                    self.log.info("Dropping stale cached completion for job #%s (%s).", entry.get("job_id"), msg)
+                else:
+                    remaining.append(entry)
+        if remaining:
+            self._pending_completions_file.write_text(json.dumps(remaining, indent=2), encoding="utf-8")
+        elif self._pending_completions_file.exists():
+            self._pending_completions_file.unlink(missing_ok=True)
+
     def _recover_pending_state(self) -> None:
+        self._flush_pending_completions()
         if not self.cfg.state_file.exists():
             return
         try:

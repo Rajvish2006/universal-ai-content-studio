@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
 import { config, isAllowedAppOrigin, redactSecrets } from '../config.ts';
 import { addOwnerLog, nowIso } from '../db.ts';
-import { assertSafeExternalHttpUrl, decryptJson, encryptJson, signOAuthState, verifyOAuthState } from '../security.ts';
+import { assertSafeExternalHttpUrl, decryptJson, encryptJson, safeFetchExternalUrl, signOAuthState, verifyOAuthState } from '../security.ts';
 
 export interface StoredOAuthTokens {
   access_token: string;
@@ -233,13 +233,22 @@ export async function handleOAuthCallback(
   platform: 'youtube' | 'instagram',
   query: { state?: string; code?: string; error?: string; error_description?: string; error_reason?: string },
   fetchFn: typeof fetch = fetch,
-): Promise<{ channelId: number; ownerUid: string; accountLabel: string; platform: string }> {
+): Promise<{ channelId: number; ownerUid: string; accountLabel: string; platform: string; targetOrigin: string }> {
   const stateRaw = String(query.state || '');
   if (!stateRaw) {
     throw Object.assign(new Error('Missing OAuth state parameter.'), { status: 400 });
   }
 
   const parsedState = verifyOAuthState(stateRaw, platform);
+  let targetOrigin = '';
+  try {
+    const derived = new URL(parsedState.redirectUri).origin;
+    if (isAllowedAppOrigin(derived)) targetOrigin = derived;
+  } catch {
+    targetOrigin = '';
+  }
+  const withOrigin = <T extends Error>(err: T): T & { targetOrigin?: string } =>
+    Object.assign(err, targetOrigin ? { targetOrigin } : {});
   const nonceRow = db
     .prepare('SELECT * FROM oauth_nonces WHERE nonce = ?')
     .get(parsedState.nonce) as
@@ -253,7 +262,7 @@ export async function handleOAuthCallback(
     nonceRow.channel_id !== parsedState.channelId ||
     nonceRow.platform !== platform
   ) {
-    throw Object.assign(new Error('OAuth state nonce is invalid, already used, or mismatched.'), { status: 400 });
+    throw withOrigin(Object.assign(new Error('OAuth state nonce is invalid, already used, or mismatched.'), { status: 400 }));
   }
 
   db.prepare('UPDATE oauth_nonces SET consumed = 1 WHERE nonce = ?').run(parsedState.nonce);
@@ -284,16 +293,18 @@ export async function handleOAuthCallback(
         ' Your Facebook App does not have Instagram Graph permissions or requires META_FB_CONFIG_ID (Facebook Login for Business). Use Webhook Bridge (Make/Zapier/n8n) or Server IG Token (INSTAGRAM_ACCESS_TOKEN) instead.';
     }
     recordCallbackFailure(`Authorization was canceled or denied: ${desc}.${hint}`, 'WARN');
-    throw Object.assign(
-      new Error(`Authorization was canceled or denied by ${platform}: ${desc}.${hint}`),
-      { status: 400 },
+    throw withOrigin(
+      Object.assign(
+        new Error(`Authorization was canceled or denied by ${platform}: ${desc}.${hint}`),
+        { status: 400 },
+      ),
     );
   }
 
   const code = String(query.code || '').replace(/#_$/, '').trim();
   if (!code) {
     recordCallbackFailure(`${platform} did not return an authorization code.`, 'ERROR');
-    throw Object.assign(new Error(`${platform} did not return an authorization code.`), { status: 400 });
+    throw withOrigin(Object.assign(new Error(`${platform} did not return an authorization code.`), { status: 400 }));
   }
 
   const channel = db
@@ -382,7 +393,7 @@ export async function handleOAuthCallback(
       parsedState.ownerUid,
     );
     addOwnerLog(db, parsedState.ownerUid, 'oauth', `YouTube channel "${accountLabel}" connected via OAuth.`, channel.id);
-    return { channelId: channel.id, ownerUid: parsedState.ownerUid, accountLabel, platform: 'youtube' };
+    return { channelId: channel.id, ownerUid: parsedState.ownerUid, accountLabel, platform: 'youtube', targetOrigin };
   }
 
   // Facebook Login for Business -> Linked Instagram Business Account flow
@@ -413,7 +424,7 @@ export async function handleOAuthCallback(
       );
     }
     const fbShort = (await fbTokenRes.json()) as { access_token: string; expires_in?: number };
-    return await connectInstagramWithFacebookToken(db, {
+    const fbResult = await connectInstagramWithFacebookToken(db, {
       ownerUid: parsedState.ownerUid,
       channelId: channel.id,
       initialToken: fbShort.access_token,
@@ -422,6 +433,7 @@ export async function handleOAuthCallback(
       cleanMetaSecret,
       fetchFn,
     });
+    return { ...fbResult, targetOrigin };
   }
 
   // Instagram Login API flow
@@ -541,11 +553,11 @@ export async function handleOAuthCallback(
     parsedState.ownerUid,
   );
   addOwnerLog(db, parsedState.ownerUid, 'oauth', `Instagram professional account "${accountLabel}" connected.`, channel.id);
-  return { channelId: channel.id, ownerUid: parsedState.ownerUid, accountLabel, platform: 'instagram' };
+  return { channelId: channel.id, ownerUid: parsedState.ownerUid, accountLabel, platform: 'instagram', targetOrigin };
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : 'OAuth callback failed';
     recordCallbackFailure(errMsg, 'ERROR');
-    throw err;
+    throw err instanceof Error ? withOrigin(err) : err;
   }
 }
 
@@ -1015,26 +1027,30 @@ export async function testInstagramWebhookConnection(
   if (accountType !== 'WEBHOOK_BRIDGE' || !webhookUrl) {
     throw Object.assign(new Error('This channel is not connected via Webhook Bridge.'), { status: 409 });
   }
-  const res = await fetchFn(webhookUrl, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Idempotency-Key': `ig-webhook-test-${channelId}-${Date.now()}`,
+  const res = await safeFetchExternalUrl(
+    webhookUrl,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Idempotency-Key': `ig-webhook-test-${channelId}-${Date.now()}`,
+      },
+      body: JSON.stringify({
+        event: 'instagram.webhook.test',
+        test: true,
+        channel_id: channelId,
+        content_id: 0,
+        title: 'Sample AI Reel Connection Test',
+        caption: 'Sample Instagram Reel caption for Make / Zapier / n8n field mapping #ai #reels',
+        hashtags: ['#ai', '#reels'],
+        video_url: 'https://example.com/sample-reel-9x16.mp4',
+        share_to_feed: true,
+        aspect_ratio: '9:16',
+        timestamp: nowIso(),
+      }),
     },
-    body: JSON.stringify({
-      event: 'instagram.webhook.test',
-      test: true,
-      channel_id: channelId,
-      content_id: 0,
-      title: 'Sample AI Reel Connection Test',
-      caption: 'Sample Instagram Reel caption for Make / Zapier / n8n field mapping #ai #reels',
-      hashtags: ['#ai', '#reels'],
-      video_url: 'https://example.com/sample-reel-9x16.mp4',
-      share_to_feed: true,
-      aspect_ratio: '9:16',
-      timestamp: nowIso(),
-    }),
-  });
+    { fetchFn, requireHttps: true, maxRedirects: 0, label: 'Instagram webhook URL' },
+  );
   if (!res.ok) {
     const errText = redactSecrets(await res.text().catch(() => ''));
     throw Object.assign(new Error(`Webhook test returned HTTP ${res.status}: ${errText.slice(0, 160)}`), { status: 502 });

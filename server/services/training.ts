@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { Type } from '@google/genai';
 import type Database from 'better-sqlite3';
 import { config, redactSecrets, validateOllamaUrl } from '../config.ts';
 import {
@@ -7,6 +7,18 @@ import {
   isPaidOnlyGeminiModel,
   ProviderError,
 } from './llm.ts';
+import {
+  assertGeminiModelAllowed,
+  assertGeminiQuotaAvailable,
+  createGeminiRequestId,
+  extractGeminiUsageMetadata,
+  GeminiGatewayError,
+  getDefaultGeminiModel,
+  getGeminiClient,
+  isGeminiFreeTierOnly,
+  recordGeminiUsage,
+  withGeminiRetry,
+} from './geminiGateway.ts';
 
 export interface CharacterDesignConfig {
   characterName: string;
@@ -359,83 +371,120 @@ export async function generateTrainedCharacterBlueprint(params: {
     };
   };
 
+  const enforceFreeTier = isGeminiFreeTierOnly(freeTierOnly);
   let geminiErr: unknown = null;
-  if (preferredProvider === 'gemini' && config.geminiApiKey) {
-    const ai = new GoogleGenAI({
-      apiKey: config.geminiApiKey,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-    });
-    const chain = buildGeminiFallbackChain(
-      params.model || config.geminiModel || config.geminiAgentModel || 'gemini-4-hydrogen',
-      freeTierOnly,
-    );
-    let lastErr: unknown = null;
-    for (const modelId of chain) {
-      if (freeTierOnly && isPaidOnlyGeminiModel(modelId)) continue;
-      try {
-        const res = await ai.models.generateContent({
-          model: modelId,
-          contents: prompt,
-          config: {
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                name: { type: Type.STRING },
-                system_instructions: { type: Type.STRING },
-                style_rules: { type: Type.STRING },
-                sample_examples: {
-                  type: Type.ARRAY,
-                  items: {
+  if ((preferredProvider === 'gemini' || !config.enableLegacyOllama) && config.geminiApiKey) {
+    const ai = getGeminiClient();
+    if (ai) {
+      assertGeminiQuotaAvailable();
+      const chain = buildGeminiFallbackChain(
+        params.model || getDefaultGeminiModel(),
+        enforceFreeTier,
+      );
+      const reqId = createGeminiRequestId('training_blueprint');
+      let lastErr: unknown = null;
+      for (const modelId of chain) {
+        if (enforceFreeTier && isPaidOnlyGeminiModel(modelId)) continue;
+        try {
+          assertGeminiModelAllowed(modelId, { freeTierOnly: enforceFreeTier });
+          const { result: res, latencyMs } = await withGeminiRetry(
+            'training_blueprint',
+            () =>
+              ai.models.generateContent({
+                model: modelId,
+                contents: prompt,
+                config: {
+                  responseMimeType: 'application/json',
+                  responseSchema: {
                     type: Type.OBJECT,
                     properties: {
-                      user_prompt: { type: Type.STRING },
-                      ideal_output: { type: Type.STRING },
+                      name: { type: Type.STRING },
+                      system_instructions: { type: Type.STRING },
+                      style_rules: { type: Type.STRING },
+                      sample_examples: {
+                        type: Type.ARRAY,
+                        items: {
+                          type: Type.OBJECT,
+                          properties: {
+                            user_prompt: { type: Type.STRING },
+                            ideal_output: { type: Type.STRING },
+                          },
+                          required: ['user_prompt', 'ideal_output'],
+                        },
+                      },
+                      character_design: {
+                        type: Type.OBJECT,
+                        properties: {
+                          characterName: { type: Type.STRING },
+                          roleTitle: { type: Type.STRING },
+                          avatarStyle: { type: Type.STRING },
+                          skinTone: { type: Type.STRING },
+                          hairColor: { type: Type.STRING },
+                          hairStyle: { type: Type.STRING },
+                          outfitColor: { type: Type.STRING },
+                          accentColor: { type: Type.STRING },
+                          bgColor: { type: Type.STRING },
+                          accessories: { type: Type.STRING },
+                          expression: { type: Type.STRING },
+                          presenterMode: { type: Type.STRING },
+                        },
+                        required: ['characterName', 'roleTitle', 'outfitColor', 'accentColor'],
+                      },
                     },
-                    required: ['user_prompt', 'ideal_output'],
+                    required: ['name', 'system_instructions', 'style_rules', 'sample_examples', 'character_design'],
                   },
                 },
-                character_design: {
-                  type: Type.OBJECT,
-                  properties: {
-                    characterName: { type: Type.STRING },
-                    roleTitle: { type: Type.STRING },
-                    avatarStyle: { type: Type.STRING },
-                    skinTone: { type: Type.STRING },
-                    hairColor: { type: Type.STRING },
-                    hairStyle: { type: Type.STRING },
-                    outfitColor: { type: Type.STRING },
-                    accentColor: { type: Type.STRING },
-                    bgColor: { type: Type.STRING },
-                    accessories: { type: Type.STRING },
-                    expression: { type: Type.STRING },
-                    presenterMode: { type: Type.STRING },
-                  },
-                  required: ['characterName', 'roleTitle', 'outfitColor', 'accentColor'],
-                },
-              },
-              required: ['name', 'system_instructions', 'style_rules', 'sample_examples', 'character_design'],
-            },
-          },
-        });
-        const parsed = extractJsonFromModelText(res.text || '');
-        return parseBlueprint(parsed, 'gemini', modelId);
-      } catch (err) {
-        lastErr = err;
+              }),
+            { model: modelId, timeoutMs: config.geminiTimeoutMs },
+          );
+          const usage = extractGeminiUsageMetadata(res);
+          recordGeminiUsage({
+            model: modelId,
+            operation: 'training_blueprint',
+            requestId: reqId,
+            countedRequest: true,
+            inputTokens: usage.inputTokens,
+            outputTokens: usage.outputTokens,
+            latencyMs,
+            status: 'ok',
+          });
+          const parsed = extractJsonFromModelText(res.text || '');
+          return parseBlueprint(parsed, 'gemini', modelId);
+        } catch (err) {
+          if (err instanceof GeminiGatewayError) {
+            if (
+              err.code === 'DAILY_QUOTA_EXCEEDED' ||
+              err.code === 'PAID_MODEL_BLOCKED' ||
+              err.code === 'INVALID_API_KEY'
+            ) {
+              throw new ProviderError(err.message, err.status, err.code, err.retryable);
+            }
+          }
+          lastErr = err;
+        }
       }
-    }
-    geminiErr = lastErr;
-    if (!params.ollamaUrl) {
-      throw new ProviderError(
-        `Could not auto-generate training profile: ${redactSecrets(lastErr)}`,
-        502,
-        'TRAINING_GENERATION_FAILED',
-        true,
-      );
+      geminiErr = lastErr;
+      if (!params.ollamaUrl || !config.enableLegacyOllama) {
+        throw new ProviderError(
+          `Could not auto-generate training profile: ${redactSecrets(lastErr)}`,
+          502,
+          'TRAINING_GENERATION_FAILED',
+          true,
+        );
+      }
     }
   }
 
-  // Ollama path (primary when selected, or fallback when Gemini unavailable)
+  if (!config.enableLegacyOllama) {
+    throw new ProviderError(
+      'GEMINI_API_KEY is not configured and legacy Ollama is disabled in this environment.',
+      503,
+      'LEGACY_OLLAMA_DISABLED',
+      false,
+    );
+  }
+
+  // Ollama path (primary when selected in dev/legacy mode, or fallback when Gemini unavailable)
   const rawOllamaUrl = (params.ollamaUrl || config.ollamaUrl || '').trim();
   if (!rawOllamaUrl) {
     if (geminiErr) {

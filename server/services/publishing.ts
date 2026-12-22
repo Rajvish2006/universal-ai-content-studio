@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { config, EXPORTS_DIR, redactSecrets } from '../config.ts';
 import { addOwnerLog, createNotification, getOrInitUserSettings, nowIso, recordUsageEntry } from '../db.ts';
-import { resolveSafePath } from '../security.ts';
+import { resolveSafePath, safeFetchExternalUrl } from '../security.ts';
 import { ensureValidAccessToken } from './oauth.ts';
 import { getMediaStorageStatus, isValidDefaultBucketUrl, uploadAndSignVideoForMeta } from './storage.ts';
 import { runContentQualityGate } from './qualityGate.ts';
@@ -138,6 +138,7 @@ export async function publishToYouTube(
         scenes_json: string;
         rendered_path: string | null;
         subtitle_path: string | null;
+        scheduled_publish_at?: string | null;
         subtitle_style: string;
         approval_status: string;
         status: string;
@@ -266,32 +267,68 @@ export async function publishToYouTube(
     .slice(0, 15);
 
   const now = nowIso();
-  const idempotencyKey = `yt:${ownerUid}:${channel.id}:${project.id}`;
-  const existingJob = db
-    .prepare('SELECT id, status, platform_post_id, platform_url FROM publishing_jobs WHERE idempotency_key = ?')
-    .get(idempotencyKey) as
-    | { id: number; status: string; platform_post_id: string | null; platform_url: string | null }
-    | undefined;
+  const idempotencyKey = createDeterministicIdempotencyKey({
+    ownerUid,
+    channelId: channel.id,
+    contentId: project.id,
+    platform: 'youtube',
+    jobType: 'publish_youtube',
+    scheduledSlot: project.scheduled_publish_at || 'manual',
+  });
 
-  let jobId: number;
-  if (existingJob?.status === 'published' && existingJob.platform_post_id) {
-    throw Object.assign(new Error(`Duplicate upload blocked; video ${existingJob.platform_post_id} already uploaded.`), {
-      status: 409,
-    });
-  } else if (existingJob) {
-    jobId = existingJob.id;
-    db.prepare(
-      'UPDATE publishing_jobs SET status = ?, stage = ?, error = NULL, attempts = attempts + 1, updated_at = ? WHERE id = ?',
-    ).run('running', 'youtube_resumable_init', now, jobId);
-  } else {
-    const resInsert = db
+  const claimTx = db.transaction((): number => {
+    const existingPost = db
+      .prepare('SELECT platform_post_id FROM published_posts WHERE owner_uid = ? AND channel_id = ? AND content_id = ? AND platform = ?')
+      .get(ownerUid, channel.id, project.id, 'youtube') as { platform_post_id: string } | undefined;
+    if (existingPost?.platform_post_id) {
+      throw Object.assign(new Error(`Duplicate upload blocked; video ${existingPost.platform_post_id} already uploaded.`), {
+        status: 409,
+      });
+    }
+
+    const existingJob = db
+      .prepare('SELECT id, status, platform_post_id, platform_url FROM publishing_jobs WHERE idempotency_key = ?')
+      .get(idempotencyKey) as
+      | { id: number; status: string; platform_post_id: string | null; platform_url: string | null }
+      | undefined;
+
+    if (existingJob?.status === 'published' && existingJob.platform_post_id) {
+      throw Object.assign(new Error(`Duplicate upload blocked; video ${existingJob.platform_post_id} already uploaded.`), {
+        status: 409,
+      });
+    }
+    if (existingJob?.status === 'running' || existingJob?.status === 'uploading') {
+      throw Object.assign(new Error('Upload already in progress by another worker; duplicate publish blocked.'), {
+        status: 409,
+      });
+    }
+    if (existingJob) {
+      const claim = db
+        .prepare(
+          `UPDATE publishing_jobs
+           SET status = 'uploading', stage = 'youtube_resumable_init', error = NULL, attempts = attempts + 1, updated_at = ?
+           WHERE id = ? AND status NOT IN ('running', 'uploading', 'published')`,
+        )
+        .run(now, existingJob.id);
+      if (claim.changes === 0) {
+        throw Object.assign(new Error('Upload already claimed by another worker.'), { status: 409 });
+      }
+      return existingJob.id;
+    }
+
+    const ins = db
       .prepare(
-        `INSERT INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, attempts, idempotency_key, created_at, updated_at)
-         VALUES (?, ?, ?, 'publish_youtube', 'running', 'youtube_resumable_init', 5, 1, ?, ?, ?)`,
+        `INSERT OR IGNORE INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, attempts, idempotency_key, created_at, updated_at)
+         VALUES (?, ?, ?, 'publish_youtube', 'uploading', 'youtube_resumable_init', 5, 1, ?, ?, ?)`,
       )
       .run(ownerUid, channel.id, project.id, idempotencyKey, now, now);
-    jobId = Number(resInsert.lastInsertRowid);
-  }
+    if (ins.changes === 0) {
+      throw Object.assign(new Error('Upload already claimed by another worker.'), { status: 409 });
+    }
+    return Number(ins.lastInsertRowid);
+  });
+
+  const jobId = claimTx();
 
   try {
     appendJobEvent(db, jobId, ownerUid, `Initiating YouTube resumable upload (${privacy})...`, 10);
@@ -482,8 +519,8 @@ export async function publishToYouTube(
     const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
     const doneAt = nowIso();
     db.prepare(
-      `UPDATE publishing_jobs SET status = 'published', stage = 'completed', progress = 100, platform_post_id = ?, platform_url = ?, updated_at = ? WHERE id = ?`,
-    ).run(videoId, videoUrl, doneAt, jobId);
+      `UPDATE publishing_jobs SET status = 'published', stage = 'completed', progress = 100, platform_post_id = ?, platform_url = ?, external_post_id = ?, external_post_url = ?, error = NULL, last_error_code = NULL, is_permanent_error = 0, network_blocked_at = NULL, status_reason = 'Published to YouTube', updated_at = ? WHERE id = ?`,
+    ).run(videoId, videoUrl, videoId, videoUrl, doneAt, jobId);
     db.prepare('UPDATE content_projects SET status = ?, caption_text = COALESCE(NULLIF(?, \'\'), caption_text), updated_at = ? WHERE id = ?').run(
       'published',
       finalDescription,
@@ -600,6 +637,7 @@ export async function publishToInstagramReel(
         staged_video_url: string | null;
         staged_storage_path: string | null;
         approval_status: string;
+        scheduled_publish_at?: string | null;
       }
     | undefined;
   if (!project) throw Object.assign(new Error('Content project not found.'), { status: 404 });
@@ -714,34 +752,66 @@ export async function publishToInstagramReel(
 
   const { accessToken, accountId: igUserId, accountType, graphHost, webhookUrl } = await ensureValidAccessToken(db, ownerUid, channel.id);
   const now = nowIso();
-  const idempotencyKey = `ig:${ownerUid}:${channel.id}:${project.id}`;
-  const existingJob = db
-    .prepare('SELECT id, status, platform_container_id, platform_post_id FROM publishing_jobs WHERE idempotency_key = ?')
-    .get(idempotencyKey) as
-    | { id: number; status: string; platform_container_id: string | null; platform_post_id: string | null }
-    | undefined;
+  const idempotencyKey = createDeterministicIdempotencyKey({
+    ownerUid,
+    channelId: channel.id,
+    contentId: project.id,
+    platform: 'instagram',
+    jobType: 'publish_instagram',
+    scheduledSlot: project.scheduled_publish_at || 'manual',
+  });
 
-  let jobId: number;
-  let containerId = existingJob?.platform_container_id || null;
-  if (existingJob?.status === 'published' && existingJob.platform_post_id) {
-    throw Object.assign(new Error(`Duplicate Reel publish blocked (${existingJob.platform_post_id}).`), { status: 409 });
-  } else if (existingJob) {
-    jobId = existingJob.id;
-    db.prepare('UPDATE publishing_jobs SET status = ?, stage = ?, error = NULL, attempts = attempts + 1, updated_at = ? WHERE id = ?').run(
-      'running',
-      'instagram_media_stage',
-      now,
-      jobId,
-    );
-  } else {
-    const resInsert = db
+  const igClaimTx = db.transaction((): { jobId: number; containerId: string | null } => {
+    const existingPost = db
+      .prepare('SELECT platform_post_id FROM published_posts WHERE owner_uid = ? AND channel_id = ? AND content_id = ? AND platform = ?')
+      .get(ownerUid, channel.id, project.id, 'instagram') as { platform_post_id: string } | undefined;
+    if (existingPost?.platform_post_id) {
+      throw Object.assign(new Error(`Duplicate Reel publish blocked (${existingPost.platform_post_id}).`), { status: 409 });
+    }
+
+    const existingJob = db
+      .prepare('SELECT id, status, platform_container_id, platform_post_id FROM publishing_jobs WHERE idempotency_key = ?')
+      .get(idempotencyKey) as
+      | { id: number; status: string; platform_container_id: string | null; platform_post_id: string | null }
+      | undefined;
+
+    if (existingJob?.status === 'published' && existingJob.platform_post_id) {
+      throw Object.assign(new Error(`Duplicate Reel publish blocked (${existingJob.platform_post_id}).`), { status: 409 });
+    }
+    if (existingJob?.status === 'running' || existingJob?.status === 'uploading') {
+      throw Object.assign(new Error('Reel publish already in progress by another worker; duplicate publish blocked.'), {
+        status: 409,
+      });
+    }
+    if (existingJob) {
+      const claim = db
+        .prepare(
+          `UPDATE publishing_jobs
+           SET status = 'uploading', stage = 'instagram_media_stage', error = NULL, attempts = attempts + 1, updated_at = ?
+           WHERE id = ? AND status NOT IN ('running', 'uploading', 'published')`,
+        )
+        .run(now, existingJob.id);
+      if (claim.changes === 0) {
+        throw Object.assign(new Error('Reel publish already claimed by another worker.'), { status: 409 });
+      }
+      return { jobId: existingJob.id, containerId: existingJob.platform_container_id || null };
+    }
+
+    const ins = db
       .prepare(
-        `INSERT INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, attempts, idempotency_key, created_at, updated_at)
-         VALUES (?, ?, ?, 'publish_instagram', 'running', 'instagram_media_stage', 10, 1, ?, ?, ?)`,
+        `INSERT OR IGNORE INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, attempts, idempotency_key, created_at, updated_at)
+         VALUES (?, ?, ?, 'publish_instagram', 'uploading', 'instagram_media_stage', 10, 1, ?, ?, ?)`,
       )
       .run(ownerUid, channel.id, project.id, idempotencyKey, now, now);
-    jobId = Number(resInsert.lastInsertRowid);
-  }
+    if (ins.changes === 0) {
+      throw Object.assign(new Error('Reel publish already claimed by another worker.'), { status: 409 });
+    }
+    return { jobId: Number(ins.lastInsertRowid), containerId: null };
+  });
+
+  const claimedIg = igClaimTx();
+  const jobId = claimedIg.jobId;
+  let containerId = claimedIg.containerId;
 
   let cleanupStorage: (() => Promise<void>) | null = null;
   try {
@@ -789,26 +859,30 @@ export async function publishToInstagramReel(
       if (accountType === 'WEBHOOK_BRIDGE' && webhookUrl) {
         appendJobEvent(db, jobId, ownerUid, 'Dispatching Reel payload to configured Instagram Webhook Bridge...', 60);
         const hashtagsArr = (JSON.parse(project.hashtags_json || '[]') as string[]).slice(0, 20);
-        const whRes = await fetchFn(webhookUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Idempotency-Key': idempotencyKey,
+        const whRes = await safeFetchExternalUrl(
+          webhookUrl,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Idempotency-Key': idempotencyKey,
+            },
+            body: JSON.stringify({
+              event: 'instagram.reel.publish',
+              channel_id: channel.id,
+              content_id: project.id,
+              title: project.title,
+              caption,
+              hashtags: hashtagsArr,
+              video_url: videoUrl,
+              share_to_feed: options.shareToFeed ?? true,
+              aspect_ratio: '9:16',
+              idempotency_key: idempotencyKey,
+              timestamp: nowIso(),
+            }),
           },
-          body: JSON.stringify({
-            event: 'instagram.reel.publish',
-            channel_id: channel.id,
-            content_id: project.id,
-            title: project.title,
-            caption,
-            hashtags: hashtagsArr,
-            video_url: videoUrl,
-            share_to_feed: options.shareToFeed ?? true,
-            aspect_ratio: '9:16',
-            idempotency_key: idempotencyKey,
-            timestamp: nowIso(),
-          }),
-        });
+          { fetchFn, requireHttps: true, maxRedirects: 0, label: 'Instagram webhook URL' },
+        );
         if (!whRes.ok) {
           const errText = redactSecrets(await whRes.text().catch(() => ''));
           throw new Error(`Webhook bridge returned HTTP ${whRes.status}: ${errText.slice(0, 200)}`);
@@ -960,8 +1034,8 @@ export async function publishToInstagramReel(
 
     const doneAt = nowIso();
     db.prepare(
-      `UPDATE publishing_jobs SET status = 'published', stage = 'completed', progress = 100, platform_post_id = ?, platform_url = ?, updated_at = ? WHERE id = ?`,
-    ).run(pubJson.id, permalink, doneAt, jobId);
+      `UPDATE publishing_jobs SET status = 'published', stage = 'completed', progress = 100, platform_post_id = ?, platform_url = ?, external_post_id = ?, external_post_url = ?, error = NULL, last_error_code = NULL, is_permanent_error = 0, network_blocked_at = NULL, status_reason = 'Published to Instagram Reels', updated_at = ? WHERE id = ?`,
+    ).run(pubJson.id, permalink, pubJson.id, permalink, doneAt, jobId);
     db.prepare(
       'UPDATE content_projects SET status = ?, caption_text = COALESCE(NULLIF(?, \'\'), caption_text), updated_at = ? WHERE id = ?',
     ).run('published', caption, doneAt, project.id);
@@ -1047,6 +1121,50 @@ export async function publishToInstagramReel(
   }
 }
 
-export function createDeterministicIdempotencyKey(prefix: string): string {
-  return `${prefix}:${crypto.randomUUID()}`;
+export interface DeterministicJobKeyInput {
+  ownerUid: string;
+  channelId: number;
+  contentId?: number | null;
+  platform?: string | null;
+  jobType: string;
+  scheduledSlot?: string | null;
+  reprocessAttempt?: number | string | null;
+}
+
+export function createDeterministicIdempotencyKey(
+  input: string | DeterministicJobKeyInput,
+  reprocessAttempt?: number | string | null,
+): string {
+  if (typeof input === 'string') {
+    const normalized = input
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9:._-]+/g, '-')
+      .slice(0, 120);
+    const attemptTag =
+      reprocessAttempt != null && String(reprocessAttempt).trim() !== ''
+        ? `:r${String(reprocessAttempt).trim().replace(/[^a-zA-Z0-9_-]/g, '')}`
+        : '';
+    const canonical = `job:${normalized}${attemptTag}`;
+    const digest = crypto.createHash('sha256').update(canonical).digest('hex').slice(0, 24);
+    return `idk_${normalized.slice(0, 40)}_${digest}`;
+  }
+
+  const slot = String(input.scheduledSlot || 'immediate').trim().slice(0, 19);
+  const attempt =
+    input.reprocessAttempt != null && String(input.reprocessAttempt).trim() !== ''
+      ? `reprocess:${String(input.reprocessAttempt).trim()}`
+      : 'primary';
+  const canonical = [
+    String(input.ownerUid || '').trim(),
+    String(Number(input.channelId || 0)),
+    String(Number(input.contentId || 0)),
+    String(input.platform || 'any').trim().toLowerCase(),
+    String(input.jobType || 'job').trim().toLowerCase(),
+    slot,
+    attempt,
+  ].join('|');
+  const digest = crypto.createHash('sha256').update(canonical).digest('hex').slice(0, 24);
+  const safeType = String(input.jobType || 'job').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+  return `idk_${safeType}_${Number(input.channelId || 0)}_${Number(input.contentId || 0)}_${digest}`;
 }

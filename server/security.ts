@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { config } from './config.ts';
+import { validateExternalUrlSync } from './urlValidation.ts';
 
 function deriveEncryptionKey(): Buffer {
   const raw = crypto.hkdfSync(
@@ -112,23 +113,17 @@ export function resolveSafePath(baseDir: string, targetPath: string): string {
 }
 
 export function assertSafeExternalHttpUrl(rawUrl: string): URL {
-  const parsed = new URL(rawUrl);
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw new Error('Only HTTP/HTTPS external URLs are permitted');
-  }
-  const host = parsed.hostname.toLowerCase();
-  if (
-    host === 'localhost' ||
-    host === '127.0.0.1' ||
-    host === '::1' ||
-    host === '0.0.0.0' ||
-    host.endsWith('.local') ||
-    host.startsWith('169.254.') ||
-    host.startsWith('10.') ||
-    host.startsWith('192.168.') ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(host)
-  ) {
-    throw new Error('Private or loopback network hosts are blocked');
-  }
-  return parsed;
+  return validateExternalUrlSync(rawUrl, {
+    allowLoopback: false,
+    allowPrivate: false,
+    label: 'External URL',
+  });
 }
+
+export {
+  isBlockedIpAddress,
+  parseNormalizedIpv4,
+  safeFetchExternalUrl,
+  validateExternalUrlWithDns as assertSafeExternalHttpUrlWithDns,
+  type DnsLookupFn,
+} from './urlValidation.ts';

@@ -15,3 +15,5 @@ data/
 *service-account*.json
 *firebase-adminsdk*.json
 logs/
+.migration-reports/
+.backups/

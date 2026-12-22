@@ -83,6 +83,9 @@ import {
   syncWorkspaceToFirestore,
   uploadVideoBlobToDefaultBucket,
 } from '../lib/firebase';
+import AdminConnectedAccounts from '../components/AdminConnectedAccounts';
+import AutomationDashboard from '../components/AutomationDashboard';
+import { ROUTING_MODE_OPTIONS, normalizeRoutingMode } from '../lib/routingMode';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -1004,6 +1007,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
   const cloudHydratedUidRef = useRef('');
   const syncStateRef = useRef({ knownDocs: new Map(), hashes: new Map() });
   const syncInFlightRef = useRef(false);
+  const loadInFlightRef = useRef(false);
   const lastBgSyncAtRef = useRef(0);
   const prevActiveWorkRef = useRef(false);
   const autoStagedIdsRef = useRef(new Set());
@@ -1072,7 +1076,12 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
     }
   }
 
-  async function load() {
+  async function load(options = {}) {
+    const isPoll = Boolean(options?.isPoll);
+    if (isPoll && (loadInFlightRef.current || (typeof document !== 'undefined' && document.hidden))) {
+      return;
+    }
+    loadInFlightRef.current = true;
     try {
       const [d, c, n, t, p, a, j, b, runs, pub, s, tr, wk, tpl, notif] = await Promise.all([
         api('/dashboard'),
@@ -1127,6 +1136,8 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
       }
     } catch (e) {
       setError(e.message);
+    } finally {
+      loadInFlightRef.current = false;
     }
   }
 
@@ -1226,8 +1237,24 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
   }, [firebaseUser?.uid, emailVerified]);
 
   useEffect(() => {
-    const timer = setInterval(load, hasActiveWork ? 1200 : 15000);
-    return () => clearInterval(timer);
+    const poll = () => {
+      void load({ isPoll: true });
+    };
+    const timer = setInterval(poll, hasActiveWork ? 4500 : 15000);
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        void load({ isPoll: true });
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibility);
+    }
+    return () => {
+      clearInterval(timer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility);
+      }
+    };
   }, [hasActiveWork]);
 
   function showToast(msg) {
@@ -1378,6 +1405,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
     { key: 'Live AI Manager', label: 'Live AI Manager', icon: MessageSquare },
     { key: 'Channels & Insights', label: 'Channels & Insights', icon: Radio, count: channels.length || undefined },
     { key: 'Video Studio & Upload', label: 'Video Studio & Upload', icon: Clapperboard, count: readyVideoCount || undefined },
+    { key: 'Automation Center', label: 'Automation Center', icon: Activity },
     { key: 'Workers & AI Router', label: 'Workers & AI Router', icon: Cpu, count: onlineWorkerCount || undefined },
     {
       key: 'AI Training & Characters',
@@ -1386,6 +1414,9 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
       count: trainingData?.profiles?.length || undefined,
     },
     { key: 'Account & Settings', label: 'Account & Settings', icon: Settings },
+    ...(firebaseUser?.isAdmin
+      ? [{ key: 'Admin Console', label: 'Admin Console', icon: ShieldCheck }]
+      : []),
   ];
 
   const pageDescriptions = {
@@ -1393,9 +1424,11 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
     'Live AI Manager': 'Talk or type live to your AI manager to plan videos, check real analytics, and publish.',
     'Channels & Insights': 'Connect your YouTube or Instagram channels and discover trending stories for your audience.',
     'Video Studio & Upload': 'Create Shorts, 16:9 Long-Form videos, or Storyteller Series, run quality checks, and upload.',
+    'Automation Center': 'Control offline-first automation, monitor internet/API/Ollama health, manage schedules, and recover queued uploads.',
     'Workers & AI Router': 'Manage your Windows RTX 3060 local Ollama/FFmpeg worker, AI routing policies, and usage ledger.',
     'AI Training & Characters': 'Design explainer characters, manage RAG knowledge memory, and export QLoRA training datasets.',
     'Account & Settings': 'Manage safety controls, daily 10 AM IST reports, team RBAC permissions, and audit logs.',
+    'Admin Console': 'Monitor linked social accounts across tenants, inspect Meta data deletion callbacks, review audit logs, and dispatch reports.',
   };
 
   const avatarLetter = (firebaseUser?.displayName || firebaseUser?.email || 'U').charAt(0).toUpperCase();
@@ -1815,6 +1848,18 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
               onResetCreations={handleResetWorkspaceCreations}
             />
           )}
+
+          {page === 'Automation Center' && (
+            <AutomationDashboard
+              showToast={showToast}
+              setError={setError}
+              onNavigate={setPage}
+            />
+          )}
+
+          {page === 'Admin Console' && firebaseUser?.isAdmin && (
+            <AdminConnectedAccounts showToast={showToast} setError={setError} />
+          )}
         </div>
       </main>
     </div>
@@ -1867,29 +1912,23 @@ function CampaignBoardPage({
   const connectedChannelsCount = channels.filter((c) => c.connected).length;
   const autoPilotChannels = channels.filter((c) => c.agent_enabled || c.automation_mode === 'auto');
   const fullAutoChannels = channels.filter((c) => c.agent_enabled && c.agent_auto_approve && c.automation_mode === 'auto');
+  const cloudAutoChannels = channels.filter(
+    (c) => c.execution_preference === 'cloud' && c.agent_enabled && c.agent_auto_approve && c.automation_mode === 'auto',
+  );
   const independentActive = Boolean(settings?.automation_enabled) && fullAutoChannels.length > 0;
+  const cloudAiFullyActive = Boolean(settings?.automation_enabled) && cloudAutoChannels.length === channels.length;
   const primaryChannel = channels[0] || null;
 
   async function enableFullIndependentMode() {
     if (!channels.length) return;
-    await act(async () => {
-      if (!settings?.automation_enabled) {
-        await api('/settings', {
-          method: 'PATCH',
-          body: JSON.stringify({ automation_enabled: true, confirm_automation: true }),
-        });
-      }
-      for (const ch of channels) {
-        await api(`/channels/${ch.id}/agent-policy`, {
-          method: 'PATCH',
-          body: JSON.stringify({
-            agent_enabled: true,
-            agent_auto_approve: true,
-            automation_mode: 'auto',
-          }),
-        });
-      }
-    }, 'Independent Auto-Pilot enabled — your channels now draft, render, approve & schedule automatically');
+    await act(
+      () =>
+        api('/automation/cloud-ai-mode', {
+          method: 'POST',
+          body: JSON.stringify({}),
+        }),
+      'Cloud Run Automatic + AI Mode enabled — channels now draft, render on Cloud, approve & schedule automatically',
+    );
   }
 
   const filteredBatches = useMemo(() => {
@@ -2048,34 +2087,36 @@ function CampaignBoardPage({
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <Bot size={16} color={independentActive ? '#15803d' : '#b45309'} />
               <b style={{ fontSize: 14, color: independentActive ? '#14532d' : '#78350f' }}>
-                {independentActive
-                  ? 'Independent Auto-Pilot is Running'
-                  : settings?.automation_enabled && autoPilotChannels.length === 0
-                    ? 'Global Automation is ON, but Channel Auto-Pilot is OFF'
-                    : 'Background Auto-Pilot is Paused'}
+                {cloudAiFullyActive
+                  ? 'Cloud Run Automatic · AI Mode Running'
+                  : independentActive
+                    ? 'Independent Auto-Pilot is Running'
+                    : settings?.automation_enabled && autoPilotChannels.length === 0
+                      ? 'Global Automation is ON, but Channel Auto-Pilot is OFF'
+                      : 'Cloud Automatic AI Mode is Paused'}
               </b>
               <span className={`status-text ${independentActive ? 'ok' : 'warn'}`}>
-                {settings?.automation_enabled ? 'Queue ON' : 'Queue Paused'} · {autoPilotChannels.length}/{channels.length} Channel Auto
+                {settings?.automation_enabled ? 'Queue ON' : 'Queue Paused'} · {autoPilotChannels.length}/{channels.length} Channel Auto · {cloudAutoChannels.length}/{channels.length} Cloud
               </span>
               <span className={`status-text ${settings?.simulation_mode ? 'warn' : 'ok'}`}>
                 {settings?.simulation_mode ? 'Test Mode (Uploads Blocked)' : 'Live Upload Ready'}
               </span>
             </div>
             <div className="meta-line">
-              {independentActive
-                ? 'Your AI Manager strictly follows your channel daily plan, filters off-plan topics, selects the single best script per slot, renders synced videos, and schedules uploads.'
-                : 'Turn on Independent Auto-Pilot so your AI Manager filters topics for your plan, chooses the best script per slot, and renders only what your schedule needs.'}
+              {cloudAiFullyActive
+                ? 'AI Manager automatically plans topics, writes scripts, generates Gemini voiceover, renders synced MP4s in Cloud Run, and saves zero-SMTP daily digests.'
+                : 'Enable Cloud Run Automatic + AI Mode so your channels draft, render on Cloud (no local worker PC required), approve, and schedule automatically.'}
             </div>
           </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            {!independentActive && (
+            {!cloudAiFullyActive && (
               <button
                 type="button"
                 className="button primary sm"
                 disabled={busy}
                 onClick={enableFullIndependentMode}
               >
-                <Sparkles size={14} /> Turn On Independent Auto-Pilot
+                <Sparkles size={14} /> Enable Cloud Run AI Mode
               </button>
             )}
             {primaryChannel && (
@@ -3264,8 +3305,8 @@ function ChannelManagerSection({ channels, niches, settings, trainingProfiles = 
   const [postsPerDay, setPostsPerDay] = useState(1);
   const [contentFormat, setContentFormat] = useState('short');
   const [defaultPrivacyStatus, setDefaultPrivacyStatus] = useState('public');
-  const [executionPreference, setExecutionPreference] = useState('auto');
-  const [enableAutoPilotOnCreate, setEnableAutoPilotOnCreate] = useState(false);
+  const [executionPreference, setExecutionPreference] = useState('cloud');
+  const [enableAutoPilotOnCreate, setEnableAutoPilotOnCreate] = useState(true);
   const [fbAppIdInput, setFbAppIdInput] = useState(settings?.meta_fb_app_id || '');
   const [fbConfigIdInput, setFbConfigIdInput] = useState(settings?.meta_fb_config_id || '');
   const [fbSdkBusy, setFbSdkBusy] = useState(false);
@@ -3290,14 +3331,19 @@ function ChannelManagerSection({ channels, niches, settings, trainingProfiles = 
 
   useEffect(() => {
     const onMessage = (event) => {
-      if (
-        !event.origin.endsWith('.run.app') &&
-        !event.origin.endsWith('.ai.studio') &&
-        !event.origin.includes('localhost') &&
-        !event.origin.includes('127.0.0.1')
-      ) {
-        return;
+      let originOk = event.origin === window.location.origin;
+      if (!originOk) {
+        try {
+          const parsed = new URL(event.origin);
+          originOk =
+            parsed.protocol === window.location.protocol &&
+            (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') &&
+            parsed.hostname === window.location.hostname;
+        } catch {
+          originOk = false;
+        }
       }
+      if (!originOk) return;
       if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
         setNotice(event.data.message || 'Channel connected');
         load();
@@ -3607,9 +3653,9 @@ function ChannelManagerSection({ channels, niches, settings, trainingProfiles = 
           <label>
             Execution Target
             <select value={executionPreference} onChange={(e) => setExecutionPreference(e.target.value)}>
+              <option value="cloud">Cloud Run Automatic (Gemini + Cloud FFmpeg)</option>
               <option value="auto">Auto (Local Worker if online, else Cloud)</option>
               <option value="local_worker">Queue for Windows RTX 3060 Worker</option>
-              <option value="cloud">Cloud Only (Gemini + Cloud FFmpeg)</option>
             </select>
           </label>
         </div>
@@ -3762,7 +3808,7 @@ function ChannelManagerSection({ channels, niches, settings, trainingProfiles = 
                   <label style={{ fontSize: 12 }}>
                     Render Target
                     <select
-                      value={c.execution_preference || 'auto'}
+                      value={c.execution_preference || 'cloud'}
                       disabled={busy}
                       onChange={(e) =>
                         act(
@@ -3775,9 +3821,9 @@ function ChannelManagerSection({ channels, niches, settings, trainingProfiles = 
                         )
                       }
                     >
+                      <option value="cloud">Cloud Automatic</option>
                       <option value="auto">Auto</option>
                       <option value="local_worker">RTX Worker</option>
-                      <option value="cloud">Cloud</option>
                     </select>
                   </label>
                   <label style={{ fontSize: 12 }}>
@@ -4150,7 +4196,7 @@ function TopicDiscoverySection({ trends, niches, channels, settings, act, busy, 
   function handleBatchFormatChange(nextFmt) {
     setBatchFormat(nextFmt);
     if (nextFmt === 'long_video') {
-      setBatchDurationSeconds((prev) => (Number(prev) < 180 ? 480 : Math.min(2400, Number(prev))));
+      setBatchDurationSeconds((prev) => (Number(prev) < 180 ? 480 : Math.min(7200, Number(prev))));
     } else {
       setBatchDurationSeconds((prev) => (Number(prev) > 180 ? 35 : Math.max(10, Number(prev))));
     }
@@ -4333,7 +4379,7 @@ function TopicDiscoverySection({ trends, niches, channels, settings, act, busy, 
               <input
                 type="number"
                 min={10}
-                max={batchFormat === 'long_video' ? 2400 : 180}
+                max={batchFormat === 'long_video' ? 7200 : 180}
                 value={batchDurationSeconds}
                 onChange={(e) => setBatchDurationSeconds(e.target.value)}
               />
@@ -4704,7 +4750,7 @@ function CreateAndPlanSection({
   function handleSingleFormatChange(nextFmt) {
     setContentFormat(nextFmt);
     if (nextFmt === 'long_video') {
-      setDurationSeconds((prev) => (Number(prev) < 180 ? 480 : Math.min(2400, Number(prev))));
+      setDurationSeconds((prev) => (Number(prev) < 180 ? 480 : Math.min(7200, Number(prev))));
     } else if (nextFmt === 'storyteller') {
       setDurationSeconds((prev) => Math.max(30, Math.min(300, Number(prev) || 60)));
     } else {
@@ -4715,7 +4761,7 @@ function CreateAndPlanSection({
   function handlePlanFormatChange(nextFmt) {
     setPlanFormat(nextFmt);
     if (nextFmt === 'long_video') {
-      setPlanDurationSeconds((prev) => (Number(prev) < 180 ? 480 : Math.min(2400, Number(prev))));
+      setPlanDurationSeconds((prev) => (Number(prev) < 180 ? 480 : Math.min(7200, Number(prev))));
     } else {
       setPlanDurationSeconds((prev) => (Number(prev) > 180 ? 35 : Math.max(10, Number(prev))));
     }
@@ -4945,11 +4991,11 @@ function CreateAndPlanSection({
             </select>
           </label>
           <label>
-            Duration (seconds{contentFormat === 'long_video' ? ' · up to 2400s / 40m' : ''})
+            Duration (seconds{contentFormat === 'long_video' ? ' · up to 7200s / 120m' : ''})
             <input
               type="number"
               min={10}
-              max={contentFormat === 'long_video' ? 2400 : contentFormat === 'storyteller' ? 300 : 180}
+              max={contentFormat === 'long_video' ? 7200 : contentFormat === 'storyteller' ? 300 : 180}
               value={durationSeconds}
               onChange={(e) => setDurationSeconds(e.target.value)}
             />
@@ -5136,7 +5182,7 @@ function CreateAndPlanSection({
               <input
                 type="number"
                 min={10}
-                max={planFormat === 'long_video' ? 2400 : 180}
+                max={planFormat === 'long_video' ? 7200 : 180}
                 value={planDurationSeconds}
                 onChange={(e) => setPlanDurationSeconds(e.target.value)}
               />
@@ -6565,7 +6611,7 @@ function AccountSettingsPage({
   const [ollamaStatusErr, setOllamaStatusErr] = useState('');
   const [testingOllama, setTestingOllama] = useState(false);
 
-  const [routingMode, setRoutingMode] = useState(settings.routing_mode || 'intelligent');
+  const [routingMode, setRoutingMode] = useState(normalizeRoutingMode(settings.routing_mode));
   const [reportEmail, setReportEmail] = useState(settings.report_email || firebaseUser?.email || '');
   const [dailyReportEnabled, setDailyReportEnabled] = useState(settings.daily_report_enabled !== false);
   const [reportPreview, setReportPreview] = useState(null);
@@ -6588,7 +6634,7 @@ function AccountSettingsPage({
     setLlmProvider(settings.llm_provider || 'gemini');
     setOllamaUrl(settings.ollama_url || '');
     setOllamaModel(settings.ollama_model || '');
-    if (settings.routing_mode) setRoutingMode(settings.routing_mode);
+    if (settings.routing_mode) setRoutingMode(normalizeRoutingMode(settings.routing_mode));
     if (settings.report_email) setReportEmail(settings.report_email);
     setDailyReportEnabled(settings.daily_report_enabled !== false);
   }, [settings.llm_provider, settings.ollama_url, settings.ollama_model, settings.routing_mode, settings.report_email, settings.daily_report_enabled]);
@@ -6947,8 +6993,25 @@ function AccountSettingsPage({
               </button>
             </div>
             <div className="checklist-item">
-              <span>Background Auto-Scheduling</span>
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <span>Cloud Run Automatic + AI Mode</span>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="button primary sm"
+                  disabled={busy}
+                  onClick={() =>
+                    act(
+                      () =>
+                        api('/automation/cloud-ai-mode', {
+                          method: 'POST',
+                          body: JSON.stringify({}),
+                        }),
+                      'Cloud Run Automatic + AI Mode activated across your active channels',
+                    )
+                  }
+                >
+                  <Sparkles size={13} /> Enable Cloud AI Auto Mode
+                </button>
                 {!settings.automation_enabled && (
                   <label className="checkbox-row">
                     <input type="checkbox" checked={confirmAuto} onChange={(e) => setConfirmAuto(e.target.checked)} />
@@ -6973,7 +7036,7 @@ function AccountSettingsPage({
                     )
                   }
                 >
-                  {settings.automation_enabled ? 'Enabled (Pause)' : 'Paused (Enable)'}
+                  {settings.automation_enabled ? 'Queue ON (Pause)' : 'Paused (Enable)'}
                 </button>
               </div>
             </div>
@@ -7279,26 +7342,37 @@ function AccountSettingsPage({
         <section className="panel">
           <div className="panel-header">
             <div>
-              <h2>Daily 10:00 AM IST Email Reports</h2>
-              <p>Sends an automated channel digest every morning at 10:00 AM IST via Resend or SMTP with duplicate protection.</p>
+              <h2>Daily 10:00 AM IST Cloud Reports</h2>
+              <p>
+                Automatically builds and saves a daily channel digest every morning at 10:00 AM IST directly inside Studio (zero SMTP server needed; optional Resend/SMTP supported when configured).
+              </p>
             </div>
+            <span className="status-text ok">
+              {settings?.report_delivery_mode === 'resend'
+                ? 'Resend Email'
+                : settings?.report_delivery_mode === 'smtp'
+                  ? 'SMTP Server'
+                  : 'In-App Cloud Digest (No SMTP)'}
+            </span>
           </div>
           <div className="form-grid" style={{ marginTop: 12 }}>
             <label>
-              Report Recipient Email
+              Optional Email Address (optional for In-App Digest)
               <input
                 type="email"
                 value={reportEmail}
                 onChange={(e) => setReportEmail(e.target.value)}
-                placeholder="you@example.com"
+                placeholder="you@example.com (optional)"
               />
             </label>
             <label>
               AI Routing Mode
-              <select value={routingMode} onChange={(e) => setRoutingMode(e.target.value)}>
-                <option value="intelligent">Intelligent Hybrid (Gemini + Ollama)</option>
-                <option value="gemini_only">Cloud Gemini Priority</option>
-                <option value="ollama_only">Local Ollama Priority</option>
+              <select value={normalizeRoutingMode(routingMode)} onChange={(e) => setRoutingMode(e.target.value)}>
+                {ROUTING_MODE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
               </select>
             </label>
           </div>
@@ -7308,7 +7382,7 @@ function AccountSettingsPage({
               checked={dailyReportEnabled}
               onChange={(e) => setDailyReportEnabled(e.target.checked)}
             />
-            <span>Enable scheduled 10:00 AM IST daily digest email</span>
+            <span>Enable automatic 10:00 AM IST daily digest</span>
           </label>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <button
@@ -7361,7 +7435,16 @@ function AccountSettingsPage({
                     method: 'POST',
                     body: JSON.stringify({ recipient_email: reportEmail.trim(), force: true }),
                   });
-                  showToast?.(res?.status === 'sent' ? 'Daily report email dispatched!' : `Report status: ${res?.status}`);
+                  if (res?.digest) {
+                    setReportPreview(res.digest);
+                  }
+                  showToast?.(
+                    res?.provider === 'in_app'
+                      ? 'Today’s Cloud Digest generated and saved inside Studio!'
+                      : res?.status === 'sent'
+                        ? 'Daily report email dispatched!'
+                        : `Report status: ${res?.status}`,
+                  );
                   const hist = await api('/reports/daily').catch(() => ({ reports: [] }));
                   setReportHistory(hist.reports || []);
                 } catch (err) {
@@ -7371,7 +7454,10 @@ function AccountSettingsPage({
                 }
               }}
             >
-              <Mail size={13} /> Send Now
+              <Mail size={13} />{' '}
+              {settings?.report_delivery_mode === 'in_app' || !settings?.report_delivery_mode
+                ? 'Generate & Save Digest Now'
+                : 'Send Now'}
             </button>
           </div>
           {reportPreview && (
@@ -7384,7 +7470,7 @@ function AccountSettingsPage({
               </b>
               {reportPreview.subject && <div className="meta-line">{reportPreview.subject}</div>}
               {reportPreview.textBody && (
-                <pre className="mono-snippet" style={{ maxHeight: 160 }}>
+                <pre className="mono-snippet" style={{ maxHeight: 180 }}>
                   {reportPreview.textBody}
                 </pre>
               )}
@@ -7392,13 +7478,31 @@ function AccountSettingsPage({
           )}
           {reportHistory.length > 0 && (
             <div className="checklist" style={{ marginTop: 12 }}>
-              {reportHistory.slice(0, 4).map((rp) => {
+              {reportHistory.slice(0, 6).map((rp) => {
                 const statusVal = rp.delivery_status || rp.status || 'pending';
+                const parsedSummary = rp.summary || {};
+                const canExpand = Boolean(parsedSummary.textBody);
                 return (
-                  <div className="checklist-item" key={rp.id}>
+                  <div
+                    className="checklist-item"
+                    key={rp.id}
+                    style={{ cursor: canExpand ? 'pointer' : 'default' }}
+                    onClick={() => {
+                      if (!canExpand) return;
+                      setReportPreview({
+                        reportDate: rp.report_date,
+                        publishedCount: parsedSummary.publishedCount ?? 0,
+                        readyCount: parsedSummary.readyCount ?? 0,
+                        failedJobsCount: parsedSummary.failedJobsCount ?? 0,
+                        subject: rp.subject,
+                        textBody: parsedSummary.textBody,
+                      });
+                    }}
+                  >
                     <span>
-                      <b>{rp.report_date}</b> → {rp.recipient_email}
-                      {rp.delivery_provider ? ` (${rp.delivery_provider})` : ''}
+                      <b>{rp.report_date}</b> →{' '}
+                      {rp.delivery_provider === 'in_app' ? 'In-App Cloud Digest' : rp.recipient_email}
+                      {canExpand ? ' · Click to view' : ''}
                     </span>
                     <span className={`status-text ${statusVal === 'sent' ? 'ok' : statusVal === 'failed' ? 'err' : 'info'}`}>
                       {statusVal}
@@ -8750,11 +8854,11 @@ function LongFormAndSeriesSection({
             </label>
             <div className="form-grid" style={{ margin: 0 }}>
               <label>
-                Target duration (seconds · 180–2400)
+                Target duration (seconds · 180–7200)
                 <input
                   type="number"
                   min={180}
-                  max={2400}
+                  max={7200}
                   value={lfDuration}
                   onChange={(e) => setLfDuration(e.target.value)}
                 />
@@ -8841,7 +8945,7 @@ function LongFormAndSeriesSection({
               </label>
               <label>
                 Duration (seconds)
-                <input type="number" min={30} max={2400} value={epDuration} onChange={(e) => setEpDuration(e.target.value)} />
+                <input type="number" min={30} max={7200} value={epDuration} onChange={(e) => setEpDuration(e.target.value)} />
               </label>
               <label>
                 Lead Character
@@ -9227,7 +9331,7 @@ OLLAMA_FALLBACK_MODEL=qwen3:4b`}</pre>
                 <span>Active Routing Policy</span>
                 <select
                   style={{ width: 'auto' }}
-                  value={settings.routing_mode || 'intelligent'}
+                  value={normalizeRoutingMode(settings.routing_mode)}
                   disabled={busy}
                   onChange={(e) =>
                     act(
@@ -9236,9 +9340,11 @@ OLLAMA_FALLBACK_MODEL=qwen3:4b`}</pre>
                     )
                   }
                 >
-                  <option value="intelligent">Intelligent Hybrid (Recommended)</option>
-                  <option value="gemini_only">Cloud Gemini Priority</option>
-                  <option value="ollama_only">Local Ollama Priority</option>
+                  {ROUTING_MODE_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
                 </select>
               </div>
             </div>

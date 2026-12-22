@@ -110,13 +110,17 @@ export function isValidDefaultBucketUrl(rawUrl: string, ownerUid: string): boole
     if (parsed.protocol !== 'https:') return false;
     const bucket = config.defaultBucket;
     const safeUid = ownerUid.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const allowedPrefixes = [`reels/${safeUid}/`, `users/${safeUid}/projects/`];
     const isFirebaseDownloadUrl =
       parsed.hostname === 'firebasestorage.googleapis.com' &&
       parsed.pathname.startsWith(`/v0/b/${bucket}/o/`) &&
-      decodeURIComponent(parsed.pathname).includes(`reels/${safeUid}/`);
+      (() => {
+        const decodedPath = decodeURIComponent(parsed.pathname);
+        return allowedPrefixes.some((prefix) => decodedPath.includes(`/o/${prefix}`));
+      })();
     const isGcsDefaultUrl =
       parsed.hostname === 'storage.googleapis.com' &&
-      parsed.pathname.startsWith(`/${bucket}/reels/${safeUid}/`);
+      allowedPrefixes.some((prefix) => parsed.pathname.startsWith(`/${bucket}/${prefix}`));
     return isFirebaseDownloadUrl || isGcsDefaultUrl;
   } catch {
     return false;

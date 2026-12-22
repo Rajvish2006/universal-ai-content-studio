@@ -1,29 +1,57 @@
-import { initializeApp } from 'firebase-admin/app';
+import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getFirestore, FieldValue } from 'firebase-admin/firestore';
 import { onSchedule } from 'firebase-functions/v2/scheduler';
 import { onRequest } from 'firebase-functions/v2/https';
 
-initializeApp();
-const db = getFirestore();
+export const DEFAULT_FIRESTORE_DATABASE_ID =
+  'ai-studio-universalaiconte-7279f73f-d890-477c-9074-1ba4c99ed1bd';
+export const DAILY_REPORT_TIMEZONE = 'Asia/Kolkata';
+export const DAILY_REPORT_CRON = '0 10 * * *';
+
+function resolveFirestoreDatabaseId(env: NodeJS.ProcessEnv = process.env): string {
+  return (env.FIRESTORE_DATABASE_ID || '').trim() || DEFAULT_FIRESTORE_DATABASE_ID;
+}
+
+function getDateKeyInTimeZone(date: Date, timeZone: string): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date);
+  const year = parts.find((p) => p.type === 'year')?.value || '2026';
+  const month = parts.find((p) => p.type === 'month')?.value || '01';
+  const day = parts.find((p) => p.type === 'day')?.value || '01';
+  return `${year}-${month}-${day}`;
+}
+
+const app = getApps().length > 0 ? getApp() : initializeApp();
+const databaseId = resolveFirestoreDatabaseId();
+const db =
+  databaseId && databaseId !== '(default)'
+    ? getFirestore(app, databaseId)
+    : getFirestore(app);
 
 /**
- * Scheduled 10:00 AM IST daily digest dispatch trigger.
+ * Scheduled 10:00 AM IST (Asia/Kolkata) daily digest dispatch trigger.
  * Calls the Cloud Run Studio backend or processes Firestore tenant digests directly,
  * recording deduplicated dailyReports documents keyed by `{tenantId}_{YYYY-MM-DD}`.
  */
 export const dailyMorningDigestIST = onSchedule(
   {
-    schedule: '0 10 * * *',
-    timeZone: 'Asia/Kolkata',
+    schedule: DAILY_REPORT_CRON,
+    timeZone: DAILY_REPORT_TIMEZONE,
     region: 'asia-south1',
   },
   async () => {
-    const istNow = new Date(Date.now() + 330 * 60 * 1000);
-    const dateKey = istNow.toISOString().slice(0, 10);
+    const dateKey = getDateKeyInTimeZone(new Date(), DAILY_REPORT_TIMEZONE);
     const backendUrl = (process.env.STUDIO_BACKEND_URL || '').replace(/\/+$/, '');
     const internalCronKey = process.env.INTERNAL_CRON_SECRET || '';
 
-    if (backendUrl && internalCronKey) {
+    if (backendUrl) {
+      if (!internalCronKey) {
+        throw new Error('INTERNAL_CRON_SECRET is required when STUDIO_BACKEND_URL is configured.');
+      }
       const resp = await fetch(`${backendUrl}/api/reports/cron-dispatch`, {
         method: 'POST',
         headers: {

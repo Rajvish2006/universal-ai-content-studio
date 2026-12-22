@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -17,6 +18,20 @@ import {
   selectBestScriptCandidate,
   validateStructuredDraftPayload,
 } from '../server/services/llm.ts';
+import {
+  assertGeminiModelAllowed,
+  assertGeminiQuotaAvailable,
+  bindGeminiUsageDatabase,
+  checkGeminiConnectivity,
+  computeBackoffDelayMs,
+  getGeminiQuotaStatus,
+  isDeprecatedGeminiModel,
+  parseRetryAfterMs,
+  recordGeminiUsage,
+  resetGeminiGatewayState,
+  withGeminiRetry,
+} from '../server/services/geminiGateway.ts';
+import { transcribeAudioBuffer, transcribeAudioToSrt } from '../server/services/media.ts';
 import { getMediaStorageStatus, isValidDefaultBucketUrl } from '../server/services/storage.ts';
 import { buildGoogleNewsRssUrl, evaluateTrendForChannelPlan, filterAndScoreTrendsForChannel, parseFeedXml } from '../server/services/research.ts';
 import {
@@ -71,7 +86,11 @@ import { DEFAULT_CHARACTER_DESIGN, buildTrainedPromptBlock, exportTrainingDatase
 import { getChannelPlanQuota, pauseOrResumeAutomation, runDueChannelAgents } from '../server/services/agent.ts';
 import { runContentQualityGate } from '../server/services/qualityGate.ts';
 import { ingestKnowledgeDocument, retrieveChannelRagContext } from '../server/services/rag.ts';
-import { buildDailyReportDigest, dispatchDailyReportForOwner } from '../server/services/reports.ts';
+import {
+  buildDailyReportDigest,
+  dispatchDailyReportForOwner,
+  dispatchDueMorningReportsIST,
+} from '../server/services/reports.ts';
 import { reclaimExpiredWorkerLeases } from '../server/services/workerQueue.ts';
 
 function makeTempDb() {
@@ -718,13 +737,12 @@ test('Bundled FFmpeg, Rolling 3-Day Waves, Research Batch Actions & Flexible Can
   const prevGeminiModel = config.geminiModel;
 
   try {
-    // 1. Bundled FFmpeg works independently of system PATH
+    // 1. FFmpeg resolves cleanly via FFMPEG_PATH or system PATH
     const binInfo = resolveFfmpegBinary();
-    assert.equal(binInfo.source, 'bundled');
-    assert.ok(fs.existsSync(binInfo.bin));
+    assert.ok(['env', 'path'].includes(binInfo.source));
     const toolchain = await detectMediaToolchain();
     assert.equal(toolchain.ffmpegAvailable, true);
-    assert.equal(toolchain.ffmpegSource, 'bundled');
+    assert.ok(['env', 'path'].includes(toolchain.ffmpegSource));
 
     // 2. Setup channel + 5 research sources for user A
     config.geminiApiKey = 'fake-key-rolling-test';
@@ -3261,6 +3279,7 @@ test('Gemini free-tier fallback chain recovers from 429 and strips abstract buzz
   const chain = buildGeminiFallbackChain('gemini-4-hydrogen', true);
   assert.deepEqual(chain, [
     'gemini-4-hydrogen',
+    'gemini-helium',
     'gemini-3.5-flash-lite',
     'gemini-3.5-flash',
     'gemini-3.6-flash',
@@ -3287,9 +3306,9 @@ test('Gemini free-tier fallback chain recovers from 429 and strips abstract buzz
     { freeTierOnly: true },
   );
 
-  assert.deepEqual(Array.from(new Set(attemptedModels)), ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
-  assert.ok(attemptedModels.includes('gemini-3.5-flash-lite'));
-  assert.equal(draft.model, 'gemini-3.5-flash-lite');
+  assert.deepEqual(Array.from(new Set(attemptedModels)), ['gemini-4-hydrogen', 'gemini-helium']);
+  assert.ok(attemptedModels.includes('gemini-helium'));
+  assert.equal(draft.model, 'gemini-helium');
   assert.ok(draft.suggested_scenes[0]?.image_search_query);
   const q = draft.suggested_scenes[0].image_search_query!.toLowerCase();
   assert.ok(!q.includes('abstract') && !q.includes('innovation'), `Expected abstract words stripped, got "${q}"`);
@@ -4395,7 +4414,7 @@ test('Regression: disconnected OAuth publish gating, recovery, /api/batches phas
     const jobRow = db
       .prepare('SELECT status, stage, attempts, error FROM publishing_jobs WHERE content_id = ?')
       .get(readyId) as { status: string; stage: string; attempts: number; error: string };
-    assert.equal(jobRow.status, 'failed');
+    assert.equal(jobRow.status, 'needs_review');
     assert.equal(jobRow.stage, 'oauth_required');
     assert.equal(jobRow.attempts, 0, 'OAuth missing publish job must not burn retries');
 
@@ -4624,6 +4643,13 @@ test('Multi-Tenant RBAC, Emergency Stop, Audit Logs & Windows Worker Outbound Qu
     assert.equal(enqRes.status, 201);
     const enqJson = await enqRes.json();
     assert.equal(enqJson.execution_target, 'local_worker');
+
+    const unauthStop = await fetch(`${srv.baseUrl}/api/emergency-stop`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ active: true }),
+    });
+    assert.equal(unauthStop.status, 401);
 
     const stopOn = await fetch(`${srv.baseUrl}/api/emergency-stop`, {
       method: 'POST',
@@ -5752,7 +5778,29 @@ test('Alternative Instagram Publishing: Webhook Bridge, Facebook Page OAuth (gra
     assert.equal(deletionGetRes.status, 200);
     assert.ok((await deletionGetRes.text()).includes('User Data Deletion'));
 
-    const deletionPostRes = await fetch(`${srv.baseUrl}/data-deletion`, { method: 'POST' });
+    // Unsigned/empty Meta data-deletion callback must be rejected with 400
+    const unsignedDeletionRes = await fetch(`${srv.baseUrl}/data-deletion`, { method: 'POST' });
+    assert.equal(unsignedDeletionRes.status, 400);
+
+    // Valid HMAC-SHA256 signed_request must be accepted and return confirmation metadata
+    const payloadB64 = Buffer.from(
+      JSON.stringify({
+        algorithm: 'HMAC-SHA256',
+        issued_at: Math.floor(Date.now() / 1000),
+        user_id: 'meta_user_compliance_123',
+      }),
+      'utf8',
+    ).toString('base64url');
+    const sigB64 = crypto
+      .createHmac('sha256', config.metaAppSecret)
+      .update(payloadB64)
+      .digest('base64url');
+    const signedRequest = `${sigB64}.${payloadB64}`;
+    const deletionPostRes = await fetch(`${srv.baseUrl}/data-deletion`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ signed_request: signedRequest }).toString(),
+    });
     assert.equal(deletionPostRes.status, 200);
     const deletionPostJson = await deletionPostRes.json();
     assert.ok(String(deletionPostJson.url).includes('/data-deletion?code='));
@@ -6425,6 +6473,867 @@ test('Regression: Signed Media Token HTTP 206 Range Streaming & Malformed Scene 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Zero-SMTP In-App Cloud Reports & Cloud Run Automatic + AI Mode activation', async () => {
+  const { db, tmpDir } = makeTempDb();
+  let wakeups = 0;
+  const verifier: TokenVerifier = async (token) => {
+    if (token === 'token-user-a') {
+      return { uid: 'user_a_uid', email: 'alice@example.com', emailVerified: true, name: 'Alice', authProvider: 'google.com' };
+    }
+    if (token === 'token-admin') {
+      return { uid: 'admin_uid', email: 'admin@example.com', emailVerified: true, name: 'Admin', role: 'admin', authProvider: 'google.com' };
+    }
+    throw new Error('Unauthorized');
+  };
+  const srv = createStudioApp(db, {
+    tokenVerifier: verifier,
+    onAutomationWakeup: () => {
+      wakeups++;
+    },
+  });
+  await new Promise<void>((resolve) => {
+    const httpSrv = http.createServer(srv);
+    httpSrv.listen(0, '127.0.0.1', () => {
+      const addr = httpSrv.address() as { port: number };
+      const baseUrl = `http://127.0.0.1:${addr.port}`;
+      (httpSrv as unknown as { baseUrl: string }).baseUrl = baseUrl;
+      resolve();
+    });
+    (srv as unknown as { __httpSrv: http.Server }).__httpSrv = httpSrv;
+  });
+  const httpSrv = (srv as unknown as { __httpSrv: http.Server }).__httpSrv;
+  const baseUrl = (httpSrv as unknown as { baseUrl: string }).baseUrl;
+
+  const prevResend = config.resendApiKey;
+  const prevSmtpHost = config.smtpHost;
+  const prevSmtpUser = config.smtpUser;
+  const prevSmtpPass = config.smtpPass;
+  const prevGeminiKey = config.geminiApiKey;
+
+  try {
+    config.resendApiKey = '';
+    config.smtpHost = '';
+    config.smtpUser = '';
+    config.smtpPass = '';
+    config.geminiApiKey = 'fake-gemini-key-for-cloud-ai-test';
+
+    // 1. Public health stays minimal; diagnostics live behind admin-only /api/admin/diagnostics
+    const healthRes = await fetch(`${baseUrl}/api/health`);
+    assert.equal(healthRes.status, 200);
+    const healthJson = await healthRes.json();
+    assert.deepEqual(healthJson, { status: 'ok' });
+
+    const diagUnauth = await fetch(`${baseUrl}/api/admin/diagnostics`);
+    assert.equal(diagUnauth.status, 401);
+
+    const diagUser = await fetch(`${baseUrl}/api/admin/diagnostics`, {
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(diagUser.status, 403);
+
+    const diagRes = await fetch(`${baseUrl}/api/admin/diagnostics`, {
+      headers: { Authorization: 'Bearer token-admin' },
+    });
+    assert.equal(diagRes.status, 200);
+    const diagJson = await diagRes.json();
+    assert.equal(diagJson.report_delivery_mode, 'in_app');
+    assert.equal(diagJson.smtp_configured, false);
+    assert.equal(diagJson.ai_mode_ready, true);
+    assert.ok(diagJson.effective_gemini_model);
+
+    // 2. New channel defaults to Cloud execution
+    const chRes = await fetch(`${baseUrl}/api/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        name: 'Cloud Auto Channel',
+        platform: 'youtube',
+        niche_id: 1,
+        execution_preference: 'local_worker',
+      }),
+    });
+    assert.equal(chRes.status, 201);
+    const ch = await chRes.json();
+    assert.equal(ch.execution_preference, 'local_worker');
+
+    const defaultCloudRes = await fetch(`${baseUrl}/api/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        name: 'Default Cloud Channel',
+        platform: 'youtube',
+        niche_id: 1,
+      }),
+    });
+    assert.equal(defaultCloudRes.status, 201);
+    const defaultCloudCh = await defaultCloudRes.json();
+    assert.equal(defaultCloudCh.execution_preference, 'cloud');
+
+    // Seed a stalled awaiting_local_worker render job on ch
+    const now = new Date().toISOString();
+    const projId = Number(
+      db
+        .prepare(
+          `INSERT INTO content_projects (tenant_id, owner_uid, channel_id, title, topic, script, status, created_at, updated_at)
+           VALUES ('ten_user_a_uid', 'user_a_uid', ?, 'Cloud Promotion Test', 'Topic', 'Script body', 'queued', ?, ?)`,
+        )
+        .run(ch.id, now, now).lastInsertRowid,
+    );
+    const jobId = Number(
+      db
+        .prepare(
+          `INSERT INTO publishing_jobs (tenant_id, owner_uid, channel_id, content_id, job_type, execution_target, status, stage, progress, scheduled_at, idempotency_key, created_at, updated_at)
+           VALUES ('ten_user_a_uid', 'user_a_uid', ?, ?, 'render', 'local_worker', 'scheduled', 'awaiting_local_worker', 0, '2099-01-01T00:00:00.000Z', 'cloud-promote-1', ?, ?)`,
+        )
+        .run(ch.id, projId, now, now).lastInsertRowid,
+    );
+
+    // 3. One-click Cloud AI Auto Mode switches channels to Cloud + Auto-Pilot and promotes stalled jobs
+    const aiModeRes = await fetch(`${baseUrl}/api/automation/cloud-ai-mode`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(aiModeRes.status, 200);
+    const aiModeJson = await aiModeRes.json();
+    assert.equal(aiModeJson.ok, true);
+    assert.equal(aiModeJson.promoted_jobs, 1);
+    assert.equal(aiModeJson.report_delivery_mode, 'in_app');
+    assert.equal(aiModeJson.settings.automation_enabled, 1);
+    assert.ok(wakeups >= 1);
+
+    const chAfter = db.prepare('SELECT execution_preference, automation_mode, agent_enabled, agent_auto_approve FROM channels WHERE id = ?').get(ch.id) as {
+      execution_preference: string;
+      automation_mode: string;
+      agent_enabled: number;
+      agent_auto_approve: number;
+    };
+    assert.equal(chAfter.execution_preference, 'cloud');
+    assert.equal(chAfter.automation_mode, 'auto');
+    assert.equal(chAfter.agent_enabled, 1);
+    assert.equal(chAfter.agent_auto_approve, 1);
+
+    const jobAfter = db.prepare('SELECT execution_target, stage FROM publishing_jobs WHERE id = ?').get(jobId) as {
+      execution_target: string;
+      stage: string;
+    };
+    assert.equal(jobAfter.execution_target, 'cloud');
+    assert.notEqual(jobAfter.stage, 'awaiting_local_worker');
+
+    // 4. Zero-SMTP In-App daily report works without email address or SMTP server
+    const reportSendRes = await fetch(`${baseUrl}/api/reports/daily/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ force: true }),
+    });
+    assert.equal(reportSendRes.status, 200);
+    const reportSendJson = await reportSendRes.json();
+    assert.equal(reportSendJson.status, 'stored_in_app');
+    assert.equal(reportSendJson.provider, 'in_app');
+
+    const reportsListRes = await fetch(`${baseUrl}/api/reports/daily`, {
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(reportsListRes.status, 200);
+    const reportsListJson = await reportsListRes.json();
+    assert.equal(reportsListJson.delivery_mode, 'in_app');
+    assert.equal(reportsListJson.reports.length, 1);
+    assert.ok(reportsListJson.reports[0].summary?.textBody);
+
+    // Clear today's report and confirm 10:30 AM IST morning cron works with zero SMTP
+    db.prepare('DELETE FROM daily_reports WHERE owner_uid = ?').run('user_a_uid');
+    const after10AmIst = new Date('2026-12-08T05:15:00.000Z'); // 10:45 AM IST
+    const sentCount = await dispatchDueMorningReportsIST(db, after10AmIst);
+    assert.ok(sentCount >= 1);
+  } finally {
+    config.resendApiKey = prevResend;
+    config.smtpHost = prevSmtpHost;
+    config.smtpUser = prevSmtpUser;
+    config.smtpPass = prevSmtpPass;
+    config.geminiApiKey = prevGeminiKey;
+    setSchedulerPaused(false);
+    await new Promise<void>((resolve) => httpSrv.close(() => resolve()));
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Phase A Security: SSRF bypass protection (centralized validator, DNS lookup, redirect blocking, connectivity.ts)', async () => {
+  const {
+    isBlockedIpAddress,
+    safeFetchExternalUrl,
+    validateExternalUrlWithDns,
+  } = await import('../server/urlValidation.ts');
+  const { probeOllamaModels, validateOllamaUrl: connValidateOllamaUrl } = await import(
+    '../server/services/connectivity.ts'
+  );
+  const { db, tmpDir } = makeTempDb();
+  const srv = await startTestServer(db);
+
+  try {
+    // 1. connectivity.ts no longer uses a weaker duplicate validator
+    assert.equal(connValidateOllamaUrl, validateOllamaUrl);
+
+    const blockedExternal = [
+      'http://127.0.0.1:11434/api/tags',
+      'http://localhost:11434/api/tags',
+      'http://[::1]:11434/api/tags',
+      'http://0.0.0.0:11434',
+      'http://[::]:11434',
+      'http://169.254.169.254/latest/meta-data/',
+      'http://metadata.google.internal/computeMetadata/v1/',
+      'http://metadata.goog/',
+      'http://10.0.0.1/admin',
+      'http://172.16.5.4/internal',
+      'http://192.168.1.10/status',
+      'http://100.64.0.1/internal',
+      'http://[::ffff:127.0.0.1]:8080/',
+      'http://[::ffff:169.254.169.254]/latest/meta-data/',
+      'http://[::ffff:7f00:1]/',
+      'http://[fc00::1]/',
+      'http://[fe80::1]/',
+      'http://2130706433/',
+      'http://0x7f000001/',
+      'http://0177.0.0.1/',
+      'http://internal-service.local/api',
+      'http://db.internal/health',
+      'http://router.home.arpa/',
+      'file:///etc/passwd',
+      'ftp://example.com/file',
+      'javascript:alert(1)',
+      'https://user:pass@example.com/api',
+    ];
+    for (const url of blockedExternal) {
+      assert.throws(() => assertSafeExternalHttpUrl(url), `Expected external SSRF block for ${url}`);
+    }
+
+    // 2. validateOllamaUrl blocks metadata, private, mapped IPv6, alt notations, internal hostnames, creds
+    for (const url of [
+      'http://169.254.169.254/latest/meta-data',
+      'http://metadata.google.internal/computeMetadata/v1/',
+      'http://0.0.0.0:11434',
+      'http://10.0.0.2:11434',
+      'http://192.168.1.5:11434',
+      'http://[::ffff:169.254.169.254]/',
+      'http://[fe80::1]:11434',
+      'http://2852039166/latest/meta-data',
+      'http://0xa9fea9fe/latest/meta-data',
+      'http://service.internal:11434',
+      'https://user:pass@example-tunnel.trycloudflare.com',
+      'file:///etc/passwd',
+    ]) {
+      assert.throws(() => validateOllamaUrl(url), `Expected Ollama SSRF block for ${url}`);
+    }
+
+    // 3. IP classification checks
+    assert.equal(isBlockedIpAddress('169.254.169.254'), true);
+    assert.equal(isBlockedIpAddress('::ffff:169.254.169.254'), true);
+    assert.equal(isBlockedIpAddress('::ffff:10.0.0.5'), true);
+    assert.equal(isBlockedIpAddress('0x7f000001'), true);
+    assert.equal(isBlockedIpAddress('93.184.216.34'), false);
+
+    // 4. DNS rebinding / private DNS resolution protection
+    await assert.rejects(
+      () =>
+        validateExternalUrlWithDns('https://rebind.example.com/hook', {
+          lookupFn: async () => [{ address: '169.254.169.254', family: 4 }],
+        }),
+      /blocked/i,
+    );
+    await assert.rejects(
+      () =>
+        validateExternalUrlWithDns('https://private.example.com/hook', {
+          lookupFn: async () => [{ address: '10.20.30.40', family: 4 }],
+        }),
+      /blocked/i,
+    );
+    let fetched = false;
+    const dnsBlockedProbe = await probeOllamaModels(
+      'https://rebind-ollama.example.com',
+      async () => {
+        fetched = true;
+        return new Response('{}', { status: 200 });
+      },
+      2000,
+      async () => [{ address: '169.254.169.254', family: 4 }],
+    );
+    assert.equal(fetched, false);
+    assert.equal(dnsBlockedProbe.online, false);
+    assert.match(dnsBlockedProbe.error || '', /blocked/i);
+
+    // 5. Redirect-based SSRF protection
+    let redirectCalls = 0;
+    await assert.rejects(
+      () =>
+        safeFetchExternalUrl(
+          'https://public.example.com/start',
+          {},
+          {
+            fetchFn: async () => {
+              redirectCalls += 1;
+              return new Response(null, {
+                status: 302,
+                headers: { location: 'http://169.254.169.254/latest/meta-data/' },
+              });
+            },
+            lookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
+            maxRedirects: 2,
+          },
+        ),
+      /blocked/i,
+    );
+    assert.equal(redirectCalls, 1);
+
+    // 6. GET /api/ollama/models rejects metadata URL with HTTP 400
+    const badModels = await fetch(
+      `${srv.baseUrl}/api/ollama/models?url=${encodeURIComponent('http://169.254.169.254/latest/meta-data')}`,
+      { headers: { Authorization: 'Bearer token-user-a' } },
+    );
+    assert.equal(badModels.status, 400);
+    const badModelsJson = await badModels.json();
+    assert.equal(badModelsJson.online, false);
+  } finally {
+    await srv.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Phase A Security: APP_SECRET fails fast in production, keeps dev fallback, and SMTP enforces TLS', async () => {
+  const net = await import('node:net');
+  const { resolveAppSecret, validateProductionConfig } = await import('../server/config.ts');
+  const { sendSmtpEmailRaw, DAILY_REPORT_CRON, DAILY_REPORT_HOUR, DAILY_REPORT_TIMEZONE, dispatchDueMorningReportsIST } =
+    await import('../server/services/reports.ts');
+
+  const tmpSecretDir = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-secret-test-'));
+  try {
+    // 1. Production fails fast without APP_SECRET (never falls back to disk or memory)
+    assert.throws(
+      () => resolveAppSecret({ env: { NODE_ENV: 'production' }, isProduction: true, dataRoot: tmpSecretDir }),
+      /APP_SECRET must be set/,
+    );
+    assert.equal(fs.existsSync(path.join(tmpSecretDir, '.app_secret')), false);
+
+    // 2. Production rejects too-short APP_SECRET
+    assert.throws(
+      () =>
+        resolveAppSecret({
+          env: { NODE_ENV: 'production', APP_SECRET: 'short' },
+          isProduction: true,
+          dataRoot: tmpSecretDir,
+        }),
+      /APP_SECRET must be set/,
+    );
+    assert.throws(() => validateProductionConfig({ NODE_ENV: 'production' }), /APP_SECRET must be set/);
+
+    // 3. Production accepts strong env APP_SECRET and warns only when 16..31 chars
+    const okStrong = resolveAppSecret({
+      env: { NODE_ENV: 'production', APP_SECRET: 'a-very-strong-persistent-secret-value-123456' },
+      isProduction: true,
+      dataRoot: tmpSecretDir,
+    });
+    assert.equal(okStrong.source, 'env:APP_SECRET');
+    assert.equal(okStrong.ephemeral, false);
+    assert.equal(okStrong.warning, '');
+
+    const okWarn = resolveAppSecret({
+      env: { NODE_ENV: 'production', APP_SECRET: '1234567890abcdef' },
+      isProduction: true,
+      dataRoot: tmpSecretDir,
+    });
+    assert.equal(okWarn.source, 'env:APP_SECRET');
+    assert.ok(okWarn.warning.length > 0);
+
+    // 4. Local development still preserves persistent .app_secret fallback
+    const devCreated = resolveAppSecret({ env: {}, isProduction: false, dataRoot: tmpSecretDir });
+    assert.equal(devCreated.source, 'local-file-generated');
+    const devReloaded = resolveAppSecret({ env: {}, isProduction: false, dataRoot: tmpSecretDir });
+    assert.equal(devReloaded.source, 'local-file');
+    assert.equal(devReloaded.secret, devCreated.secret);
+
+    // 5. SMTP fails securely without STARTTLS and never transmits credentials over plaintext
+    const receivedCommands: string[] = [];
+    const smtpServer = net.createServer((sock) => {
+      sock.write('220 mock.smtp.local ESMTP Ready\r\n');
+      sock.on('data', (chunk) => {
+        const line = chunk.toString('utf8').trim();
+        receivedCommands.push(line);
+        if (line.toUpperCase().startsWith('EHLO')) {
+          sock.write('250-mock.smtp.local\r\n250 AUTH LOGIN\r\n');
+        } else {
+          sock.write('250 OK\r\n');
+        }
+      });
+    });
+    await new Promise<void>((resolve) => smtpServer.listen(0, '127.0.0.1', () => resolve()));
+    const addr = smtpServer.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+    try {
+      const secretPass = 'super-secret-smtp-password-999';
+      await assert.rejects(
+        () =>
+          sendSmtpEmailRaw({
+            host: '127.0.0.1',
+            port,
+            requireTls: true,
+            user: 'smtp-user@example.com',
+            pass: secretPass,
+            from: 'sender@example.com',
+            to: 'recipient@example.com',
+            subject: 'TLS Enforcement Test',
+            textBody: 'hello',
+            htmlBody: '<p>hello</p>',
+          }),
+        (err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          assert.match(msg, /STARTTLS/i);
+          assert.equal(msg.includes(secretPass), false);
+          return true;
+        },
+      );
+      const joined = receivedCommands.join('\n').toUpperCase();
+      assert.equal(joined.includes('AUTH LOGIN'), false);
+      assert.equal(joined.includes(Buffer.from(secretPass).toString('base64').toUpperCase()), false);
+    } finally {
+      await new Promise<void>((resolve) => smtpServer.close(() => resolve()));
+    }
+
+    // 6. Reporting schedule stays strictly 10:00 AM IST (Asia/Kolkata)
+    assert.equal(DAILY_REPORT_TIMEZONE, 'Asia/Kolkata');
+    assert.equal(DAILY_REPORT_HOUR, 10);
+    assert.equal(DAILY_REPORT_CRON, '0 10 * * *');
+
+    const { db, tmpDir } = makeTempDb();
+    try {
+      const ts = new Date().toISOString();
+      db.prepare('INSERT INTO users (uid, email, email_verified, created_at, updated_at) VALUES (?, ?, 1, ?, ?)').run(
+        'ist_user',
+        'ist@example.com',
+        ts,
+        ts,
+      );
+      db.prepare(
+        "INSERT INTO user_settings (owner_uid, timezone, daily_report_enabled, updated_at) VALUES (?, 'Asia/Kolkata', 1, ?)",
+      ).run('ist_user', ts);
+
+      // 09:59 AM IST = 04:29 UTC -> must NOT dispatch
+      const before10Ist = new Date('2026-12-08T04:29:00.000Z');
+      assert.equal(await dispatchDueMorningReportsIST(db, before10Ist), 0);
+
+      // 10:00 AM IST = 04:30 UTC -> MUST dispatch
+      const at10Ist = new Date('2026-12-08T04:30:00.000Z');
+      assert.equal(await dispatchDueMorningReportsIST(db, at10Ist), 1);
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(tmpSecretDir, { recursive: true, force: true });
+  }
+});
+
+test('Phase A Security: /api/health is minimal, /api/admin/diagnostics is admin-only, and Functions targets named Firestore DB at 10:00 AM IST', async () => {
+  const { db, tmpDir } = makeTempDb();
+  const srv = await startTestServer(db);
+  try {
+    // 1. Public /api/health returns only { status: 'ok' }
+    const healthRes = await fetch(`${srv.baseUrl}/api/health`);
+    assert.equal(healthRes.status, 200);
+    const healthJson = await healthRes.json();
+    assert.deepEqual(healthJson, { status: 'ok' });
+
+    // 2. /api/admin/diagnostics requires auth (401) and admin role (403)
+    const unauth = await fetch(`${srv.baseUrl}/api/admin/diagnostics`);
+    assert.equal(unauth.status, 401);
+
+    const nonAdmin = await fetch(`${srv.baseUrl}/api/admin/diagnostics`, {
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(nonAdmin.status, 403);
+
+    // 3. Real bootstrapped admin can read diagnostics (HTTP 200)
+    const bootRes = await fetch(`${srv.baseUrl}/api/admin/bootstrap`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        display_name: 'Phase A Admin',
+        email: 'admin@contentos.in',
+        password: 'AdminPass_Test_123',
+        confirm_password: 'AdminPass_Test_123',
+      }),
+    });
+    assert.equal(bootRes.status, 201);
+    const bootJson = await bootRes.json();
+    const adminRes = await fetch(`${srv.baseUrl}/api/admin/diagnostics`, {
+      headers: { Authorization: `Bearer ${bootJson.token}` },
+    });
+    assert.equal(adminRes.status, 200);
+    const diag = await adminRes.json();
+    assert.equal(diag.daily_report_schedule?.cron, '0 10 * * *');
+    assert.equal(diag.daily_report_schedule?.timezone, 'Asia/Kolkata');
+    assert.equal(diag.smtp_require_tls, true);
+    assert.equal(diag.firestore_database_id, 'ai-studio-universalaiconte-7279f73f-d890-477c-9074-1ba4c99ed1bd');
+
+    // 4. Cloud Functions source targets named Firestore DB and 10:00 AM IST schedule
+    const fnSrc = fs.readFileSync(path.resolve(process.cwd(), 'functions/src/index.ts'), 'utf8');
+    assert.match(fnSrc, /ai-studio-universalaiconte-7279f73f-d890-477c-9074-1ba4c99ed1bd/);
+    assert.match(fnSrc, /getFirestore\(app,\s*databaseId\)/);
+    assert.match(fnSrc, /DAILY_REPORT_CRON\s*=\s*'0 10 \* \* \*'/);
+    assert.match(fnSrc, /DAILY_REPORT_TIMEZONE\s*=\s*'Asia\/Kolkata'/);
+  } finally {
+    await srv.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Phase B — Gemini Gateway free-tier enforcement, paid/deprecated blocking & connectivity', async () => {
+  const prevFreeTierEnv = process.env.GEMINI_FREE_TIER_ONLY;
+  const prevApiKey = config.geminiApiKey;
+  process.env.GEMINI_FREE_TIER_ONLY = 'true';
+  resetGeminiGatewayState();
+  try {
+    // Paid models strictly blocked even if caller passes freeTierOnly: false
+    for (const paid of ['gemini-4-carbon', 'gemini-4-neon', 'gemini-4-argon', 'veo-3', 'lyria-4', 'gemini-nano-banana-3']) {
+      assert.equal(isPaidOnlyGeminiModel(paid), true, `${paid} should be classified paid`);
+      assert.throws(
+        () => assertGeminiModelAllowed(paid, { freeTierOnly: false }),
+        (err: unknown) => (err as { code?: string; status?: number }).code === 'PAID_MODEL_BLOCKED' && (err as { status?: number }).status === 403,
+      );
+    }
+
+    // Deprecated models blocked
+    for (const dep of ['gemini-1.5-flash', 'gemini-2.0-flash', 'gemini-pro']) {
+      assert.equal(isDeprecatedGeminiModel(dep), true, `${dep} should be deprecated`);
+      assert.throws(
+        () => assertGeminiModelAllowed(dep, { freeTierOnly: false }),
+        (err: unknown) => (err as { code?: string; status?: number }).code === 'DEPRECATED_MODEL_BLOCKED' && (err as { status?: number }).status === 400,
+      );
+    }
+
+    // Free-tier fallback chain excludes paid & deprecated models
+    const chain = buildGeminiFallbackChain('gemini-4-carbon', true);
+    assert.equal(chain.some((m) => isPaidOnlyGeminiModel(m)), false);
+    assert.equal(chain.some((m) => isDeprecatedGeminiModel(m)), false);
+    assert.equal(chain.length > 0, true);
+
+    // Missing API key connectivity check
+    const missing = await checkGeminiConnectivity({ clientOverride: null });
+    assert.equal(missing.ok, false);
+    assert.equal(missing.status, 'missing_key');
+
+    // Mocked connectivity check succeeds & filters paid/deprecated models
+    const fakeClient = {
+      models: {
+        list: async () => ({
+          async *[Symbol.asyncIterator]() {
+            yield { name: 'models/gemini-4-hydrogen' };
+            yield { name: 'models/gemini-4-carbon' };
+            yield { name: 'models/gemini-1.5-flash' };
+            yield { name: 'models/gemini-helium' };
+          },
+        }),
+      },
+    } as unknown as Parameters<typeof checkGeminiConnectivity>[0]['clientOverride'];
+    const okRes = await checkGeminiConnectivity({ clientOverride: fakeClient });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.status, 'connected');
+    assert.deepEqual(okRes.models_sample, ['gemini-4-hydrogen', 'gemini-helium']);
+
+    // Invalid API key error redacts any secret text
+    config.geminiApiKey = 'AIzaSyFakeSecretKeyValueForPhaseBTest12345';
+    const badKeyClient = {
+      models: {
+        list: async () => {
+          throw new Error(`401 API_KEY_INVALID key=${config.geminiApiKey}`);
+        },
+      },
+    } as unknown as Parameters<typeof checkGeminiConnectivity>[0]['clientOverride'];
+    const badRes = await checkGeminiConnectivity({ clientOverride: badKeyClient });
+    assert.equal(badRes.ok, false);
+    assert.equal(badRes.status, 'error');
+    assert.equal(String(badRes.error || '').includes(config.geminiApiKey), false);
+  } finally {
+    config.geminiApiKey = prevApiKey;
+    if (prevFreeTierEnv === undefined) delete process.env.GEMINI_FREE_TIER_ONLY;
+    else process.env.GEMINI_FREE_TIER_ONLY = prevFreeTierEnv;
+    resetGeminiGatewayState();
+  }
+});
+
+test('Phase B — Daily quota enforcement in usage_ledger & duplicate request-count prevention', () => {
+  const { db, tmpDir } = makeTempDb();
+  const prevLimit = process.env.GEMINI_DAILY_REQUEST_LIMIT;
+  process.env.GEMINI_DAILY_REQUEST_LIMIT = '2';
+  resetGeminiGatewayState();
+  bindGeminiUsageDatabase(db);
+  try {
+    const initial = getGeminiQuotaStatus(db);
+    assert.equal(initial.enabled, true);
+    assert.equal(initial.limit, 2);
+    assert.equal(initial.used_today, 0);
+    assert.equal(initial.remaining, 2);
+    assert.equal(initial.exhausted, false);
+
+    // Same requestId logged twice must count ONLY once
+    const first = recordGeminiUsage({
+      db,
+      ownerUid: 'u1',
+      model: 'gemini-4-hydrogen',
+      operation: 'generate_draft',
+      requestId: 'req-dup-1',
+      inputTokens: 100,
+      outputTokens: 200,
+      latencyMs: 55,
+      status: 'ok',
+    });
+    const dup = recordGeminiUsage({
+      db,
+      ownerUid: 'u1',
+      model: 'gemini-4-hydrogen',
+      operation: 'generate_draft_expand',
+      requestId: 'req-dup-1',
+      inputTokens: 50,
+      outputTokens: 80,
+      latencyMs: 40,
+      status: 'ok',
+    });
+    assert.equal(first, true);
+    assert.equal(dup, false);
+    assert.equal(getGeminiQuotaStatus(db).used_today, 1);
+    assert.doesNotThrow(() => assertGeminiQuotaAvailable(db));
+
+    // Second distinct request exhausts quota
+    recordGeminiUsage({
+      db,
+      ownerUid: 'u1',
+      model: 'gemini-4-hydrogen',
+      operation: 'generate_draft',
+      requestId: 'req-unique-2',
+      status: 'ok',
+    });
+    const afterTwo = getGeminiQuotaStatus(db);
+    assert.equal(afterTwo.used_today, 2);
+    assert.equal(afterTwo.remaining, 0);
+    assert.equal(afterTwo.exhausted, true);
+
+    assert.throws(
+      () => assertGeminiQuotaAvailable(db),
+      (err: unknown) => (err as { code?: string; status?: number }).code === 'DAILY_QUOTA_EXCEEDED' && (err as { status?: number }).status === 429,
+    );
+  } finally {
+    if (prevLimit === undefined) delete process.env.GEMINI_DAILY_REQUEST_LIMIT;
+    else process.env.GEMINI_DAILY_REQUEST_LIMIT = prevLimit;
+    bindGeminiUsageDatabase(null);
+    resetGeminiGatewayState();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Phase B — Retry-After parsing, exponential backoff with jitter, bounded 429 retries & timeouts', async () => {
+  // Retry-After header (seconds)
+  assert.equal(parseRetryAfterMs({ headers: new Headers({ 'Retry-After': '3' }) }), 3000);
+  // Google RPC retryDelay in error message
+  assert.equal(parseRetryAfterMs(new Error('RESOURCE_EXHAUSTED retryDelay: "1.5s"')), 1500);
+  // Backoff honors Retry-After override
+  assert.equal(computeBackoffDelayMs({ attempt: 1, retryAfterMs: 2500 }), 2500);
+  // Exponential backoff + deterministic jitter check
+  assert.equal(computeBackoffDelayMs({ attempt: 1, baseDelayMs: 500, randomFn: () => 0 }), 375);
+  assert.equal(computeBackoffDelayMs({ attempt: 2, baseDelayMs: 500, randomFn: () => 1 }), 1250);
+
+  // 429 retry succeeds on 3rd attempt (bounded maxRetries: 2)
+  const delays: number[] = [];
+  let calls = 0;
+  const okAfter429 = await withGeminiRetry(
+    'test_429',
+    async () => {
+      calls++;
+      if (calls < 3) {
+        const err = Object.assign(new Error('429 RESOURCE_EXHAUSTED'), {
+          status: 429,
+          headers: new Headers({ 'retry-after': '0.2' }),
+        });
+        throw err;
+      }
+      return 'recovered';
+    },
+    {
+      maxRetries: 2,
+      timeoutMs: 5000,
+      sleepFn: async (ms) => {
+        delays.push(ms);
+      },
+    },
+  );
+  assert.equal(okAfter429.result, 'recovered');
+  assert.equal(calls, 3);
+  assert.equal(okAfter429.attempts, 3);
+  assert.equal(delays.length, 2);
+
+  // Non-retryable 403 does not retry
+  let authCalls = 0;
+  await assert.rejects(
+    () =>
+      withGeminiRetry(
+        'test_403',
+        async () => {
+          authCalls++;
+          throw new Error('403 API_KEY_INVALID');
+        },
+        { maxRetries: 3, sleepFn: async () => {} },
+      ),
+    (err: unknown) => (err as { code?: string; status?: number }).code === 'INVALID_API_KEY' && (err as { status?: number }).status === 403,
+  );
+  assert.equal(authCalls, 1);
+
+  // Bounded retries stop after maxRetries + 1 attempts
+  let always429Calls = 0;
+  await assert.rejects(
+    () =>
+      withGeminiRetry(
+        'test_bounded_429',
+        async () => {
+          always429Calls++;
+          throw Object.assign(new Error('429 rate limit exceeded'), { status: 429 });
+        },
+        { maxRetries: 2, sleepFn: async () => {} },
+      ),
+    (err: unknown) => (err as { code?: string }).code === 'RATE_LIMITED',
+  );
+  assert.equal(always429Calls, 3);
+
+  // Request timeout surfaces 504 TIMEOUT
+  await assert.rejects(
+    () =>
+      withGeminiRetry(
+        'test_timeout',
+        async () => new Promise(() => {}),
+        { timeoutMs: 120, maxRetries: 0, sleepFn: async () => {} },
+      ),
+    (err: unknown) => (err as { code?: string; status?: number }).code === 'TIMEOUT' && (err as { status?: number }).status === 504,
+  );
+});
+
+test('Phase B — v1beta Interactions API audio transcription, RAG metadata, /api/ai/status & legacy Ollama gating', async () => {
+  const { db, tmpDir } = makeTempDb();
+  const prevLegacy = config.enableLegacyOllama;
+  const prevGeminiKey = config.geminiApiKey;
+  const srv = await startTestServer(db);
+  try {
+    // 1. Transcription uses interactions.create on v1beta with gemini-3.5-transcribe & store: false
+    const transcribeChain = buildGeminiTranscribeModelChain();
+    assert.equal(transcribeChain[0], 'gemini-3.5-transcribe');
+    assert.equal(transcribeChain.includes('gemini-transcribe-1'), false);
+
+    let capturedPayload: Record<string, unknown> | null = null;
+    const mockAudioClient = {
+      interactions: {
+        create: async (payload: Record<string, unknown>) => {
+          capturedPayload = payload;
+          return { output_text: 'Create a short video about solar batteries.' };
+        },
+      },
+    } as unknown as Parameters<typeof transcribeAudioBuffer>[2]['clientOverride'];
+
+    const tr = await transcribeAudioBuffer(Buffer.from('fake-wav-bytes'), 'audio/wav', {
+      clientOverride: mockAudioClient,
+      requestId: 'tr-test-1',
+    });
+    assert.equal(tr.text, 'Create a short video about solar batteries.');
+    assert.equal(tr.model, 'gemini-3.5-transcribe');
+    assert.equal(capturedPayload?.model, 'gemini-3.5-transcribe');
+    assert.equal(capturedPayload?.store, false);
+
+    // SRT transcription also uses interactions.create
+    const audioPath = path.join(tmpDir, 'sample.wav');
+    fs.writeFileSync(audioPath, Buffer.from('fake-audio-data'));
+    const srtRes = await transcribeAudioToSrt({
+      audioPath,
+      language: 'English',
+      durationSeconds: 10,
+      fallbackScript: 'Fallback script text.',
+      clientOverride: {
+        interactions: {
+          create: async () => ({
+            output_text: '1\n00:00:00,000 --> 00:00:05,000\nHello from Gemini transcribe.\n',
+          }),
+        },
+      } as unknown as Parameters<typeof transcribeAudioToSrt>[0]['clientOverride'],
+    });
+    assert.equal(srtRes.engine, 'gemini_transcribe');
+    assert.match(srtRes.srt, /Hello from Gemini transcribe/);
+
+    // 2. RAG records lexical fallback truthfully (not misattributed as 'ollama')
+    config.geminiApiKey = '';
+    resetGeminiGatewayState();
+    const ingestRes = await ingestKnowledgeDocument(db, {
+      tenantId: 'tenant-1',
+      ownerUid: 'user_a_uid',
+      sourceType: 'note',
+      title: 'Solar Guide',
+      text: 'Lithium iron phosphate batteries last longer in hot climates.',
+    });
+    assert.equal(ingestRes.insertedChunks, 1);
+    assert.equal(ingestRes.embeddingModel, 'lexical-hash-v1');
+    const chunkRow = db.prepare('SELECT metadata_json FROM knowledge_chunks ORDER BY id DESC LIMIT 1').get() as { metadata_json: string };
+    const chunkMeta = JSON.parse(chunkRow.metadata_json);
+    assert.equal(chunkMeta.embedding_provider, 'lexical');
+    assert.equal(chunkMeta.embedding_status, 'lexical_fallback');
+    const ledgerRow = db.prepare("SELECT provider FROM usage_ledger WHERE operation = 'rag_ingest' ORDER BY id DESC LIMIT 1").get() as { provider: string };
+    assert.equal(ledgerRow.provider, 'lexical');
+
+    // 3. /api/ai/status requires auth and never leaks API key
+    const unauthStatus = await fetch(`${srv.baseUrl}/api/ai/status`);
+    assert.equal(unauthStatus.status, 401);
+    config.geminiApiKey = 'AIzaSySecretNeverLeakInStatusResponse12345';
+    const authStatus = await fetch(`${srv.baseUrl}/api/ai/status`, {
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(authStatus.status, 200);
+    const statusText = await authStatus.text();
+    assert.equal(statusText.includes(config.geminiApiKey), false);
+    const statusJson = JSON.parse(statusText);
+    assert.equal(statusJson.provider, 'gemini');
+    assert.equal(statusJson.api_key_configured, true);
+    assert.equal(statusJson.free_tier_only, true);
+
+    // 4. Legacy Ollama routes return 503 LEGACY_OLLAMA_DISABLED when disabled
+    config.enableLegacyOllama = false;
+    const ollamaModelsRes = await fetch(`${srv.baseUrl}/api/ollama/models`, {
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(ollamaModelsRes.status, 503);
+    const ollamaModelsJson = await ollamaModelsRes.json();
+    assert.equal(ollamaModelsJson.code, 'LEGACY_OLLAMA_DISABLED');
+
+    const ollamaTestRes = await fetch(`${srv.baseUrl}/api/ai/ollama/test`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-user-a', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ollama_url: 'http://127.0.0.1:11434' }),
+    });
+    assert.equal(ollamaTestRes.status, 503);
+
+    const dashRes = await fetch(`${srv.baseUrl}/api/automation/dashboard`, {
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(dashRes.status, 200);
+    const dashJson = await dashRes.json();
+    assert.equal(dashJson.gemini_status?.api_key_configured, true);
+    assert.equal(dashJson.gemini_status?.legacy_ollama_enabled, false);
+  } finally {
+    config.enableLegacyOllama = prevLegacy;
+    config.geminiApiKey = prevGeminiKey;
+    resetGeminiGatewayState();
+    await srv.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
 
 
 

@@ -1,12 +1,12 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Pillar 0: Global Safety Net
+    // Pillar 0: Global Safety Net (Default Deny)
     match /{document=**} {
       allow read, write: if false;
     }
 
-    // Reusable Hardened Helpers
+    // Reusable Hardened Helpers (No custom JWT claims; RBAC via Firestore lookups only)
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -44,8 +44,33 @@ service cloud.firestore {
       return isVerified() && request.auth.uid == uid;
     }
 
+    function isTenantMember(tenantId) {
+      return isVerified()
+        && isValidId(tenantId)
+        && exists(/databases/$(database)/documents/tenantMembers/$(tenantId + '_' + request.auth.uid))
+        && get(/databases/$(database)/documents/tenantMembers/$(tenantId + '_' + request.auth.uid)).data.active == true
+        && get(/databases/$(database)/documents/tenantMembers/$(tenantId + '_' + request.auth.uid)).data.tenantId == tenantId
+        && get(/databases/$(database)/documents/tenantMembers/$(tenantId + '_' + request.auth.uid)).data.uid == request.auth.uid;
+    }
+
+    // Use ONLY on single-document get/delete (never inside allow list queries)
+    function isTenantOwnerMemberOrAdmin(data) {
+      return isVerified() && (
+        data.ownerId == request.auth.uid
+        || isAdmin()
+        || ('tenantId' in data && data.tenantId is string && data.tenantId.size() > 0 && isTenantMember(data.tenantId))
+      );
+    }
+
     function isTenantOwnerOrAdmin(data) {
       return isVerified() && (data.ownerId == request.auth.uid || isAdmin());
+    }
+
+    function ownsChannel(channelId) {
+      return isVerified()
+        && isValidId(channelId)
+        && exists(/databases/$(database)/documents/channels/$(channelId))
+        && get(/databases/$(database)/documents/channels/$(channelId)).data.ownerId == request.auth.uid;
     }
 
     // Entity Validation Blueprints (Anti-Update-Gap: Create + Update Safe)
@@ -59,27 +84,31 @@ service cloud.firestore {
 
     function isValidTenant(data) {
       return data.keys().hasAll(['tenantId', 'ownerId', 'name', 'plan', 'dailyPublishLimit', 'emergencyStop', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['tenantId', 'ownerId', 'name', 'plan', 'dailyPublishLimit', 'emergencyStop', 'reportEmail', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['tenantId', 'ownerId', 'name', 'slug', 'plan', 'dailyPublishLimit', 'emergencyStop', 'reportEmail', 'reportTimezone', 'legacyId', 'createdAt', 'updatedAt'])
         && isValidId(data.tenantId)
         && isValidId(data.ownerId)
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && (!('slug' in data) || (data.slug is string && data.slug.size() <= 120))
         && data.plan in ['free_autonomous', 'pro', 'enterprise']
         && data.dailyPublishLimit is int && data.dailyPublishLimit >= 0 && data.dailyPublishLimit <= 100
         && data.emergencyStop is bool
         && (!('reportEmail' in data) || (data.reportEmail is string && data.reportEmail.size() <= 254))
+        && (!('reportTimezone' in data) || (data.reportTimezone is string && data.reportTimezone.size() <= 80))
+        && (!('legacyId' in data) || (data.legacyId is string && data.legacyId.size() <= 128))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidTenantMember(data) {
       return data.keys().hasAll(['tenantId', 'uid', 'email', 'role', 'active', 'invitedBy', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['tenantId', 'uid', 'email', 'role', 'active', 'invitedBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['tenantId', 'uid', 'email', 'role', 'active', 'invitedBy', 'legacyId', 'createdAt', 'updatedAt'])
         && isValidId(data.tenantId)
         && isValidId(data.uid)
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
         && data.role in ['Super Admin', 'Tenant Admin', 'Channel Manager', 'Editor', 'Creator', 'Viewer', 'Worker']
         && data.active is bool
         && isValidId(data.invitedBy)
+        && (!('legacyId' in data) || (data.legacyId is int && data.legacyId >= 0))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -116,8 +145,9 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'ownerId', 'simulationMode', 'automationEnabled', 'freeTierOnly',
-          'llmProvider', 'geminiModel', 'ollamaUrl', 'ollamaModel', 'ttsProvider', 'ttsVoice',
-          'routingMode', 'ollamaTimeoutMs', 'reportEmail', 'dailyReportEnabled', 'emergencyStop',
+          'llmProvider', 'geminiModel', 'ollamaUrl', 'ollamaModel', 'ttsProvider', 'ttsVoice', 'ttsEffect',
+          'presenterMode', 'routingMode', 'ollamaTimeoutMs', 'cloudFallbackEnabled', 'localFallbackEnabled',
+          'reportEmail', 'dailyReportEnabled', 'emergencyStop', 'metaFbAppId', 'metaFbConfigId', 'timezone',
           'createdAt', 'updatedAt'
         ])
         && isValidId(data.ownerId)
@@ -130,11 +160,32 @@ service cloud.firestore {
         && data.ollamaModel is string && data.ollamaModel.size() <= 120
         && data.ttsProvider in ['none', 'gemini', 'elevenlabs']
         && (!('ttsVoice' in data) || (data.ttsVoice is string && data.ttsVoice.size() <= 32 && data.ttsVoice in ['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr']))
-        && (!('routingMode' in data) || data.routingMode in ['intelligent', 'gemini_only', 'ollama_first'])
+        && (!('ttsEffect' in data) || (data.ttsEffect is string && data.ttsEffect.size() <= 40))
+        && (!('presenterMode' in data) || data.presenterMode in ['auto', 'character_only', 'photo_first'])
+        && (!('routingMode' in data) || data.routingMode in ['intelligent', 'gemini_only', 'ollama_preferred', 'ollama_only'])
         && (!('ollamaTimeoutMs' in data) || (data.ollamaTimeoutMs is int && data.ollamaTimeoutMs >= 5000 && data.ollamaTimeoutMs <= 300000))
+        && (!('cloudFallbackEnabled' in data) || data.cloudFallbackEnabled is bool)
+        && (!('localFallbackEnabled' in data) || data.localFallbackEnabled is bool)
         && (!('reportEmail' in data) || (data.reportEmail is string && data.reportEmail.size() <= 254))
         && (!('dailyReportEnabled' in data) || data.dailyReportEnabled is bool)
         && (!('emergencyStop' in data) || data.emergencyStop is bool)
+        && (!('metaFbAppId' in data) || (data.metaFbAppId is string && data.metaFbAppId.size() <= 30))
+        && (!('metaFbConfigId' in data) || (data.metaFbConfigId is string && data.metaFbConfigId.size() <= 30))
+        && (!('timezone' in data) || (data.timezone is string && data.timezone.size() >= 1 && data.timezone.size() <= 80))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNiche(data) {
+      return data.keys().hasAll(['ownerId', 'name', 'description', 'sensitivity', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['tenantId', 'ownerId', 'name', 'description', 'sensitivity', 'researchRulesJson', 'legacyId', 'createdAt', 'updatedAt'])
+        && (!('tenantId' in data) || (data.tenantId is string && data.tenantId.size() <= 128))
+        && isValidId(data.ownerId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.description is string && data.description.size() <= 1000
+        && data.sensitivity in ['low', 'standard', 'high', 'sensitive']
+        && (!('researchRulesJson' in data) || (data.researchRulesJson is string && data.researchRulesJson.size() <= 10000))
+        && (!('legacyId' in data) || (data.legacyId is int && data.legacyId >= 0))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -149,11 +200,12 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'tenantId', 'ownerId', 'name', 'platform', 'nicheName', 'language', 'audience',
-          'contentKind', 'contentFormat', 'defaultPrivacyStatus',
+          'style', 'contentKind', 'contentFormat', 'defaultPrivacyStatus', 'executionPreference',
           'contentBrief', 'preferredFeedUrl', 'tone',
-          'durationSeconds', 'subtitleStyle', 'postsPerDay',
-          'publishWindowStart', 'publishWindowEnd', 'timezone',
-          'agentEnabled', 'agentGoal', 'agentAutoApprove', 'active',
+          'durationSeconds', 'voice', 'subtitleStyle', 'postsPerDay', 'preferredTimesJson',
+          'publishWindowStart', 'publishWindowEnd', 'timezone', 'scheduleTimerTime',
+          'automationMode', 'approvalRequired', 'seriesMemoryJson',
+          'agentEnabled', 'agentGoal', 'agentAutoApprove', 'active', 'legacyId',
           'createdAt', 'updatedAt'
         ])
         && (!('tenantId' in data) || (data.tenantId is string && data.tenantId.size() <= 128))
@@ -163,29 +215,38 @@ service cloud.firestore {
         && data.nicheName is string && data.nicheName.size() >= 1 && data.nicheName.size() <= 100
         && data.language is string && data.language.size() >= 1 && data.language.size() <= 40
         && data.audience is string && data.audience.size() <= 200
+        && (!('style' in data) || (data.style is string && data.style.size() <= 80))
         && data.contentKind is string && data.contentKind.size() <= 80
         && (!('contentFormat' in data) || data.contentFormat in ['short', 'long_video', 'storyteller'])
         && (!('defaultPrivacyStatus' in data) || data.defaultPrivacyStatus in ['private', 'unlisted', 'public'])
+        && (!('executionPreference' in data) || data.executionPreference in ['auto', 'cloud', 'local_worker'])
         && data.contentBrief is string && data.contentBrief.size() <= 300
         && data.preferredFeedUrl is string && data.preferredFeedUrl.size() <= 300
         && data.tone is string && data.tone.size() <= 80
         && data.durationSeconds is int && data.durationSeconds >= 10 && data.durationSeconds <= 7200
+        && (!('voice' in data) || (data.voice is string && data.voice.size() <= 80))
         && data.subtitleStyle in ['Bold', 'Minimal', 'High Contrast', 'None']
         && data.postsPerDay is int && data.postsPerDay >= 1 && data.postsPerDay <= 20
+        && (!('preferredTimesJson' in data) || (data.preferredTimesJson is string && data.preferredTimesJson.size() <= 500))
         && data.publishWindowStart is string && data.publishWindowStart.size() <= 5
         && data.publishWindowEnd is string && data.publishWindowEnd.size() <= 5
         && data.timezone is string && data.timezone.size() >= 1 && data.timezone.size() <= 80
+        && (!('scheduleTimerTime' in data) || (data.scheduleTimerTime is string && data.scheduleTimerTime.size() <= 5))
+        && (!('automationMode' in data) || data.automationMode in ['manual', 'auto'])
+        && (!('approvalRequired' in data) || data.approvalRequired is bool)
+        && (!('seriesMemoryJson' in data) || (data.seriesMemoryJson is string && data.seriesMemoryJson.size() <= 20000))
         && (!('agentEnabled' in data) || data.agentEnabled is bool)
         && (!('agentGoal' in data) || (data.agentGoal is string && data.agentGoal.size() <= 400))
         && (!('agentAutoApprove' in data) || data.agentAutoApprove is bool)
         && data.active is bool
+        && (!('legacyId' in data) || (data.legacyId is int && data.legacyId >= 0))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidWorkerDevice(data) {
       return data.keys().hasAll(['tenantId', 'ownerId', 'workerUid', 'deviceName', 'status', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['tenantId', 'ownerId', 'workerUid', 'deviceName', 'status', 'activeOllamaModel', 'renderProgress', 'lastHeartbeatAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['tenantId', 'ownerId', 'workerUid', 'deviceName', 'status', 'activeOllamaModel', 'renderProgress', 'lastHeartbeatAt', 'legacyId', 'createdAt', 'updatedAt'])
         && isValidId(data.tenantId)
         && isValidId(data.ownerId)
         && isValidId(data.workerUid)
@@ -194,6 +255,7 @@ service cloud.firestore {
         && (!('activeOllamaModel' in data) || (data.activeOllamaModel is string && data.activeOllamaModel.size() <= 120))
         && (!('renderProgress' in data) || (data.renderProgress is int && data.renderProgress >= 0 && data.renderProgress <= 100))
         && (!('lastHeartbeatAt' in data) || data.lastHeartbeatAt is timestamp)
+        && (!('legacyId' in data) || (data.legacyId is int && data.legacyId >= 0))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -206,7 +268,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'ownerId', 'channelId', 'nicheName', 'topic', 'sourceTitle', 'sourceUrl',
-          'publisher', 'publishedAt', 'verified', 'reviewStatus', 'summary',
+          'publisher', 'publishedAt', 'verified', 'reviewStatus', 'reviewedAt', 'summary', 'legacyId',
           'createdAt', 'updatedAt'
         ])
         && isValidId(data.ownerId)
@@ -220,7 +282,9 @@ service cloud.firestore {
         && data.publishedAt is string && data.publishedAt.size() <= 64
         && data.verified is bool
         && data.reviewStatus in ['pending', 'approved', 'rejected']
-        && data.summary is string && data.summary.size() <= 2000
+        && (!('reviewedAt' in data) || (data.reviewedAt is string && data.reviewedAt.size() <= 64))
+        && data.summary is string && data.summary.size() <= 4000
+        && (!('legacyId' in data) || (data.legacyId is int && data.legacyId >= 0))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -237,29 +301,39 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'tenantId', 'ownerId', 'channelId', 'title', 'hook', 'topic', 'language',
           'contentFormat', 'aspectRatio', 'durationSeconds', 'tone', 'script', 'description', 'hashtags',
-          'subtitleStyle', 'captionText', 'approvalStatus', 'status',
+          'scenesJson', 'chaptersJson', 'seriesId', 'episodeNumber', 'qualityChecked',
+          'privacyStatus', 'presenterMode', 'subtitleStyle', 'captionText',
+          'approvalStatus', 'approvedAt', 'status',
           'stagedVideoUrl', 'stagedStoragePath', 'batchId', 'waveIndex',
-          'autoRender', 'includeNarration', 'autoPublish', 'scheduledPublishAt',
-          'providerName', 'modelId', 'createdAt', 'updatedAt'
+          'autoRender', 'includeNarration', 'autoPublish', 'generateAt', 'scheduledPublishAt',
+          'providerName', 'modelId', 'legacyId', 'createdAt', 'updatedAt'
         ])
         && (!('tenantId' in data) || (data.tenantId is string && data.tenantId.size() <= 128))
         && isValidId(data.ownerId)
         && isValidId(data.channelId)
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 300
-        && data.hook is string && data.hook.size() <= 500
+        && data.hook is string && data.hook.size() <= 1000
         && data.topic is string && data.topic.size() >= 1 && data.topic.size() <= 300
         && data.language is string && data.language.size() >= 1 && data.language.size() <= 40
         && (!('contentFormat' in data) || data.contentFormat in ['short', 'long_video', 'storyteller'])
         && (!('aspectRatio' in data) || data.aspectRatio in ['9:16', '16:9', '1:1'])
         && data.durationSeconds is int && data.durationSeconds >= 5 && data.durationSeconds <= 7200
         && data.tone is string && data.tone.size() <= 80
-        && data.script is string && data.script.size() <= 16000
-        && data.description is string && data.description.size() <= 5000
-        && data.hashtags is list && data.hashtags.size() <= 20
+        && data.script is string && data.script.size() <= 100000
+        && data.description is string && data.description.size() <= 20000
+        && data.hashtags is list && data.hashtags.size() <= 40
         && (data.hashtags.size() == 0 || data.hashtags[0] is string)
+        && (!('scenesJson' in data) || (data.scenesJson is string && data.scenesJson.size() <= 60000))
+        && (!('chaptersJson' in data) || (data.chaptersJson is string && data.chaptersJson.size() <= 20000))
+        && (!('seriesId' in data) || (data.seriesId is string && data.seriesId.size() <= 128))
+        && (!('episodeNumber' in data) || (data.episodeNumber is int && data.episodeNumber >= 0 && data.episodeNumber <= 10000))
+        && (!('qualityChecked' in data) || data.qualityChecked is bool)
+        && (!('privacyStatus' in data) || data.privacyStatus in ['private', 'unlisted', 'public'])
+        && (!('presenterMode' in data) || data.presenterMode in ['auto', 'character_only', 'photo_first'])
         && data.subtitleStyle in ['Bold', 'Minimal', 'High Contrast', 'None']
-        && data.captionText is string && data.captionText.size() <= 5000
+        && data.captionText is string && data.captionText.size() <= 20000
         && data.approvalStatus in ['pending_review', 'approved', 'rejected']
+        && (!('approvedAt' in data) || (data.approvedAt is string && data.approvedAt.size() <= 64))
         && data.status in ['queued', 'draft', 'rendering', 'ready', 'published', 'failed', 'canceled']
         && data.stagedVideoUrl is string && data.stagedVideoUrl.size() <= 1500
         && data.stagedStoragePath is string && data.stagedStoragePath.size() <= 500
@@ -268,16 +342,18 @@ service cloud.firestore {
         && data.autoRender is bool
         && data.includeNarration is bool
         && data.autoPublish is bool
+        && (!('generateAt' in data) || (data.generateAt is string && data.generateAt.size() <= 64))
         && data.scheduledPublishAt is string && data.scheduledPublishAt.size() <= 64
         && data.providerName is string && data.providerName.size() <= 40
         && data.modelId is string && data.modelId.size() <= 120
+        && (!('legacyId' in data) || (data.legacyId is int && data.legacyId >= 0))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidVideoEpisode(data) {
       return data.keys().hasAll(['tenantId', 'ownerId', 'channelId', 'seriesId', 'episodeNumber', 'title', 'status', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['tenantId', 'ownerId', 'channelId', 'seriesId', 'episodeNumber', 'title', 'recapSummary', 'continuityNotes', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['tenantId', 'ownerId', 'channelId', 'seriesId', 'episodeNumber', 'title', 'recapSummary', 'continuityNotes', 'status', 'legacyId', 'createdAt', 'updatedAt'])
         && isValidId(data.tenantId)
         && isValidId(data.ownerId)
         && isValidId(data.channelId)
@@ -287,33 +363,61 @@ service cloud.firestore {
         && (!('recapSummary' in data) || (data.recapSummary is string && data.recapSummary.size() <= 2000))
         && (!('continuityNotes' in data) || (data.continuityNotes is string && data.continuityNotes.size() <= 2000))
         && data.status in ['planned', 'drafted', 'rendered', 'published']
+        && (!('legacyId' in data) || (data.legacyId is int && data.legacyId >= 0))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVideoTemplate(data) {
+      return data.keys().hasAll(['ownerId', 'name', 'contentFormat', 'aspectRatio', 'durationSeconds', 'subtitleStyle', 'isSystem', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['tenantId', 'ownerId', 'name', 'contentFormat', 'aspectRatio', 'durationSeconds', 'subtitleStyle', 'presenterMode', 'templateConfigJson', 'isSystem', 'legacyId', 'createdAt', 'updatedAt'])
+        && (!('tenantId' in data) || (data.tenantId is string && data.tenantId.size() <= 128))
+        && isValidId(data.ownerId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.contentFormat in ['short', 'long_video', 'storyteller']
+        && data.aspectRatio in ['9:16', '16:9', '1:1']
+        && data.durationSeconds is int && data.durationSeconds >= 5 && data.durationSeconds <= 7200
+        && data.subtitleStyle in ['Bold', 'Minimal', 'High Contrast', 'None']
+        && (!('presenterMode' in data) || data.presenterMode in ['auto', 'character_only', 'photo_first'])
+        && (!('templateConfigJson' in data) || (data.templateConfigJson is string && data.templateConfigJson.size() <= 20000))
+        && data.isSystem is bool
+        && (!('legacyId' in data) || (data.legacyId is int && data.legacyId >= 0))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidMediaAsset(data) {
       return data.keys().hasAll(['tenantId', 'ownerId', 'channelId', 'assetType', 'rights', 'storagePath', 'createdAt'])
-        && data.keys().hasOnly(['tenantId', 'ownerId', 'channelId', 'assetType', 'rights', 'storagePath', 'createdAt'])
+        && data.keys().hasOnly(['tenantId', 'ownerId', 'channelId', 'projectId', 'assetType', 'mimeType', 'sizeBytes', 'sha256', 'rights', 'storagePath', 'legacyId', 'createdAt'])
         && isValidId(data.tenantId)
         && isValidId(data.ownerId)
         && isValidId(data.channelId)
+        && (!('projectId' in data) || (data.projectId is string && data.projectId.size() <= 128))
         && data.assetType in ['video', 'audio', 'image', 'subtitle']
+        && (!('mimeType' in data) || (data.mimeType is string && data.mimeType.size() <= 100))
+        && (!('sizeBytes' in data) || (data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 536870912))
+        && (!('sha256' in data) || (data.sha256 is string && data.sha256.size() <= 64))
         && data.rights in ['user_owned', 'licensed', 'original_ai']
         && data.storagePath is string && data.storagePath.size() >= 1 && data.storagePath.size() <= 500
+        && (!('legacyId' in data) || (data.legacyId is int && data.legacyId >= 0))
         && data.createdAt is timestamp;
     }
 
     function isValidJobRecord(data) {
       return data.keys().hasAll(['tenantId', 'ownerId', 'channelId', 'jobType', 'executionTarget', 'status', 'progress', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['tenantId', 'ownerId', 'channelId', 'jobType', 'executionTarget', 'status', 'progress', 'workerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['tenantId', 'ownerId', 'channelId', 'contentId', 'jobType', 'executionTarget', 'status', 'progress', 'workerId', 'scheduledAt', 'idempotencyKey', 'legacyId', 'createdAt', 'updatedAt'])
         && isValidId(data.tenantId)
         && isValidId(data.ownerId)
         && isValidId(data.channelId)
+        && (!('contentId' in data) || (data.contentId is string && data.contentId.size() <= 128))
         && data.jobType is string && data.jobType.size() >= 1 && data.jobType.size() <= 64
         && data.executionTarget in ['cloud', 'local_worker']
-        && data.status in ['pending', 'running', 'ready', 'published', 'failed', 'canceled']
+        && data.status in ['pending', 'scheduled', 'running', 'ready', 'published', 'paused_emergency', 'failed', 'canceled']
         && data.progress is int && data.progress >= 0 && data.progress <= 100
         && (!('workerId' in data) || (data.workerId is string && data.workerId.size() <= 128))
+        && (!('scheduledAt' in data) || (data.scheduledAt is string && data.scheduledAt.size() <= 64))
+        && (!('idempotencyKey' in data) || (data.idempotencyKey is string && data.idempotencyKey.size() <= 128))
+        && (!('legacyId' in data) || (data.legacyId is int && data.legacyId >= 0))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -325,7 +429,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'tenantId', 'ownerId', 'channelId', 'contentId', 'platform', 'platformPostId',
-          'platformUrl', 'privacyStatus', 'publishedAt', 'createdAt'
+          'platformUrl', 'privacyStatus', 'scheduledPublishAt', 'publishedAt', 'legacyId', 'createdAt'
         ])
         && (!('tenantId' in data) || (data.tenantId is string && data.tenantId.size() <= 128))
         && isValidId(data.ownerId)
@@ -335,13 +439,15 @@ service cloud.firestore {
         && data.platformPostId is string && data.platformPostId.size() >= 1 && data.platformPostId.size() <= 200
         && data.platformUrl is string && data.platformUrl.size() <= 500
         && data.privacyStatus is string && data.privacyStatus.size() <= 40
+        && (!('scheduledPublishAt' in data) || (data.scheduledPublishAt is string && data.scheduledPublishAt.size() <= 64))
         && data.publishedAt is string && data.publishedAt.size() >= 1 && data.publishedAt.size() <= 64
+        && (!('legacyId' in data) || (data.legacyId is int && data.legacyId >= 0))
         && data.createdAt is timestamp;
     }
 
     function isValidAnalyticsDaily(data) {
       return data.keys().hasAll(['tenantId', 'ownerId', 'channelId', 'dateKey', 'views', 'likes', 'comments', 'createdAt'])
-        && data.keys().hasOnly(['tenantId', 'ownerId', 'channelId', 'dateKey', 'views', 'likes', 'comments', 'createdAt'])
+        && data.keys().hasOnly(['tenantId', 'ownerId', 'channelId', 'dateKey', 'views', 'likes', 'comments', 'legacyId', 'createdAt'])
         && isValidId(data.tenantId)
         && isValidId(data.ownerId)
         && isValidId(data.channelId)
@@ -349,35 +455,38 @@ service cloud.firestore {
         && data.views is int && data.views >= 0
         && data.likes is int && data.likes >= 0
         && data.comments is int && data.comments >= 0
+        && (!('legacyId' in data) || (data.legacyId is int && data.legacyId >= 0))
         && data.createdAt is timestamp;
     }
 
     function isValidTrainingProfile(data) {
       return data.keys().hasAll(['tenantId', 'ownerId', 'name', 'baseProvider', 'baseModel', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['tenantId', 'ownerId', 'name', 'baseProvider', 'baseModel', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['tenantId', 'ownerId', 'name', 'baseProvider', 'baseModel', 'legacyId', 'createdAt', 'updatedAt'])
         && isValidId(data.tenantId)
         && isValidId(data.ownerId)
         && data.name is string && data.name.size() >= 2 && data.name.size() <= 80
         && data.baseProvider in ['gemini', 'ollama']
         && data.baseModel is string && data.baseModel.size() <= 120
+        && (!('legacyId' in data) || (data.legacyId is int && data.legacyId >= 0))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidTrainingExample(data) {
       return data.keys().hasAll(['tenantId', 'ownerId', 'profileId', 'promptText', 'completionText', 'createdAt'])
-        && data.keys().hasOnly(['tenantId', 'ownerId', 'profileId', 'promptText', 'completionText', 'createdAt'])
+        && data.keys().hasOnly(['tenantId', 'ownerId', 'profileId', 'promptText', 'completionText', 'legacyId', 'createdAt'])
         && isValidId(data.tenantId)
         && isValidId(data.ownerId)
         && isValidId(data.profileId)
         && data.promptText is string && data.promptText.size() >= 1 && data.promptText.size() <= 4000
         && data.completionText is string && data.completionText.size() >= 1 && data.completionText.size() <= 8000
+        && (!('legacyId' in data) || (data.legacyId is int && data.legacyId >= 0))
         && data.createdAt is timestamp;
     }
 
     function isValidKnowledgeChunk(data) {
       return data.keys().hasAll(['tenantId', 'ownerId', 'sourceType', 'content', 'createdAt'])
-        && data.keys().hasOnly(['tenantId', 'ownerId', 'channelId', 'sourceType', 'title', 'content', 'embeddingModel', 'createdAt'])
+        && data.keys().hasOnly(['tenantId', 'ownerId', 'channelId', 'sourceType', 'title', 'content', 'embeddingModel', 'legacyId', 'createdAt'])
         && isValidId(data.tenantId)
         && isValidId(data.ownerId)
         && (!('channelId' in data) || (data.channelId is string && data.channelId.size() <= 128))
@@ -385,35 +494,70 @@ service cloud.firestore {
         && (!('title' in data) || (data.title is string && data.title.size() <= 200))
         && data.content is string && data.content.size() >= 1 && data.content.size() <= 6000
         && (!('embeddingModel' in data) || (data.embeddingModel is string && data.embeddingModel.size() <= 120))
+        && (!('legacyId' in data) || (data.legacyId is int && data.legacyId >= 0))
         && data.createdAt is timestamp;
     }
 
     function isValidModelProvider(data) {
       return data.keys().hasAll(['tenantId', 'ownerId', 'providerType', 'defaultModel', 'enabled', 'updatedAt'])
-        && data.keys().hasOnly(['tenantId', 'ownerId', 'providerType', 'defaultModel', 'enabled', 'updatedAt'])
+        && data.keys().hasOnly(['tenantId', 'ownerId', 'providerType', 'defaultModel', 'enabled', 'legacyId', 'updatedAt'])
         && isValidId(data.tenantId)
         && isValidId(data.ownerId)
         && data.providerType in ['gemini', 'ollama']
         && data.defaultModel is string && data.defaultModel.size() <= 120
         && data.enabled is bool
+        && (!('legacyId' in data) || (data.legacyId is int && data.legacyId >= 0))
         && data.updatedAt is timestamp;
     }
 
     function isValidVoiceProfile(data) {
       return data.keys().hasAll(['tenantId', 'ownerId', 'name', 'provider', 'voiceId', 'createdAt'])
-        && data.keys().hasOnly(['tenantId', 'ownerId', 'name', 'provider', 'voiceId', 'language', 'createdAt'])
+        && data.keys().hasOnly(['tenantId', 'ownerId', 'channelId', 'name', 'provider', 'voiceId', 'language', 'legacyId', 'createdAt'])
         && isValidId(data.tenantId)
         && isValidId(data.ownerId)
+        && (!('channelId' in data) || (data.channelId is string && data.channelId.size() <= 128))
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
         && data.provider in ['gemini', 'elevenlabs', 'local_tts', 'piper', 'coqui']
         && data.voiceId is string && data.voiceId.size() >= 1 && data.voiceId.size() <= 80
         && (!('language' in data) || (data.language is string && data.language.size() <= 40))
+        && (!('legacyId' in data) || (data.legacyId is int && data.legacyId >= 0))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAgentRun(data) {
+      return data.keys().hasAll(['ownerId', 'channelId', 'triggerType', 'status', 'createdAt'])
+        && data.keys().hasOnly(['tenantId', 'ownerId', 'channelId', 'triggerType', 'provider', 'model', 'goal', 'status', 'summary', 'error', 'legacyId', 'createdAt', 'completedAt'])
+        && (!('tenantId' in data) || (data.tenantId is string && data.tenantId.size() <= 128))
+        && isValidId(data.ownerId)
+        && isValidId(data.channelId)
+        && data.triggerType is string && data.triggerType.size() >= 1 && data.triggerType.size() <= 64
+        && (!('provider' in data) || (data.provider is string && data.provider.size() <= 40))
+        && (!('model' in data) || (data.model is string && data.model.size() <= 120))
+        && (!('goal' in data) || (data.goal is string && data.goal.size() <= 1000))
+        && data.status in ['pending', 'running', 'completed', 'failed', 'canceled']
+        && (!('summary' in data) || (data.summary is string && data.summary.size() <= 8000))
+        && (!('error' in data) || (data.error is string && data.error.size() <= 2000))
+        && (!('legacyId' in data) || (data.legacyId is int && data.legacyId >= 0))
+        && data.createdAt is timestamp
+        && (!('completedAt' in data) || (data.completedAt is string && data.completedAt.size() <= 64));
+    }
+
+    function isValidAgentMessage(data) {
+      return data.keys().hasAll(['ownerId', 'channelId', 'role', 'text', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'channelId', 'role', 'text', 'provider', 'model', 'legacyId', 'createdAt'])
+        && isValidId(data.ownerId)
+        && isValidId(data.channelId)
+        && data.role in ['user', 'assistant', 'system']
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 12000
+        && (!('provider' in data) || (data.provider is string && data.provider.size() <= 40))
+        && (!('model' in data) || (data.model is string && data.model.size() <= 120))
+        && (!('legacyId' in data) || (data.legacyId is int && data.legacyId >= 0))
         && data.createdAt is timestamp;
     }
 
     function isValidUsageLedgerEntry(data) {
       return data.keys().hasAll(['tenantId', 'ownerId', 'provider', 'operation', 'createdAt'])
-        && data.keys().hasOnly(['tenantId', 'ownerId', 'provider', 'model', 'operation', 'inputTokens', 'outputTokens', 'createdAt'])
+        && data.keys().hasOnly(['tenantId', 'ownerId', 'provider', 'model', 'operation', 'inputTokens', 'outputTokens', 'legacyId', 'createdAt'])
         && isValidId(data.tenantId)
         && isValidId(data.ownerId)
         && data.provider is string && data.provider.size() >= 1 && data.provider.size() <= 40
@@ -421,40 +565,76 @@ service cloud.firestore {
         && data.operation is string && data.operation.size() >= 1 && data.operation.size() <= 80
         && (!('inputTokens' in data) || (data.inputTokens is int && data.inputTokens >= 0))
         && (!('outputTokens' in data) || (data.outputTokens is int && data.outputTokens >= 0))
+        && (!('legacyId' in data) || (data.legacyId is int && data.legacyId >= 0))
         && data.createdAt is timestamp;
     }
 
     function isValidDailyReport(data) {
       return data.keys().hasAll(['tenantId', 'ownerId', 'reportDate', 'recipientEmail', 'deliveryStatus', 'createdAt'])
-        && data.keys().hasOnly(['tenantId', 'ownerId', 'reportDate', 'recipientEmail', 'deliveryStatus', 'createdAt'])
+        && data.keys().hasOnly(['tenantId', 'ownerId', 'reportDate', 'recipientEmail', 'deliveryStatus', 'legacyId', 'createdAt'])
         && isValidId(data.tenantId)
         && isValidId(data.ownerId)
         && data.reportDate is string && data.reportDate.size() == 10
         && data.recipientEmail is string && data.recipientEmail.size() >= 3 && data.recipientEmail.size() <= 254
-        && data.deliveryStatus in ['generated', 'sent', 'failed', 'skipped']
+        && data.deliveryStatus in ['pending', 'generated', 'stored_in_app', 'sent', 'delivered', 'failed', 'skipped']
+        && (!('legacyId' in data) || (data.legacyId is int && data.legacyId >= 0))
         && data.createdAt is timestamp;
     }
 
     function isValidAuditLog(data) {
       return data.keys().hasAll(['tenantId', 'actorUid', 'action', 'resourceType', 'createdAt'])
-        && data.keys().hasOnly(['tenantId', 'actorUid', 'action', 'resourceType', 'createdAt'])
+        && data.keys().hasOnly(['tenantId', 'actorUid', 'action', 'resourceType', 'legacyId', 'createdAt'])
         && isValidId(data.tenantId)
         && isValidId(data.actorUid)
         && data.action is string && data.action.size() >= 1 && data.action.size() <= 120
         && data.resourceType is string && data.resourceType.size() >= 1 && data.resourceType.size() <= 80
+        && (!('legacyId' in data) || (data.legacyId is int && data.legacyId >= 0))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSystemLog(data) {
+      return data.keys().hasAll(['ownerId', 'level', 'component', 'message', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'level', 'component', 'message', 'channelId', 'legacyId', 'createdAt'])
+        && isValidId(data.ownerId)
+        && data.level in ['debug', 'info', 'warn', 'warning', 'error', 'critical']
+        && data.component is string && data.component.size() >= 1 && data.component.size() <= 100
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 4000
+        && (!('channelId' in data) || (data.channelId is string && data.channelId.size() <= 128))
+        && (!('legacyId' in data) || (data.legacyId is int && data.legacyId >= 0))
         && data.createdAt is timestamp;
     }
 
     function isValidNotification(data) {
       return data.keys().hasAll(['tenantId', 'ownerId', 'severity', 'title', 'message', 'read', 'createdAt'])
-        && data.keys().hasOnly(['tenantId', 'ownerId', 'severity', 'title', 'message', 'read', 'createdAt'])
+        && data.keys().hasOnly(['tenantId', 'ownerId', 'severity', 'title', 'message', 'read', 'legacyId', 'createdAt'])
         && isValidId(data.tenantId)
         && isValidId(data.ownerId)
         && data.severity in ['info', 'warning', 'error', 'critical']
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 180
         && data.message is string && data.message.size() >= 1 && data.message.size() <= 1000
         && data.read is bool
+        && (!('legacyId' in data) || (data.legacyId is int && data.legacyId >= 0))
         && data.createdAt is timestamp;
+    }
+
+    // Strict Server-Only Vaults & Operational State (NEVER accessible to client SDK)
+    match /channelCredentials/{credentialId} {
+      allow read, write: if false;
+    }
+    match /adminCredentials/{credentialId} {
+      allow read, write: if false;
+    }
+    match /oauthNonces/{nonceId} {
+      allow read, write: if false;
+    }
+    match /systemState/{stateId} {
+      allow read, write: if false;
+    }
+    match /dataDeletionRequests/{requestId} {
+      allow read, write: if false;
+    }
+    match /schemaMigrations/{version} {
+      allow read, write: if false;
     }
 
     // /admins/{adminId}
@@ -477,7 +657,7 @@ service cloud.firestore {
 
     // /tenants/{tenantId}
     match /tenants/{tenantId} {
-      allow get: if isValidId(tenantId) && (isOwner(existing().ownerId) || isAdmin());
+      allow get: if isValidId(tenantId) && (isOwner(existing().ownerId) || isAdmin() || isTenantMember(tenantId));
       allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isAdmin());
       allow create: if isValidId(tenantId)
         && isValidTenant(incoming())
@@ -494,12 +674,12 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (isAdmin() || (
           isOwner(existing().ownerId)
-          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'dailyPublishLimit', 'emergencyStop', 'reportEmail', 'updatedAt'])
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'slug', 'dailyPublishLimit', 'emergencyStop', 'reportEmail', 'reportTimezone', 'updatedAt'])
         ));
       allow delete: if isValidId(tenantId) && (isOwner(existing().ownerId) || isAdmin());
     }
 
-    // /tenantMembers/{memberId}
+    // /tenantMembers/{memberId} (deterministic ID: {tenantId}_{uid})
     match /tenantMembers/{memberId} {
       allow get: if isValidId(memberId) && (isOwner(existing().uid) || isAdmin() || (
         isVerified()
@@ -510,6 +690,7 @@ service cloud.firestore {
       allow create: if isValidId(memberId)
         && isValidTenantMember(incoming())
         && isVerified()
+        && memberId == (incoming().tenantId + '_' + incoming().uid)
         && incoming().invitedBy == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
@@ -535,12 +716,7 @@ service cloud.firestore {
       allow delete: if isValidId(memberId) && isAdmin();
     }
 
-    // /channelCredentials/{credentialId} - Strict Server-Only Vault (Never exposed to client SDK)
-    match /channelCredentials/{credentialId} {
-      allow read, write: if false;
-    }
-
-    // /users/{userId} - PII isolated to owner or admin
+    // /users/{userId} - PII isolated to owner or admin; no passwords
     match /users/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isAdmin();
@@ -612,8 +788,9 @@ service cloud.firestore {
             isOwner(userId)
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'simulationMode', 'automationEnabled', 'freeTierOnly',
-              'llmProvider', 'geminiModel', 'ollamaUrl', 'ollamaModel', 'ttsProvider', 'ttsVoice',
-              'routingMode', 'ollamaTimeoutMs', 'reportEmail', 'dailyReportEnabled', 'emergencyStop',
+              'llmProvider', 'geminiModel', 'ollamaUrl', 'ollamaModel', 'ttsProvider', 'ttsVoice', 'ttsEffect',
+              'presenterMode', 'routingMode', 'ollamaTimeoutMs', 'cloudFallbackEnabled', 'localFallbackEnabled',
+              'reportEmail', 'dailyReportEnabled', 'emergencyStop', 'metaFbAppId', 'metaFbConfigId', 'timezone',
               'updatedAt'
             ])
           )
@@ -635,13 +812,52 @@ service cloud.firestore {
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && (isAdmin() || isOwner(existing().ownerId));
+        && (
+          isAdmin()
+          || (
+            isOwner(existing().ownerId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'simulationMode', 'automationEnabled', 'freeTierOnly',
+              'llmProvider', 'geminiModel', 'ollamaUrl', 'ollamaModel', 'ttsProvider', 'ttsVoice', 'ttsEffect',
+              'presenterMode', 'routingMode', 'ollamaTimeoutMs', 'cloudFallbackEnabled', 'localFallbackEnabled',
+              'reportEmail', 'dailyReportEnabled', 'emergencyStop', 'metaFbAppId', 'metaFbConfigId', 'timezone',
+              'updatedAt'
+            ])
+          )
+        );
       allow delete: if isValidId(settingId) && isTenantOwnerOrAdmin(existing());
+    }
+
+    // /niches/{nicheId}
+    match /niches/{nicheId} {
+      allow get: if isValidId(nicheId) && isTenantOwnerMemberOrAdmin(existing());
+      allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow create: if isValidId(nicheId)
+        && isValidNiche(incoming())
+        && isVerified()
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(nicheId)
+        && isValidNiche(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isOwner(existing().ownerId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'tenantId', 'name', 'description', 'sensitivity', 'researchRulesJson', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(nicheId) && isTenantOwnerOrAdmin(existing());
     }
 
     // /channels/{channelId}
     match /channels/{channelId} {
-      allow get: if isValidId(channelId) && (isOwner(existing().ownerId) || isAdmin());
+      allow get: if isValidId(channelId) && isTenantOwnerMemberOrAdmin(existing());
       allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isAdmin());
       allow create: if isValidId(channelId)
         && isValidChannel(incoming())
@@ -661,21 +877,22 @@ service cloud.firestore {
             isOwner(existing().ownerId)
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'tenantId', 'name', 'nicheName', 'language', 'audience',
-              'contentKind', 'contentFormat', 'defaultPrivacyStatus',
+              'style', 'contentKind', 'contentFormat', 'defaultPrivacyStatus', 'executionPreference',
               'contentBrief', 'preferredFeedUrl', 'tone',
-              'durationSeconds', 'subtitleStyle', 'postsPerDay',
-              'publishWindowStart', 'publishWindowEnd', 'timezone',
+              'durationSeconds', 'voice', 'subtitleStyle', 'postsPerDay', 'preferredTimesJson',
+              'publishWindowStart', 'publishWindowEnd', 'timezone', 'scheduleTimerTime',
+              'automationMode', 'approvalRequired', 'seriesMemoryJson',
               'agentEnabled', 'agentGoal', 'agentAutoApprove', 'active',
               'updatedAt'
             ])
           )
         );
-      allow delete: if isValidId(channelId) && (isOwner(existing().ownerId) || isAdmin());
+      allow delete: if isValidId(channelId) && isTenantOwnerOrAdmin(existing());
     }
 
     // /workerDevices/{deviceId}
     match /workerDevices/{deviceId} {
-      allow get: if isValidId(deviceId) && (isTenantOwnerOrAdmin(existing()) || isOwner(existing().workerUid));
+      allow get: if isValidId(deviceId) && (isTenantOwnerMemberOrAdmin(existing()) || isOwner(existing().workerUid));
       allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || resource.data.workerUid == request.auth.uid || isAdmin());
       allow create: if isValidId(deviceId)
         && isValidWorkerDevice(incoming())
@@ -692,7 +909,10 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           isAdmin()
-          || isOwner(existing().ownerId)
+          || (
+            isOwner(existing().ownerId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['deviceName', 'status', 'activeOllamaModel', 'renderProgress', 'lastHeartbeatAt', 'updatedAt'])
+          )
           || (
             isOwner(existing().workerUid)
             && existing().status != 'revoked'
@@ -704,7 +924,7 @@ service cloud.firestore {
 
     // /trends/{trendId}
     match /trends/{trendId} {
-      allow get: if isValidId(trendId) && (isOwner(existing().ownerId) || isAdmin());
+      allow get: if isValidId(trendId) && isTenantOwnerOrAdmin(existing());
       allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isAdmin());
       allow create: if isValidId(trendId)
         && isValidResearchTrend(incoming())
@@ -712,13 +932,7 @@ service cloud.firestore {
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && (
-          incoming().channelId == ''
-          || (
-            exists(/databases/$(database)/documents/channels/$(incoming().channelId))
-            && get(/databases/$(database)/documents/channels/$(incoming().channelId)).data.ownerId == request.auth.uid
-          )
-        );
+        && (incoming().channelId == '' || ownsChannel(incoming().channelId));
       allow update: if isValidId(trendId)
         && isValidResearchTrend(incoming())
         && incoming().ownerId == existing().ownerId
@@ -730,16 +944,16 @@ service cloud.firestore {
           || (
             isOwner(existing().ownerId)
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'reviewStatus', 'topic', 'verified', 'summary', 'updatedAt'
+              'reviewStatus', 'reviewedAt', 'topic', 'verified', 'summary', 'updatedAt'
             ])
           )
         );
-      allow delete: if isValidId(trendId) && (isOwner(existing().ownerId) || isAdmin());
+      allow delete: if isValidId(trendId) && isTenantOwnerOrAdmin(existing());
     }
 
     // /contentDrafts/{draftId} and /videoProjects/{projectId}
     match /contentDrafts/{draftId} {
-      allow get: if isValidId(draftId) && (isOwner(existing().ownerId) || isAdmin());
+      allow get: if isValidId(draftId) && isTenantOwnerMemberOrAdmin(existing());
       allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isAdmin());
       allow create: if isValidId(draftId)
         && isValidContentDraft(incoming())
@@ -747,8 +961,7 @@ service cloud.firestore {
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && exists(/databases/$(database)/documents/channels/$(incoming().channelId))
-        && get(/databases/$(database)/documents/channels/$(incoming().channelId)).data.ownerId == request.auth.uid;
+        && ownsChannel(incoming().channelId);
       allow update: if isValidId(draftId)
         && isValidContentDraft(incoming())
         && incoming().ownerId == existing().ownerId
@@ -762,18 +975,20 @@ service cloud.firestore {
             && existing().status != 'published'
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'tenantId', 'title', 'hook', 'topic', 'language', 'contentFormat', 'aspectRatio',
-              'durationSeconds', 'tone', 'script', 'description', 'hashtags', 'subtitleStyle',
-              'captionText', 'approvalStatus', 'status', 'stagedVideoUrl', 'stagedStoragePath',
+              'durationSeconds', 'tone', 'script', 'description', 'hashtags',
+              'scenesJson', 'chaptersJson', 'seriesId', 'episodeNumber', 'qualityChecked',
+              'privacyStatus', 'presenterMode', 'subtitleStyle',
+              'captionText', 'approvalStatus', 'approvedAt', 'status', 'stagedVideoUrl', 'stagedStoragePath',
               'batchId', 'waveIndex', 'autoRender', 'includeNarration', 'autoPublish',
-              'scheduledPublishAt', 'providerName', 'modelId', 'updatedAt'
+              'generateAt', 'scheduledPublishAt', 'providerName', 'modelId', 'updatedAt'
             ])
           )
         );
-      allow delete: if isValidId(draftId) && (isOwner(existing().ownerId) || isAdmin());
+      allow delete: if isValidId(draftId) && isTenantOwnerOrAdmin(existing());
     }
 
     match /videoProjects/{projectId} {
-      allow get: if isValidId(projectId) && isTenantOwnerOrAdmin(existing());
+      allow get: if isValidId(projectId) && isTenantOwnerMemberOrAdmin(existing());
       allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isAdmin());
       allow create: if isValidId(projectId)
         && isValidContentDraft(incoming())
@@ -781,28 +996,43 @@ service cloud.firestore {
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && exists(/databases/$(database)/documents/channels/$(incoming().channelId))
-        && get(/databases/$(database)/documents/channels/$(incoming().channelId)).data.ownerId == request.auth.uid;
+        && ownsChannel(incoming().channelId);
       allow update: if isValidId(projectId)
         && isValidContentDraft(incoming())
         && incoming().ownerId == existing().ownerId
         && incoming().channelId == existing().channelId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && (isAdmin() || (isOwner(existing().ownerId) && existing().status != 'published'));
+        && (
+          isAdmin()
+          || (
+            isOwner(existing().ownerId)
+            && existing().status != 'published'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'tenantId', 'title', 'hook', 'topic', 'language', 'contentFormat', 'aspectRatio',
+              'durationSeconds', 'tone', 'script', 'description', 'hashtags',
+              'scenesJson', 'chaptersJson', 'seriesId', 'episodeNumber', 'qualityChecked',
+              'privacyStatus', 'presenterMode', 'subtitleStyle',
+              'captionText', 'approvalStatus', 'approvedAt', 'status', 'stagedVideoUrl', 'stagedStoragePath',
+              'batchId', 'waveIndex', 'autoRender', 'includeNarration', 'autoPublish',
+              'generateAt', 'scheduledPublishAt', 'providerName', 'modelId', 'updatedAt'
+            ])
+          )
+        );
       allow delete: if isValidId(projectId) && isTenantOwnerOrAdmin(existing());
     }
 
     // /videoEpisodes/{episodeId}
     match /videoEpisodes/{episodeId} {
-      allow get: if isValidId(episodeId) && isTenantOwnerOrAdmin(existing());
+      allow get: if isValidId(episodeId) && isTenantOwnerMemberOrAdmin(existing());
       allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isAdmin());
       allow create: if isValidId(episodeId)
         && isValidVideoEpisode(incoming())
         && isVerified()
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && ownsChannel(incoming().channelId);
       allow update: if isValidId(episodeId)
         && isValidVideoEpisode(incoming())
         && incoming().tenantId == existing().tenantId
@@ -810,32 +1040,74 @@ service cloud.firestore {
         && incoming().channelId == existing().channelId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && (isAdmin() || isOwner(existing().ownerId));
+        && (
+          isAdmin()
+          || (
+            isOwner(existing().ownerId)
+            && existing().status != 'published'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'recapSummary', 'continuityNotes', 'status', 'updatedAt'
+            ])
+          )
+        );
       allow delete: if isValidId(episodeId) && isTenantOwnerOrAdmin(existing());
+    }
+
+    // /videoTemplates/{templateId}
+    match /videoTemplates/{templateId} {
+      allow get: if isValidId(templateId) && (isTenantOwnerOrAdmin(existing()) || (isVerified() && existing().isSystem == true));
+      allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || resource.data.isSystem == true || isAdmin());
+      allow create: if isValidId(templateId)
+        && isValidVideoTemplate(incoming())
+        && isVerified()
+        && incoming().ownerId == request.auth.uid
+        && (incoming().isSystem == false || isAdmin())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(templateId)
+        && isValidVideoTemplate(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isOwner(existing().ownerId)
+            && existing().isSystem == false
+            && incoming().isSystem == false
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'tenantId', 'name', 'contentFormat', 'aspectRatio', 'durationSeconds',
+              'subtitleStyle', 'presenterMode', 'templateConfigJson', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(templateId) && (isAdmin() || (isOwner(existing().ownerId) && existing().isSystem == false));
     }
 
     // /assets/{assetId}
     match /assets/{assetId} {
-      allow get: if isValidId(assetId) && isTenantOwnerOrAdmin(existing());
+      allow get: if isValidId(assetId) && isTenantOwnerMemberOrAdmin(existing());
       allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isAdmin());
       allow create: if isValidId(assetId)
         && isValidMediaAsset(incoming())
         && isVerified()
         && incoming().ownerId == request.auth.uid
-        && incoming().createdAt == request.time;
+        && incoming().createdAt == request.time
+        && ownsChannel(incoming().channelId);
       allow delete: if isValidId(assetId) && isTenantOwnerOrAdmin(existing());
     }
 
     // /jobs/{jobId}, /renderJobs/{jobId}, /publishJobs/{jobId}
     match /jobs/{jobId} {
-      allow get: if isValidId(jobId) && isTenantOwnerOrAdmin(existing());
+      allow get: if isValidId(jobId) && isTenantOwnerMemberOrAdmin(existing());
       allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isAdmin());
       allow create: if isValidId(jobId)
         && isValidJobRecord(incoming())
         && isVerified()
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && ownsChannel(incoming().channelId);
       allow update: if isValidId(jobId)
         && isValidJobRecord(incoming())
         && incoming().tenantId == existing().tenantId
@@ -843,117 +1115,277 @@ service cloud.firestore {
         && incoming().channelId == existing().channelId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && (isAdmin() || isOwner(existing().ownerId));
+        && (
+          isAdmin()
+          || (
+            isOwner(existing().ownerId)
+            && !(existing().status in ['published', 'canceled'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'progress', 'workerId', 'scheduledAt', 'updatedAt'])
+          )
+        );
       allow delete: if isValidId(jobId) && isTenantOwnerOrAdmin(existing());
     }
 
     match /renderJobs/{jobId} {
-      allow get: if isValidId(jobId) && isTenantOwnerOrAdmin(existing());
+      allow get: if isValidId(jobId) && isTenantOwnerMemberOrAdmin(existing());
       allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isAdmin());
-      allow create: if isValidId(jobId) && isValidJobRecord(incoming()) && isVerified() && incoming().ownerId == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
-      allow update: if isValidId(jobId) && isValidJobRecord(incoming()) && incoming().tenantId == existing().tenantId && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && (isAdmin() || isOwner(existing().ownerId));
+      allow create: if isValidId(jobId)
+        && isValidJobRecord(incoming())
+        && isVerified()
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && ownsChannel(incoming().channelId);
+      allow update: if isValidId(jobId)
+        && isValidJobRecord(incoming())
+        && incoming().tenantId == existing().tenantId
+        && incoming().ownerId == existing().ownerId
+        && incoming().channelId == existing().channelId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isOwner(existing().ownerId)
+            && !(existing().status in ['published', 'canceled'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'progress', 'workerId', 'scheduledAt', 'updatedAt'])
+          )
+        );
       allow delete: if isValidId(jobId) && isTenantOwnerOrAdmin(existing());
     }
 
     match /publishJobs/{jobId} {
-      allow get: if isValidId(jobId) && isTenantOwnerOrAdmin(existing());
+      allow get: if isValidId(jobId) && isTenantOwnerMemberOrAdmin(existing());
       allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isAdmin());
-      allow create: if isValidId(jobId) && isValidJobRecord(incoming()) && isVerified() && incoming().ownerId == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
-      allow update: if isValidId(jobId) && isValidJobRecord(incoming()) && incoming().tenantId == existing().tenantId && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && (isAdmin() || isOwner(existing().ownerId));
+      allow create: if isValidId(jobId)
+        && isValidJobRecord(incoming())
+        && isVerified()
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && ownsChannel(incoming().channelId);
+      allow update: if isValidId(jobId)
+        && isValidJobRecord(incoming())
+        && incoming().tenantId == existing().tenantId
+        && incoming().ownerId == existing().ownerId
+        && incoming().channelId == existing().channelId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isOwner(existing().ownerId)
+            && !(existing().status in ['published', 'canceled'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'progress', 'workerId', 'scheduledAt', 'updatedAt'])
+          )
+        );
       allow delete: if isValidId(jobId) && isTenantOwnerOrAdmin(existing());
     }
 
     // /publishedPosts/{postId} and /publishRecords/{recordId}
     match /publishedPosts/{postId} {
-      allow get: if isValidId(postId) && (isOwner(existing().ownerId) || isAdmin());
+      allow get: if isValidId(postId) && isTenantOwnerMemberOrAdmin(existing());
       allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isAdmin());
       allow create: if isValidId(postId)
         && isValidPublishedPost(incoming())
         && isVerified()
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
-        && exists(/databases/$(database)/documents/channels/$(incoming().channelId))
-        && get(/databases/$(database)/documents/channels/$(incoming().channelId)).data.ownerId == request.auth.uid
+        && ownsChannel(incoming().channelId)
         && exists(/databases/$(database)/documents/contentDrafts/$(incoming().contentId))
         && get(/databases/$(database)/documents/contentDrafts/$(incoming().contentId)).data.ownerId == request.auth.uid;
       allow update: if isValidId(postId)
         && isValidPublishedPost(incoming())
         && isAdmin()
         && incoming().ownerId == existing().ownerId
-        && incoming().createdAt == existing().createdAt;
-      allow delete: if isValidId(postId) && (isOwner(existing().ownerId) || isAdmin());
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['privacyStatus', 'platformUrl', 'scheduledPublishAt']);
+      allow delete: if isValidId(postId) && isTenantOwnerOrAdmin(existing());
     }
 
     match /publishRecords/{recordId} {
-      allow get: if isValidId(recordId) && isTenantOwnerOrAdmin(existing());
+      allow get: if isValidId(recordId) && isTenantOwnerMemberOrAdmin(existing());
       allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isAdmin());
       allow create: if isValidId(recordId)
         && isValidPublishedPost(incoming())
         && isVerified()
         && incoming().ownerId == request.auth.uid
-        && incoming().createdAt == request.time;
-      allow update: if isValidId(recordId) && isValidPublishedPost(incoming()) && isAdmin() && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt;
+        && incoming().createdAt == request.time
+        && ownsChannel(incoming().channelId);
+      allow update: if isValidId(recordId)
+        && isValidPublishedPost(incoming())
+        && isAdmin()
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['privacyStatus', 'platformUrl', 'scheduledPublishAt']);
       allow delete: if isValidId(recordId) && isAdmin();
     }
 
     // /analyticsDaily/{snapshotId}
     match /analyticsDaily/{snapshotId} {
-      allow get: if isValidId(snapshotId) && isTenantOwnerOrAdmin(existing());
+      allow get: if isValidId(snapshotId) && isTenantOwnerMemberOrAdmin(existing());
       allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isAdmin());
-      allow create: if isValidId(snapshotId) && isValidAnalyticsDaily(incoming()) && isVerified() && incoming().ownerId == request.auth.uid && incoming().createdAt == request.time;
+      allow create: if isValidId(snapshotId)
+        && isValidAnalyticsDaily(incoming())
+        && isVerified()
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && ownsChannel(incoming().channelId);
       allow delete: if isValidId(snapshotId) && isTenantOwnerOrAdmin(existing());
     }
 
     // /trainingProfiles/{profileId} and /trainingExamples/{exampleId}
     match /trainingProfiles/{profileId} {
-      allow get: if isValidId(profileId) && isTenantOwnerOrAdmin(existing());
+      allow get: if isValidId(profileId) && isTenantOwnerMemberOrAdmin(existing());
       allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isAdmin());
-      allow create: if isValidId(profileId) && isValidTrainingProfile(incoming()) && isVerified() && incoming().ownerId == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
-      allow update: if isValidId(profileId) && isValidTrainingProfile(incoming()) && incoming().tenantId == existing().tenantId && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && isTenantOwnerOrAdmin(existing());
+      allow create: if isValidId(profileId)
+        && isValidTrainingProfile(incoming())
+        && isVerified()
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(profileId)
+        && isValidTrainingProfile(incoming())
+        && incoming().tenantId == existing().tenantId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isOwner(existing().ownerId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'baseProvider', 'baseModel', 'updatedAt'])
+          )
+        );
       allow delete: if isValidId(profileId) && isTenantOwnerOrAdmin(existing());
     }
 
     match /trainingExamples/{exampleId} {
-      allow get: if isValidId(exampleId) && isTenantOwnerOrAdmin(existing());
+      allow get: if isValidId(exampleId) && isTenantOwnerMemberOrAdmin(existing());
       allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isAdmin());
-      allow create: if isValidId(exampleId) && isValidTrainingExample(incoming()) && isVerified() && incoming().ownerId == request.auth.uid && incoming().createdAt == request.time;
+      allow create: if isValidId(exampleId)
+        && isValidTrainingExample(incoming())
+        && isVerified()
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/trainingProfiles/$(incoming().profileId))
+        && get(/databases/$(database)/documents/trainingProfiles/$(incoming().profileId)).data.ownerId == request.auth.uid;
       allow delete: if isValidId(exampleId) && isTenantOwnerOrAdmin(existing());
     }
 
     // /knowledgeChunks/{chunkId}
     match /knowledgeChunks/{chunkId} {
-      allow get: if isValidId(chunkId) && isTenantOwnerOrAdmin(existing());
+      allow get: if isValidId(chunkId) && isTenantOwnerMemberOrAdmin(existing());
       allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isAdmin());
-      allow create: if isValidId(chunkId) && isValidKnowledgeChunk(incoming()) && isVerified() && incoming().ownerId == request.auth.uid && incoming().createdAt == request.time;
+      allow create: if isValidId(chunkId)
+        && isValidKnowledgeChunk(incoming())
+        && isVerified()
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && (!('channelId' in incoming()) || incoming().channelId == '' || ownsChannel(incoming().channelId));
       allow delete: if isValidId(chunkId) && isTenantOwnerOrAdmin(existing());
     }
 
     // /modelProviders/{providerId} and /voiceProfiles/{profileId}
     match /modelProviders/{providerId} {
-      allow get: if isValidId(providerId) && isTenantOwnerOrAdmin(existing());
+      allow get: if isValidId(providerId) && isTenantOwnerMemberOrAdmin(existing());
       allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isAdmin());
-      allow create: if isValidId(providerId) && isValidModelProvider(incoming()) && isVerified() && incoming().ownerId == request.auth.uid && incoming().updatedAt == request.time;
-      allow update: if isValidId(providerId) && isValidModelProvider(incoming()) && incoming().tenantId == existing().tenantId && incoming().ownerId == existing().ownerId && incoming().updatedAt == request.time && isTenantOwnerOrAdmin(existing());
+      allow create: if isValidId(providerId)
+        && isValidModelProvider(incoming())
+        && isVerified()
+        && incoming().ownerId == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(providerId)
+        && isValidModelProvider(incoming())
+        && incoming().tenantId == existing().tenantId
+        && incoming().ownerId == existing().ownerId
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isOwner(existing().ownerId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['providerType', 'defaultModel', 'enabled', 'updatedAt'])
+          )
+        );
       allow delete: if isValidId(providerId) && isTenantOwnerOrAdmin(existing());
     }
 
     match /voiceProfiles/{profileId} {
-      allow get: if isValidId(profileId) && isTenantOwnerOrAdmin(existing());
+      allow get: if isValidId(profileId) && isTenantOwnerMemberOrAdmin(existing());
       allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isAdmin());
-      allow create: if isValidId(profileId) && isValidVoiceProfile(incoming()) && isVerified() && incoming().ownerId == request.auth.uid && incoming().createdAt == request.time;
+      allow create: if isValidId(profileId)
+        && isValidVoiceProfile(incoming())
+        && isVerified()
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && (!('channelId' in incoming()) || incoming().channelId == '' || ownsChannel(incoming().channelId));
       allow delete: if isValidId(profileId) && isTenantOwnerOrAdmin(existing());
     }
 
-    // /usageLedger/{entryId}, /dailyReports/{reportId}, /auditLogs/{logId} - Immutable Operational Ledgers
+    // /agentRuns/{runId} and Master-Gated subcollection /messages/{messageId}
+    match /agentRuns/{runId} {
+      allow get: if isValidId(runId) && isTenantOwnerMemberOrAdmin(existing());
+      allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow create: if isValidId(runId)
+        && isValidAgentRun(incoming())
+        && isVerified()
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && ownsChannel(incoming().channelId);
+      allow update: if isValidId(runId)
+        && isValidAgentRun(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().channelId == existing().channelId
+        && incoming().createdAt == existing().createdAt
+        && (
+          isAdmin()
+          || (
+            isOwner(existing().ownerId)
+            && !(existing().status in ['completed', 'failed', 'canceled'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'summary', 'error', 'completedAt'])
+          )
+        );
+      allow delete: if isValidId(runId) && isTenantOwnerOrAdmin(existing());
+
+      match /messages/{messageId} {
+        allow get: if isValidId(runId) && isValidId(messageId) && isVerified() && (
+          isAdmin()
+          || (
+            exists(/databases/$(database)/documents/agentRuns/$(runId))
+            && get(/databases/$(database)/documents/agentRuns/$(runId)).data.ownerId == request.auth.uid
+          )
+        );
+        allow list: if isValidId(runId) && isVerified() && (
+          isAdmin()
+          || (
+            exists(/databases/$(database)/documents/agentRuns/$(runId))
+            && get(/databases/$(database)/documents/agentRuns/$(runId)).data.ownerId == request.auth.uid
+            && resource.data.ownerId == request.auth.uid
+          )
+        );
+        allow create: if isValidId(runId)
+          && isValidId(messageId)
+          && isValidAgentMessage(incoming())
+          && isVerified()
+          && incoming().ownerId == request.auth.uid
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/agentRuns/$(runId))
+          && get(/databases/$(database)/documents/agentRuns/$(runId)).data.ownerId == request.auth.uid
+          && incoming().channelId == get(/databases/$(database)/documents/agentRuns/$(runId)).data.channelId;
+        allow delete: if isValidId(runId) && isValidId(messageId) && isAdmin();
+      }
+    }
+
+    // /usageLedger/{entryId}, /dailyReports/{reportId}, /auditLogs/{logId}, /systemLogs/{logId}
     match /usageLedger/{entryId} {
-      allow get: if isValidId(entryId) && isTenantOwnerOrAdmin(existing());
+      allow get: if isValidId(entryId) && isTenantOwnerMemberOrAdmin(existing());
       allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isAdmin());
       allow create: if isValidId(entryId) && isValidUsageLedgerEntry(incoming()) && isVerified() && incoming().ownerId == request.auth.uid && incoming().createdAt == request.time;
       allow delete: if isValidId(entryId) && isAdmin();
     }
 
     match /dailyReports/{reportId} {
-      allow get: if isValidId(reportId) && isTenantOwnerOrAdmin(existing());
+      allow get: if isValidId(reportId) && isTenantOwnerMemberOrAdmin(existing());
       allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isAdmin());
       allow create: if isValidId(reportId) && isValidDailyReport(incoming()) && isVerified() && incoming().ownerId == request.auth.uid && incoming().createdAt == request.time;
       allow delete: if isValidId(reportId) && isAdmin();
@@ -966,9 +1398,16 @@ service cloud.firestore {
       allow delete: if isValidId(logId) && isAdmin();
     }
 
+    match /systemLogs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(logId) && isValidSystemLog(incoming()) && isAdmin() && incoming().createdAt == request.time;
+      allow delete: if isValidId(logId) && isAdmin();
+    }
+
     // /notifications/{notificationId}
     match /notifications/{notificationId} {
-      allow get: if isValidId(notificationId) && isTenantOwnerOrAdmin(existing());
+      allow get: if isValidId(notificationId) && isTenantOwnerMemberOrAdmin(existing());
       allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isAdmin());
       allow create: if isValidId(notificationId) && isValidNotification(incoming()) && isVerified() && incoming().ownerId == request.auth.uid && incoming().createdAt == request.time;
       allow update: if isValidId(notificationId)
