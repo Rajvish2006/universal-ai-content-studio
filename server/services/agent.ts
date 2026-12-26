@@ -389,8 +389,22 @@ interface ChannelRow {
   agent_enabled?: number;
   agent_goal?: string;
   agent_auto_approve?: number;
+  approval_required?: number;
+  publishing_mode?: string;
   training_profile_id?: number | null;
   active: number;
+}
+
+export function isFullAutoPublishingAllowed(channel: {
+  publishing_mode?: string | null;
+  approval_required?: number | boolean | null;
+}): boolean {
+  const mode = String(channel.publishing_mode || 'review');
+  const approvalRequired =
+    channel.approval_required === undefined || channel.approval_required === null
+      ? true
+      : Boolean(Number(channel.approval_required));
+  return mode === 'full_auto' && !approvalRequired;
 }
 
 function buildAnalyticsGuidance(
@@ -580,7 +594,9 @@ function createAgentToolset(
             posts_per_day: channel.posts_per_day,
             publish_window: `${channel.publish_window_start}-${channel.publish_window_end}`,
             automation_mode: channel.automation_mode || 'manual',
-            agent_auto_approve: Boolean(channel.agent_auto_approve || channel.automation_mode === 'auto' || options?.allowAutoApproveOverride),
+            publishing_mode: channel.publishing_mode || 'review',
+            approval_required: channel.approval_required === undefined ? true : Boolean(Number(channel.approval_required)),
+            agent_auto_approve: isFullAutoPublishingAllowed(channel),
           },
           plan_quota: {
             daily_limit: planStatus.dailyLimit,
@@ -997,7 +1013,7 @@ function createAgentToolset(
             candidates_evaluated: generatedCandidates.length,
             filtered_out_count: filteredTrends.rejected.length,
           });
-          const autoPublishFlag = channel.automation_mode === 'auto' || Boolean(channel.agent_auto_approve) ? 1 : 0;
+          const autoPublishFlag = isFullAutoPublishingAllowed(channel) ? 1 : 0;
           const presenterMode = (userSettings.presenter_mode || 'auto').slice(0, 30);
           const ins = db
             .prepare(
@@ -1104,7 +1120,7 @@ function createAgentToolset(
             .get(cid);
           if (hasPendingRender) continue;
 
-          const shouldAutoPub = channel.automation_mode === 'auto' || Boolean(channel.agent_auto_approve) ? 1 : 0;
+          const shouldAutoPub = isFullAutoPublishingAllowed(channel) ? 1 : 0;
           db.prepare(
             "UPDATE content_projects SET include_narration = ?, auto_render = 1, auto_publish = CASE WHEN ? = 1 THEN 1 ELSE auto_publish END, subtitle_style = ?, status = 'rendering', updated_at = ? WHERE id = ? AND owner_uid = ?",
           ).run(includeNarration ? 1 : 0, shouldAutoPub, channel.subtitle_style || 'Bold', ts, cid, ownerUid);
@@ -1134,12 +1150,12 @@ function createAgentToolset(
       }
 
       case 'approve_verified_drafts': {
-        const allowApprove = Boolean(channel.agent_auto_approve || channel.automation_mode === 'auto' || options?.allowAutoApproveOverride);
+        const allowApprove = isFullAutoPublishingAllowed(channel);
         if (!allowApprove) {
-          actions.push('Kept drafts in review queue (human approval enabled)');
+          actions.push('Kept drafts in review queue (Review Mode requires human approval)');
           return {
             approved: 0,
-            reason: 'Channel auto-approve is off; drafts remain ready for your quick approval.',
+            reason: 'Review Mode is active (human approval required). Approve drafts manually or explicitly enable Full Auto with confirmation.',
           };
         }
         const ids = Array.isArray(args.content_ids) && args.content_ids.length > 0
@@ -1162,7 +1178,7 @@ function createAgentToolset(
 
         for (const r of rows) {
           db.prepare(
-            "UPDATE content_projects SET approval_status = 'approved', approved_at = ?, updated_at = ? WHERE id = ? AND owner_uid = ?",
+            "UPDATE content_projects SET approval_status = 'approved', approved_at = ?, approved_by = 'agent_full_auto', updated_at = ? WHERE id = ? AND owner_uid = ?",
           ).run(now, now, r.id, ownerUid);
           approved++;
         }
@@ -1289,7 +1305,7 @@ function createAgentToolset(
           };
         }
 
-        const canApprove = Boolean(channel.agent_auto_approve || options?.allowAutoApproveOverride || options?.allowLivePublish);
+        const canApprove = isFullAutoPublishingAllowed(channel);
         const now = nowIso();
         const publishedItems: Array<{ content_id: number; status: string; url?: string; message?: string }> = [];
         const scheduledItems: Array<{ content_id: number; scheduled_at: string }> = [];
@@ -1299,10 +1315,10 @@ function createAgentToolset(
           if (item.approval_status !== 'approved') {
             if (canApprove) {
               db.prepare(
-                "UPDATE content_projects SET approval_status = 'approved', approved_at = ?, updated_at = ? WHERE id = ? AND owner_uid = ?",
+                "UPDATE content_projects SET approval_status = 'approved', approved_at = ?, approved_by = 'agent_full_auto', updated_at = ? WHERE id = ? AND owner_uid = ?",
               ).run(now, now, item.id, ownerUid);
             } else {
-              skippedReasons.push(`Draft #${item.id} ("${item.title}") needs approval first.`);
+              skippedReasons.push(`Draft #${item.id} ("${item.title}") needs approval first (Review Mode active).`);
               continue;
             }
           }
@@ -1896,7 +1912,7 @@ export async function runChannelAutomationAgent(
         }
       }
 
-      const allowAutoApprove = Boolean(channel.agent_auto_approve || params.allowAutoApprove || channel.automation_mode === 'auto');
+      const allowAutoApprove = isFullAutoPublishingAllowed(channel);
       if (allowAutoApprove) {
         const unapprovedCount = (
           db
@@ -1924,7 +1940,7 @@ export async function runChannelAutomationAgent(
         Boolean(oauthRow?.connected) &&
         Boolean(userSettings.automation_enabled) &&
         !Boolean(userSettings.simulation_mode) &&
-        (channel.automation_mode === 'auto' || Boolean(channel.agent_auto_approve))
+        isFullAutoPublishingAllowed(channel)
       ) {
         const unscheduledCount = (
           db
@@ -2073,7 +2089,7 @@ export async function converseWithChannelAgent(
   params.onEvent?.({ type: 'status', message: 'Auditing channel state...' });
   const steps: AgentStepRecord[] = [];
   const { executeTool, actions, getLatestAnalyticsSnapshot } = createAgentToolset(db, ownerUid, channel, userSettings, {
-    allowAutoApproveOverride: params.allowAutoApprove ?? Boolean(channel.agent_auto_approve),
+    allowAutoApproveOverride: isFullAutoPublishingAllowed(channel),
     allowLivePublish: Boolean(params.allowLivePublish),
     allowPlanOverride: true,
     triggerType: 'manual',
@@ -2457,7 +2473,7 @@ export async function runDueChannelAgents(db: Database.Database): Promise<number
     const failureCooldownCutoff = new Date(Date.now() - 15 * 60_000).toISOString();
     const dueChannels = db
       .prepare(
-        `SELECT c.id, c.owner_uid, c.platform, c.posts_per_day, c.timezone, c.agent_goal, c.agent_auto_approve, c.automation_mode, c.agent_last_run_at
+        `SELECT c.id, c.owner_uid, c.platform, c.posts_per_day, c.timezone, c.agent_goal, c.agent_auto_approve, c.approval_required, c.publishing_mode, c.automation_mode, c.agent_last_run_at
          FROM channels c
          JOIN user_settings us ON us.owner_uid = c.owner_uid
          WHERE c.active = 1
@@ -2483,6 +2499,8 @@ export async function runDueChannelAgents(db: Database.Database): Promise<number
         timezone: string;
         agent_goal: string;
         agent_auto_approve: number;
+        approval_required: number;
+        publishing_mode: string;
         automation_mode: string;
         agent_last_run_at: string | null;
       }>;
@@ -2504,7 +2522,7 @@ export async function runDueChannelAgents(db: Database.Database): Promise<number
           .get(ch.id, ch.owner_uid) as { c: number }
       ).c;
 
-      const canAutoApprove = Boolean(ch.agent_auto_approve || ch.automation_mode === 'auto');
+      const canAutoApprove = isFullAutoPublishingAllowed(ch);
       const unapprovedPending = canAutoApprove
         ? (
             db
@@ -2524,7 +2542,7 @@ export async function runDueChannelAgents(db: Database.Database): Promise<number
         oauthAccount?.connected &&
           userSettings.automation_enabled &&
           !userSettings.simulation_mode &&
-          (ch.automation_mode === 'auto' || ch.agent_auto_approve) &&
+          isFullAutoPublishingAllowed(ch) &&
           planQuota.publishedToday < planQuota.dailyLimit,
       );
       const unscheduledReady = canAutoSchedule

@@ -412,7 +412,7 @@ service cloud.firestore {
         && (!('contentId' in data) || (data.contentId is string && data.contentId.size() <= 128))
         && data.jobType is string && data.jobType.size() >= 1 && data.jobType.size() <= 64
         && data.executionTarget in ['cloud', 'local_worker']
-        && data.status in ['pending', 'scheduled', 'running', 'ready', 'published', 'paused_emergency', 'failed', 'canceled']
+        && data.status in ['draft', 'pending', 'generating', 'rendering', 'running', 'ready', 'scheduled', 'waiting_for_internet', 'uploading', 'published', 'paused_emergency', 'failed', 'needs_review', 'canceled']
         && data.progress is int && data.progress >= 0 && data.progress <= 100
         && (!('workerId' in data) || (data.workerId is string && data.workerId.size() <= 128))
         && (!('scheduledAt' in data) || (data.scheduledAt is string && data.scheduledAt.size() <= 64))

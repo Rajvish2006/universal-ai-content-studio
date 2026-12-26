@@ -384,6 +384,8 @@ export async function processNextPendingJob(
       posts_per_day: number;
       automation_mode: string;
       agent_auto_approve?: number;
+      approval_required?: number;
+      publishing_mode?: string;
       training_profile_id?: number | null;
       content_format?: string;
       execution_preference?: string;
@@ -677,10 +679,12 @@ export async function processNextPendingJob(
         });
 
         const ts = nowIso();
-        const shouldAutoApprove =
-          Boolean(channel.agent_auto_approve && (!trend || trend.verified)) || channel.automation_mode === 'auto';
+        const fullAutoAllowed =
+          String(channel.publishing_mode || 'review') === 'full_auto' &&
+          Number(channel.approval_required ?? 1) === 0;
+        const shouldAutoApprove = Boolean(fullAutoAllowed && (!trend || trend.verified));
         const nextApproval = shouldAutoApprove ? 'approved' : 'pending_review';
-        const nextAutoPublish = project.auto_publish === 1 || channel.automation_mode === 'auto' ? 1 : 0;
+        const nextAutoPublish = fullAutoAllowed ? 1 : 0;
 
         const chaptersJson =
           'chapters' in generated && Array.isArray((generated as { chapters?: unknown[] }).chapters)
@@ -694,6 +698,7 @@ export async function processNextPendingJob(
                sourced_facts_json = ?, creative_suggestions_json = ?,
                provider_name = ?, model_id = ?, status = 'draft',
                approval_status = ?, approved_at = CASE WHEN ? = 'approved' THEN COALESCE(approved_at, ?) ELSE approved_at END,
+               approved_by = CASE WHEN ? = 'approved' THEN COALESCE(approved_by, 'agent_full_auto') ELSE approved_by END,
                auto_publish = ?, updated_at = ?
            WHERE id = ? AND owner_uid = ?`,
         ).run(
@@ -713,6 +718,7 @@ export async function processNextPendingJob(
           nextApproval,
           nextApproval,
           ts,
+          nextApproval,
           nextAutoPublish,
           ts,
           project.id,
@@ -886,8 +892,11 @@ export async function processNextPendingJob(
         const oauthAccount = db
           .prepare('SELECT connected FROM platform_accounts WHERE channel_id = ? AND owner_uid = ?')
           .get(channel.id, job.owner_uid) as { connected: number } | undefined;
+        const fullAutoAllowedForPublish =
+          String(channel.publishing_mode || 'review') === 'full_auto' &&
+          Number(channel.approval_required ?? 1) === 0;
         const autoPublishWanted =
-          (project.auto_publish === 1 || channel.automation_mode === 'auto' || Boolean(channel.agent_auto_approve)) &&
+          fullAutoAllowedForPublish &&
           Boolean(oauthAccount?.connected) &&
           Boolean(userSettings.automation_enabled) &&
           !userSettings.simulation_mode;
@@ -937,9 +946,7 @@ export async function processNextPendingJob(
       } else if (job.job_type === 'publish_youtube' && job.content_id) {
         const configuredPrivacy = (['public', 'unlisted', 'private'].includes(String(channel.default_privacy_status))
           ? String(channel.default_privacy_status)
-          : channel.automation_mode === 'auto' && channel.agent_auto_approve === 1
-            ? 'public'
-            : 'private') as 'public' | 'unlisted' | 'private';
+          : 'private') as 'public' | 'unlisted' | 'private';
 
         const pubRes = await publishToYouTube(
           db,

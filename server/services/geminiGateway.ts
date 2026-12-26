@@ -747,3 +747,112 @@ export async function checkGeminiConnectivity(options?: {
     };
   }
 }
+
+// --- Stage 3C: Free-Tier RPM Limiter, SHA-256 Prompt Cache & Quota Pause State ---
+
+const rpmWindowTimestamps: number[] = [];
+const RESPONSE_CACHE_MAX = 200;
+const responseCache = new Map<string, { value: unknown; expiresAt: number }>();
+
+let quotaPausedUntilMs = 0;
+let quotaPauseReason = '';
+
+export function getConfiguredGeminiRpmLimit(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.GEMINI_RPM_LIMIT;
+  if (raw === undefined || raw.trim() === '') return 12; // conservative free-tier default
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return 12;
+  return Math.floor(parsed);
+}
+
+export function assertGeminiRpmAvailable(options?: { nowMs?: number; limit?: number }): void {
+  const limit = options?.limit ?? getConfiguredGeminiRpmLimit();
+  if (limit <= 0) return;
+  const nowMs = options?.nowMs ?? Date.now();
+  const cutoff = nowMs - 60_000;
+  while (rpmWindowTimestamps.length > 0 && rpmWindowTimestamps[0] <= cutoff) {
+    rpmWindowTimestamps.shift();
+  }
+  if (rpmWindowTimestamps.length >= limit) {
+    const waitMs = Math.max(1000, rpmWindowTimestamps[0] + 60_000 - nowMs);
+    throw new GeminiGatewayError(
+      `Gemini free-tier RPM throttle reached (${limit} req/min). Retry after ${Math.ceil(waitMs / 1000)}s.`,
+      429,
+      'RPM_LIMIT_REACHED',
+      true,
+      waitMs,
+    );
+  }
+  rpmWindowTimestamps.push(nowMs);
+}
+
+export function resetGeminiRpmAndCacheForTests(): void {
+  rpmWindowTimestamps.length = 0;
+  responseCache.clear();
+  quotaPausedUntilMs = 0;
+  quotaPauseReason = '';
+}
+
+export function computeGeminiCacheKey(model: string, prompt: string, extra?: string): string {
+  return crypto
+    .createHash('sha256')
+    .update(`${String(model || '').trim()}::${String(extra || '')}::${String(prompt || '')}`)
+    .digest('hex');
+}
+
+export function getCachedGeminiResponse<T>(key: string, nowMs: number = Date.now()): T | undefined {
+  const entry = responseCache.get(key);
+  if (!entry) return undefined;
+  if (entry.expiresAt <= nowMs) {
+    responseCache.delete(key);
+    return undefined;
+  }
+  // Refresh LRU order
+  responseCache.delete(key);
+  responseCache.set(key, entry);
+  return entry.value as T;
+}
+
+export function setCachedGeminiResponse<T>(key: string, value: T, ttlMs = 15 * 60_000, nowMs: number = Date.now()): void {
+  if (responseCache.size >= RESPONSE_CACHE_MAX) {
+    const oldestKey = responseCache.keys().next().value;
+    if (oldestKey) responseCache.delete(oldestKey);
+  }
+  responseCache.set(key, { value, expiresAt: nowMs + Math.max(1000, ttlMs) });
+}
+
+export function nextUtcMidnightIso(nowMs: number = Date.now()): string {
+  const d = new Date(nowMs);
+  const next = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 1, 0);
+  return new Date(next).toISOString();
+}
+
+export function recordGeminiQuotaExhaustion(reason = 'Daily free-tier Gemini quota exhausted.', nowMs: number = Date.now()): {
+  pausedUntil: string;
+  reason: string;
+} {
+  const pausedUntil = nextUtcMidnightIso(nowMs);
+  quotaPausedUntilMs = Date.parse(pausedUntil);
+  quotaPauseReason = redactSecrets(reason);
+  return { pausedUntil, reason: quotaPauseReason };
+}
+
+export function getGeminiPauseState(nowMs: number = Date.now()): {
+  paused: boolean;
+  pausedUntil: string | null;
+  reason: string | null;
+} {
+  if (quotaPausedUntilMs > nowMs) {
+    return {
+      paused: true,
+      pausedUntil: new Date(quotaPausedUntilMs).toISOString(),
+      reason: quotaPauseReason || 'Gemini quota temporarily exhausted.',
+    };
+  }
+  if (quotaPausedUntilMs > 0) {
+    quotaPausedUntilMs = 0;
+    quotaPauseReason = '';
+  }
+  return { paused: false, pausedUntil: null, reason: null };
+}
+

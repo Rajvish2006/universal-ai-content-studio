@@ -1,12 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { promisify } from 'node:util';
 import { GoogleGenAI } from '@google/genai';
 import type Database from 'better-sqlite3';
 import { ASSETS_DIR, EXPORTS_DIR, config, redactSecrets } from '../config.ts';
 import { addOwnerLog, nowIso } from '../db.ts';
-import { resolveSafePath } from '../security.ts';
+import { resolveConfinedStudioFile, resolveSafePath } from '../security.ts';
 import {
   generateSynchronizedSceneVisuals,
   generateVideoThumbnailPng,
@@ -68,18 +69,50 @@ export async function masterAudioFileWithEffect(
   );
 }
 
+const COMMON_FFMPEG_PATHS = ['/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/opt/homebrew/bin/ffmpeg'];
+const COMMON_FFPROBE_PATHS = ['/usr/bin/ffprobe', '/usr/local/bin/ffprobe', '/opt/homebrew/bin/ffprobe'];
+const TOOLCHAIN_SUCCESS_CACHE_MS = 60_000;
+let cachedToolchainSuccess: { status: MediaToolchainStatus; expiresAt: number } | null = null;
+const nodeRequire = createRequire(import.meta.url);
+
+function isExistingFile(filePath: string): boolean {
+  try {
+    return Boolean(filePath) && fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
 export function resolveFfmpegBinary(): { bin: string; source: 'env' | 'bundled' | 'path' } {
   const envPath = (process.env.FFMPEG_PATH || '').trim();
-  if (envPath && fs.existsSync(envPath)) {
+  if (envPath && isExistingFile(envPath)) {
     return { bin: envPath, source: 'env' };
+  }
+  for (const candidate of COMMON_FFMPEG_PATHS) {
+    if (isExistingFile(candidate)) {
+      return { bin: candidate, source: 'path' };
+    }
+  }
+  try {
+    const bundled = nodeRequire('ffmpeg-static') as string | null;
+    if (typeof bundled === 'string' && isExistingFile(bundled)) {
+      return { bin: bundled, source: 'bundled' };
+    }
+  } catch {
+    // Optional dependency not installed; fall back to PATH lookup
   }
   return { bin: 'ffmpeg', source: 'path' };
 }
 
 function resolveOptionalFfprobeBinary(): string | null {
   const envPath = (process.env.FFPROBE_PATH || '').trim();
-  if (envPath && fs.existsSync(envPath)) {
+  if (envPath && isExistingFile(envPath)) {
     return envPath;
+  }
+  for (const candidate of COMMON_FFPROBE_PATHS) {
+    if (isExistingFile(candidate)) {
+      return candidate;
+    }
   }
   return 'ffprobe';
 }
@@ -98,7 +131,21 @@ export interface MediaToolchainStatus {
   error: string | null;
 }
 
-export async function detectMediaToolchain(): Promise<MediaToolchainStatus> {
+export async function detectMediaToolchain(options?: { bypassCache?: boolean }): Promise<MediaToolchainStatus> {
+  if (!options?.bypassCache && cachedToolchainSuccess && Date.now() < cachedToolchainSuccess.expiresAt) {
+    const effectiveTtsProvider =
+      config.ttsProvider === 'none' && config.geminiApiKey ? 'gemini' : config.ttsProvider;
+    const ttsConfigured =
+      (effectiveTtsProvider === 'elevenlabs' && Boolean(config.elevenLabsApiKey && config.elevenLabsVoiceId)) ||
+      (effectiveTtsProvider === 'gemini' && Boolean(config.geminiApiKey && config.geminiTtsModel));
+    return {
+      ...cachedToolchainSuccess.status,
+      ttsConfigured,
+      ttsProvider: effectiveTtsProvider,
+      captionAlignment: ttsConfigured ? 'audio_duration_synced' : 'estimated_from_script',
+    };
+  }
+
   let ffmpegAvailable = false;
   let ffprobeAvailable = false;
   let ffmpegVersion: string | null = null;
@@ -108,7 +155,7 @@ export async function detectMediaToolchain(): Promise<MediaToolchainStatus> {
   const ffprobeBin = resolveOptionalFfprobeBinary();
 
   try {
-    const { stdout } = await execFileAsync(ffmpegBin, ['-version'], { timeout: 5000 });
+    const { stdout } = await execFileAsync(ffmpegBin, ['-version'], { timeout: 10000 });
     ffmpegAvailable = true;
     ffmpegVersion = stdout.split('\n')[0]?.trim() || 'ffmpeg detected';
   } catch (err) {
@@ -118,7 +165,7 @@ export async function detectMediaToolchain(): Promise<MediaToolchainStatus> {
   if (ffmpegAvailable) {
     if (ffprobeBin) {
       try {
-        await execFileAsync(ffprobeBin, ['-version'], { timeout: 5000 });
+        await execFileAsync(ffprobeBin, ['-version'], { timeout: 10000 });
         ffprobeAvailable = true;
       } catch {
         ffprobeAvailable = false;
@@ -126,7 +173,7 @@ export async function detectMediaToolchain(): Promise<MediaToolchainStatus> {
     }
 
     try {
-      const { stdout } = await execFileAsync(ffmpegBin, ['-hide_banner', '-encoders'], { timeout: 5000 });
+      const { stdout } = await execFileAsync(ffmpegBin, ['-hide_banner', '-encoders'], { timeout: 10000 });
       nvencAvailable = /\bh264_nvenc\b/.test(stdout);
     } catch {
       nvencAvailable = false;
@@ -139,7 +186,7 @@ export async function detectMediaToolchain(): Promise<MediaToolchainStatus> {
     (effectiveTtsProvider === 'elevenlabs' && Boolean(config.elevenLabsApiKey && config.elevenLabsVoiceId)) ||
     (effectiveTtsProvider === 'gemini' && Boolean(config.geminiApiKey && config.geminiTtsModel));
 
-  return {
+  const result: MediaToolchainStatus = {
     ffmpegAvailable,
     ffprobeAvailable,
     ffmpegVersion,
@@ -152,6 +199,10 @@ export async function detectMediaToolchain(): Promise<MediaToolchainStatus> {
     visualEngine: 'synchronous_relatable_scenes',
     error,
   };
+  if (ffmpegAvailable) {
+    cachedToolchainSuccess = { status: result, expiresAt: Date.now() + TOOLCHAIN_SUCCESS_CACHE_MS };
+  }
+  return result;
 }
 
 function parseFfmpegDurationSeconds(output: string): number | null {
@@ -1401,7 +1452,12 @@ export async function runPersistentRenderJob(
 
   let resolvedInput: string | null = null;
   if (params.assetPath) {
-    const safe = resolveSafePath(ASSETS_DIR, params.assetPath);
+    let safe = '';
+    try {
+      safe = resolveConfinedStudioFile(ASSETS_DIR, params.assetPath, { expectedOwnerUid: params.ownerUid });
+    } catch {
+      throw new Error('Selected channel video asset path is invalid on this server. Re-upload the asset and try again.');
+    }
     if (!fs.existsSync(safe)) {
       throw new Error('Selected channel video asset no longer exists on disk.');
     }

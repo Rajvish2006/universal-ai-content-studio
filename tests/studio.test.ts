@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import type Database from 'better-sqlite3';
 import { getOrInitUserSettings, openDatabase } from '../server/db.ts';
 import { createStudioApp } from '../server/app.ts';
 import type { TokenVerifier } from '../server/auth.ts';
@@ -32,7 +33,9 @@ import {
   withGeminiRetry,
 } from '../server/services/geminiGateway.ts';
 import { transcribeAudioBuffer, transcribeAudioToSrt } from '../server/services/media.ts';
-import { getMediaStorageStatus, isValidDefaultBucketUrl } from '../server/services/storage.ts';
+import { getMediaStorageStatus, isGeminiStagedFileValid, isValidDefaultBucketUrl } from '../server/services/storage.ts';
+import { backupDatabaseSnapshotToR2, verifyRoundTripRestore } from '../server/services/backup.ts';
+import { isFullAutoPublishingAllowed } from '../server/services/agent.ts';
 import { buildGoogleNewsRssUrl, evaluateTrendForChannelPlan, filterAndScoreTrendsForChannel, parseFeedXml } from '../server/services/research.ts';
 import {
   buildMonthScheduleSlots,
@@ -41,7 +44,15 @@ import {
   resolveContentFormatSpec,
 } from '../server/services/autopilot.ts';
 import { computeScheduleTimerSnapshot, getLocalDatePartsInTimezone } from '../server/services/timezone.ts';
-import { assertSafeExternalHttpUrl, decryptJson, encryptJson, signOAuthState, verifyOAuthState } from '../server/security.ts';
+import {
+  assertSafeExternalHttpUrl,
+  decryptJson,
+  encryptJson,
+  resolveConfinedStudioFile,
+  resolveSafePath,
+  signOAuthState,
+  verifyOAuthState,
+} from '../server/security.ts';
 import {
   isWithinChannelPublishWindow,
   processNextPendingJob,
@@ -49,7 +60,50 @@ import {
   setSchedulerPaused,
 } from '../server/services/scheduler.ts';
 import { publishToInstagramReel, publishToYouTube } from '../server/services/publishing.ts';
+import {
+  computePublishContentHash,
+  recordHumanPublishApproval,
+  type PublishPlatform,
+} from '../server/services/publishApproval.ts';
 import { getRedirectUri, handleOAuthCallback, isLegacyDeadPort8000Redirect } from '../server/services/oauth.ts';
+
+function seedHumanPublishApproval(db: Database.Database, contentId: number, platform: PublishPlatform) {
+  const row = db
+    .prepare('SELECT id, owner_uid, channel_id, tenant_id, title, caption_text, script, rendered_path FROM content_projects WHERE id = ?')
+    .get(contentId) as {
+    id: number;
+    owner_uid: string;
+    channel_id: number;
+    tenant_id?: string;
+    title: string;
+    caption_text?: string;
+    script?: string;
+    rendered_path?: string | null;
+  };
+  const contentSha256 = computePublishContentHash({
+    contentId: row.id,
+    channelId: row.channel_id,
+    platform,
+    title: row.title,
+    caption: row.caption_text || '',
+    script: row.script || '',
+    renderedPath: row.rendered_path || '',
+  });
+  recordHumanPublishApproval(db, {
+    tenantId: row.tenant_id || '',
+    ownerUid: row.owner_uid,
+    channelId: row.channel_id,
+    contentId: row.id,
+    platform,
+    contentSha256,
+    approverUid: row.owner_uid,
+    approverRole: 'creator',
+    actorType: 'human',
+    decision: 'approved',
+    note: 'Test human review approval',
+    ttlSeconds: 3600,
+  });
+}
 import { ASSETS_DIR, EXPORTS_DIR, config, validateOllamaUrl } from '../server/config.ts';
 import { Resvg } from '@resvg/resvg-js';
 import {
@@ -355,6 +409,7 @@ test('Publishing & Persistent Queue: simulation blocks network calls, mocked You
       throw new Error(`Unexpected fetch URL: ${url}`);
     };
 
+    seedHumanPublishApproval(db, contentId, 'youtube');
     const liveResult = await publishToYouTube(
       db,
       'user_a_uid',
@@ -1147,6 +1202,7 @@ test('SRT Subtitle Generation/Export & YouTube Closed Caption Upload (youtube.fo
       throw new Error(`Unexpected URL: ${url}`);
     };
 
+    seedHumanPublishApproval(db, contentId, 'youtube');
     const pubResult = await publishToYouTube(
       db,
       'user_a_uid',
@@ -1645,6 +1701,7 @@ test('Cloud-staged rendered video uploads to Instagram without local disk MP4 & 
       throw new Error(`Unexpected Meta URL: ${url}`);
     }) as typeof fetch;
 
+    seedHumanPublishApproval(db, contentId, 'instagram');
     const pubRes = await publishToInstagramReel(
       db,
       'user_a_uid',
@@ -1943,6 +2000,8 @@ test('Free-Tier AI Channel Automation Agent: policy control, tool plan execution
       body: JSON.stringify({
         agent_enabled: true,
         agent_auto_approve: true,
+        publishing_mode: 'full_auto',
+        confirm_full_auto: true,
         agent_goal: 'Keep voiceover Shorts stocked every day',
       }),
     });
@@ -2114,6 +2173,7 @@ test('Live AI Manager Chat: persists conversation, reads live YouTube analytics,
       )
       .run(channel.id, mp4File, now, now);
     const draftId = Number(draftIns.lastInsertRowid);
+    seedHumanPublishApproval(db, draftId, 'youtube');
 
     // 3. Send live command to AI Manager
     const chatRes = await fetch(srv.baseUrl + '/api/agent/chat', {
@@ -2962,6 +3022,8 @@ test('Script & Scene Richness, Full Voiceover Sync, Scheduler Non-Starvation, & 
             automation_mode: 'auto',
             agent_enabled: true,
             agent_auto_approve: true,
+            publishing_mode: 'full_auto',
+            confirm_full_auto: true,
           }),
         })
       ).json();
@@ -3154,6 +3216,8 @@ test('Regression: Scene synthesis, unclipped captions, graceful TTS render fallb
           agent_enabled: true,
           agent_auto_approve: true,
           automation_mode: 'auto',
+          publishing_mode: 'full_auto',
+          confirm_full_auto: true,
           subtitle_style: 'High Contrast',
         }),
       });
@@ -4269,6 +4333,8 @@ test('Strict Plan Quota, Content Filtering, Best-Script Selection & Videos-Only 
         agent_enabled: true,
         agent_auto_approve: true,
         automation_mode: 'auto',
+        publishing_mode: 'full_auto',
+        confirm_full_auto: true,
       }),
     });
     const channel = await chRes.json();
@@ -5533,6 +5599,7 @@ test('Alternative Instagram Publishing: Webhook Bridge, Facebook Page OAuth (gra
         .run(whCh.id, stagedUrl, now, now).lastInsertRowid,
     );
 
+    seedHumanPublishApproval(db, whDraftId, 'instagram');
     const whPubRes = await fetch(`${srv.baseUrl}/api/publish/instagram/${whDraftId}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
@@ -5743,6 +5810,7 @@ test('Alternative Instagram Publishing: Webhook Bridge, Facebook Page OAuth (gra
         .run(fbCh.id, stagedUrl, now, now).lastInsertRowid,
     );
 
+    seedHumanPublishApproval(db, fbDraftId, 'instagram');
     const fbPub = await publishToInstagramReel(
       db,
       'user_a_uid',
@@ -6603,16 +6671,21 @@ test('Zero-SMTP In-App Cloud Reports & Cloud Run Automatic + AI Mode activation'
     assert.equal(aiModeJson.settings.automation_enabled, 1);
     assert.ok(wakeups >= 1);
 
-    const chAfter = db.prepare('SELECT execution_preference, automation_mode, agent_enabled, agent_auto_approve FROM channels WHERE id = ?').get(ch.id) as {
+    const chAfter = db.prepare('SELECT execution_preference, automation_mode, agent_enabled, agent_auto_approve, publishing_mode, approval_required FROM channels WHERE id = ?').get(ch.id) as {
       execution_preference: string;
       automation_mode: string;
       agent_enabled: number;
       agent_auto_approve: number;
+      publishing_mode: string;
+      approval_required: number;
     };
     assert.equal(chAfter.execution_preference, 'cloud');
     assert.equal(chAfter.automation_mode, 'auto');
     assert.equal(chAfter.agent_enabled, 1);
-    assert.equal(chAfter.agent_auto_approve, 1);
+    // Stage B safeguard: Review Mode remains the default until explicit Full Auto confirmation.
+    assert.equal(chAfter.publishing_mode, 'review');
+    assert.equal(chAfter.approval_required, 1);
+    assert.equal(chAfter.agent_auto_approve, 0);
 
     const jobAfter = db.prepare('SELECT execution_target, stage FROM publishing_jobs WHERE id = ?').get(jobId) as {
       execution_target: string;
@@ -7328,6 +7401,279 @@ test('Phase B — v1beta Interactions API audio transcription, RAG metadata, /ap
     config.geminiApiKey = prevGeminiKey;
     resetGeminiGatewayState();
     await srv.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Path confinement: strict traversal blocking, cross-container re-anchoring & worker path validation', async () => {
+  // 1. resolveSafePath strictly rejects empty, null-byte, relative escape, and outside paths
+  assert.throws(() => resolveSafePath(EXPORTS_DIR, ''), /escapes confined studio directory/);
+  assert.throws(() => resolveSafePath(EXPORTS_DIR, 'user_a/file.mp4\0.png'), /escapes confined studio directory/);
+  assert.throws(() => resolveSafePath(EXPORTS_DIR, path.join(EXPORTS_DIR, '..', '..', 'etc', 'passwd')), /escapes confined studio directory/);
+  assert.throws(() => resolveSafePath(EXPORTS_DIR, '/etc/passwd'), /escapes confined studio directory/);
+
+  // 2. resolveConfinedStudioFile safely re-anchors legitimate cross-container/Windows paths for matching owner
+  const expected = path.join(EXPORTS_DIR, 'user_a_uid', 'channel-2', 'content-13.mp4');
+  assert.equal(
+    resolveConfinedStudioFile(EXPORTS_DIR, '/old-root/app/data/exports/user_a_uid/channel-2/content-13.mp4', { expectedOwnerUid: 'user_a_uid' }),
+    expected,
+  );
+  assert.equal(
+    resolveConfinedStudioFile(EXPORTS_DIR, 'C:\\Studio\\data\\exports\\user_a_uid\\channel-2\\content-13.mp4', { expectedOwnerUid: 'user_a_uid' }),
+    expected,
+  );
+  // Still rejects traversal segments, arbitrary outside paths, and mismatched owner UIDs
+  assert.throws(
+    () => resolveConfinedStudioFile(EXPORTS_DIR, '/old-root/data/exports/user_a_uid/../user_b_uid/content-1.mp4', { expectedOwnerUid: 'user_a_uid' }),
+    /escapes confined studio directory/,
+  );
+  assert.throws(
+    () => resolveConfinedStudioFile(EXPORTS_DIR, '/old-root/data/exports/user_b_uid/channel-1/content-1.mp4', { expectedOwnerUid: 'user_a_uid' }),
+    /escapes confined studio directory/,
+  );
+  assert.throws(
+    () => resolveConfinedStudioFile(EXPORTS_DIR, '/etc/passwd', { expectedOwnerUid: 'user_a_uid' }),
+    /escapes confined studio directory/,
+  );
+
+  // 3. Worker completion endpoint rejects out-of-bounds rendered_local_path with 400
+  const { db, tmpDir } = makeTempDb();
+  const srv = await startTestServer(db);
+  try {
+    const chRes = await fetch(`${srv.baseUrl}/api/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ name: 'Worker Path Guard', platform: 'youtube', niche_id: 1, execution_preference: 'local_worker' }),
+    });
+    assert.equal(chRes.status, 201);
+    const ch = await chRes.json();
+
+    const enqRes = await fetch(`${srv.baseUrl}/api/workers/enqueue`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ channel_id: ch.id, job_type: 'render_local', payload: {} }),
+    });
+    assert.equal(enqRes.status, 201);
+    const enq = await enqRes.json();
+
+    const regRes = await fetch(`${srv.baseUrl}/api/workers/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ device_name: 'PathGuardWorker' }),
+    });
+    assert.equal(regRes.status, 201);
+    const reg = await regRes.json();
+
+    const leaseRes = await fetch(`${srv.baseUrl}/v1/worker/jobs/lease`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${reg.worker_token}` },
+      body: JSON.stringify({ device_id: reg.device_id }),
+    });
+    assert.equal(leaseRes.status, 200);
+    const lease = await leaseRes.json();
+
+    const badComplete = await fetch(`${srv.baseUrl}/v1/worker/jobs/${enq.job_id}/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${reg.worker_token}` },
+      body: JSON.stringify({
+        lease_token: lease.job.lease_token,
+        rendered_local_path: '/etc/passwd',
+        result: { status: 'ok' },
+      }),
+    });
+    assert.equal(badComplete.status, 400);
+  } finally {
+    await srv.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Stage B: path confinement blocks direct cross-owner paths, symlink escapes, and encoded traversal', () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-stageb-sec-'));
+  const baseDir = path.join(tmpBase, 'exports');
+  const outsideDir = path.join(tmpBase, 'outside');
+  fs.mkdirSync(path.join(baseDir, 'user_a_uid', 'channel-1'), { recursive: true });
+  fs.mkdirSync(path.join(baseDir, 'user_b_uid', 'channel-1'), { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+
+  const outsideSecret = path.join(outsideDir, 'secret.mp4');
+  fs.writeFileSync(outsideSecret, 'outside-secret');
+
+  const symlinkFile = path.join(baseDir, 'user_a_uid', 'channel-1', 'escape.mp4');
+  const symlinkDir = path.join(baseDir, 'user_a_uid', 'linked-out');
+  fs.symlinkSync(outsideSecret, symlinkFile);
+  fs.symlinkSync(outsideDir, symlinkDir);
+
+  try {
+    // 1. Direct-match cross-owner path MUST be rejected when expectedOwnerUid mismatches
+    const crossOwnerDirect = path.join(baseDir, 'user_b_uid', 'channel-1', 'secret.mp4');
+    assert.throws(
+      () => resolveConfinedStudioFile(baseDir, crossOwnerDirect, { expectedOwnerUid: 'user_a_uid' }),
+      /escapes confined studio directory/,
+    );
+
+    // 2. Valid direct-match same-owner path succeeds
+    const ownDirect = path.join(baseDir, 'user_a_uid', 'channel-1', 'ok.mp4');
+    assert.equal(
+      resolveConfinedStudioFile(baseDir, ownDirect, { expectedOwnerUid: 'user_a_uid' }),
+      ownDirect,
+    );
+
+    // 3. Symlink file escape MUST be rejected by both helpers
+    assert.throws(() => resolveSafePath(baseDir, symlinkFile), /escapes confined studio directory/);
+    assert.throws(
+      () => resolveConfinedStudioFile(baseDir, symlinkFile, { expectedOwnerUid: 'user_a_uid' }),
+      /escapes confined studio directory/,
+    );
+
+    // 4. New filename placed beneath symlinked parent directory MUST be rejected
+    assert.throws(
+      () => resolveSafePath(baseDir, path.join(symlinkDir, 'new-file.mp4')),
+      /escapes confined studio directory/,
+    );
+
+    // 5. URL-encoded and double-encoded traversal MUST be rejected
+    assert.throws(
+      () => resolveSafePath(baseDir, `${baseDir}/%2e%2e/outside/secret.mp4`),
+      /escapes confined studio directory/,
+    );
+    assert.throws(
+      () => resolveConfinedStudioFile(baseDir, '/old/data/exports/user_a_uid/%252e%252e/user_b_uid/secret.mp4', { expectedOwnerUid: 'user_a_uid' }),
+      /escapes confined studio directory/,
+    );
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test('Stage B: Review Mode hard-gates auto-approve and requires explicit confirmation for Full Auto', async () => {
+  assert.equal(isFullAutoPublishingAllowed({ publishing_mode: 'review', approval_required: 0 }), false);
+  assert.equal(isFullAutoPublishingAllowed({ publishing_mode: 'full_auto', approval_required: 1 }), false);
+  assert.equal(isFullAutoPublishingAllowed({ publishing_mode: 'full_auto', approval_required: 0 }), true);
+
+  const { db, tmpDir } = makeTempDb();
+  const srv = await startTestServer(db);
+  try {
+    // 1. Creating a channel with full_auto without confirm_full_auto fails with 400
+    const badCreate = await fetch(`${srv.baseUrl}/api/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        name: 'Blocked Auto',
+        platform: 'youtube',
+        niche_id: 1,
+        publishing_mode: 'full_auto',
+      }),
+    });
+    assert.equal(badCreate.status, 400);
+
+    // 2. Default channel starts in Review Mode with approval_required=1
+    const okCreate = await fetch(`${srv.baseUrl}/api/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({
+        name: 'Review Safe Channel',
+        platform: 'youtube',
+        niche_id: 1,
+        automation_mode: 'auto',
+      }),
+    });
+    assert.equal(okCreate.status, 201);
+    const ch = await okCreate.json();
+    assert.equal(ch.publishing_mode, 'review');
+    assert.equal(ch.approval_required, 1);
+
+    // 3. Patching to full_auto without confirm_full_auto fails with 400
+    const badPatch = await fetch(`${srv.baseUrl}/api/channels/${ch.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ publishing_mode: 'full_auto' }),
+    });
+    assert.equal(badPatch.status, 400);
+
+    // 4. Patching to full_auto WITH confirm_full_auto succeeds and clears approval_required
+    const okPatch = await fetch(`${srv.baseUrl}/api/channels/${ch.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ publishing_mode: 'full_auto', confirm_full_auto: true }),
+    });
+    assert.equal(okPatch.status, 200);
+    const patched = await okPatch.json();
+    assert.equal(patched.publishing_mode, 'full_auto');
+    assert.equal(patched.approval_required, 0);
+
+    // 5. Manual approval records approved_by = human:<uid>
+    const now = new Date().toISOString();
+    const contentId = Number(
+      db
+        .prepare(
+          `INSERT INTO content_projects (owner_uid, channel_id, title, hook, topic, script, description, hashtags_json, approval_status, status, created_at, updated_at)
+           VALUES ('user_a_uid', ?, 'Human Approved', 'Hook', 'Topic', 'Script', 'Desc', '[]', 'pending_review', 'draft', ?, ?)`,
+        )
+        .run(ch.id, now, now).lastInsertRowid,
+    );
+    const approveRes = await fetch(`${srv.baseUrl}/api/content/${contentId}/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a' },
+      body: JSON.stringify({ approval_status: 'approved' }),
+    });
+    assert.equal(approveRes.status, 200);
+    const approvedJson = await approveRes.json();
+    assert.equal(approvedJson.approved_by, 'human:user_a_uid');
+
+    // 6. Content list exposes gemini expiry fields cleanly
+    const listRes = await fetch(`${srv.baseUrl}/api/content?channel_id=${ch.id}`, {
+      headers: { Authorization: 'Bearer token-user-a' },
+    });
+    assert.equal(listRes.status, 200);
+    const items = await listRes.json();
+    assert.equal(items[0].approved_by, 'human:user_a_uid');
+    assert.equal(items[0].gemini_staging_expired, false);
+  } finally {
+    await srv.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Stage B: Gemini staging expiration helper checks validity, expiry, and safety margin', () => {
+  const future = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+  const nearExpiry = new Date(Date.now() + 2 * 60 * 1000).toISOString();
+  const past = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+
+  assert.equal(isGeminiStagedFileValid({ gemini_file_uri: 'https://generativelanguage.googleapis.com/v1beta/files/1', gemini_file_expires_at: future }), true);
+  assert.equal(isGeminiStagedFileValid({ gemini_file_uri: 'https://generativelanguage.googleapis.com/v1beta/files/1', gemini_file_expires_at: nearExpiry }), false);
+  assert.equal(isGeminiStagedFileValid({ gemini_file_uri: 'https://generativelanguage.googleapis.com/v1beta/files/1', gemini_file_expires_at: past }), false);
+  assert.equal(isGeminiStagedFileValid({ gemini_file_uri: 'https://generativelanguage.googleapis.com/v1beta/files/1', gemini_file_expires_at: null }), false);
+  assert.equal(isGeminiStagedFileValid({ gemini_file_uri: '', gemini_file_expires_at: future }), false);
+});
+
+test('Stage B: SQLite backup round-trip restore verification and truthful R2 unconfigured status', async () => {
+  const { db, tmpDir } = makeTempDb();
+  const backupDir = path.join(tmpDir, 'backups');
+  const stagingDir = path.join(tmpDir, 'staging');
+  try {
+    const r2Res = await backupDatabaseSnapshotToR2(db, { backupDir, label: 'stageb-test' });
+    // Local snapshot succeeded & verified, while R2 truthfully reports unconfigured in dev container
+    assert.equal(r2Res.integrityOk, true);
+    assert.equal(r2Res.foreignKeyViolations, 0);
+    assert.equal(r2Res.configured, false);
+    assert.equal(r2Res.uploaded, false);
+    assert.equal(r2Res.ok, false);
+    assert.match(String(r2Res.reason || ''), /not configured/i);
+
+    const backupDbPath = path.join(backupDir, r2Res.backupId, 'studio.db');
+    const roundTrip = await verifyRoundTripRestore({
+      backupFile: backupDbPath,
+      stagingDir,
+      expectedSha256: r2Res.sha256,
+    });
+    assert.equal(roundTrip.ok, true);
+    assert.equal(roundTrip.sha256, r2Res.sha256);
+    assert.ok(fs.existsSync(roundTrip.stagingDbPath));
+  } finally {
     db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

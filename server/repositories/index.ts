@@ -5,10 +5,11 @@ import type { DataBackendMode, WorkspaceRepository } from './types.ts';
 
 export * from './types.ts';
 export { SqliteWorkspaceRepository, buildBackendCapabilities } from './sqliteRepository.ts';
+export { PostgresWorkspaceRepository, buildPostgresCapabilities } from './postgresRepository.ts';
 
 export function resolveDataBackendMode(raw?: string): DataBackendMode {
   const normalized = String(raw ?? config.dataBackend ?? 'sqlite').trim().toLowerCase();
-  if (normalized === 'dual' || normalized === 'firestore') {
+  if (normalized === 'dual' || normalized === 'firestore' || normalized === 'postgres') {
     return normalized;
   }
   return 'sqlite';
@@ -16,9 +17,7 @@ export function resolveDataBackendMode(raw?: string): DataBackendMode {
 
 /**
  * Creates the server-side workspace repository.
- * On Google AI Studio Starter Tier (no IAM for firebase-admin Firestore/Storage),
- * server persistence stays strictly on SQLite even when DATA_BACKEND=dual|firestore;
- * getCapabilities() reports the exact boundary truthfully.
+ * Defaults strictly to SQLite until DATA_BACKEND=postgres is explicitly cut over in Stage 4.
  */
 export function createWorkspaceRepository(
   db: Database.Database,

@@ -1,4 +1,4 @@
-export type DataBackendMode = 'sqlite' | 'dual' | 'firestore';
+export type DataBackendMode = 'sqlite' | 'dual' | 'firestore' | 'postgres';
 
 export type CollectionAccessTier = 'client_owned' | 'admin_only' | 'server_only';
 
@@ -14,7 +14,7 @@ export interface TableFirestoreMapping {
 
 export interface BackendCapabilities {
   requestedMode: DataBackendMode;
-  effectiveServerBackend: 'sqlite';
+  effectiveServerBackend: 'sqlite' | 'postgres';
   adminSdkIamAvailable: false;
   clientSdkFirestoreSupported: boolean;
   starterTierNotice: string;

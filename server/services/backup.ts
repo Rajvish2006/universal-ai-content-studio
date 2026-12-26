@@ -5,7 +5,7 @@ import Database from 'better-sqlite3';
 import { S3Client, PutObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
 import { ROOT_DIR, config, redactSecrets } from '../config.ts';
 import { nowIso } from '../db.ts';
-import { getMediaStorageStatus } from './storage.ts';
+import { getMediaStorageStatus, isObjectStorageConfigured, uploadBufferToObjectStorage } from './storage.ts';
 
 export const BACKUPS_DIR = path.resolve(ROOT_DIR, '.backups');
 
@@ -261,6 +261,13 @@ export async function restoreDatabaseSnapshot(params: {
   }
 
   fs.mkdirSync(path.dirname(params.targetDbPath), { recursive: true });
+  // Remove stale WAL/SHM sidecars BEFORE swap so old frames cannot replay onto restored DB
+  for (const suffix of ['-wal', '-shm']) {
+    const sidecar = `${params.targetDbPath}${suffix}`;
+    if (fs.existsSync(sidecar)) {
+      fs.unlinkSync(sidecar);
+    }
+  }
   const tmpRestore = `${params.targetDbPath}.restoring-${process.pid}`;
   fs.copyFileSync(params.backupFile, tmpRestore);
   fs.renameSync(tmpRestore, params.targetDbPath);
@@ -270,6 +277,102 @@ export async function restoreDatabaseSnapshot(params: {
     throw new Error('Post-restore integrity verification failed.');
   }
   return { restored: true, safetyBackupPath, tableCounts: postCheck.tableCounts };
+}
+
+export async function backupDatabaseSnapshotToR2(
+  db: Database.Database,
+  options?: { backupDir?: string; label?: string },
+): Promise<{
+  ok: boolean;
+  uploaded: boolean;
+  configured: boolean;
+  reason?: string;
+  backupId: string;
+  sha256: string;
+  dbSizeBytes: number;
+  dbKey?: string;
+  manifestKey?: string;
+  integrityOk: boolean;
+  foreignKeyViolations: number;
+}> {
+  const manifest = await createFullDatabaseBackup(db, {
+    backupDir: options?.backupDir,
+    label: options?.label || 'r2-sync',
+    uploadToCloud: false,
+  });
+
+  if (!isObjectStorageConfigured()) {
+    return {
+      ok: false,
+      uploaded: false,
+      configured: false,
+      reason: 'R2/S3 object storage is not configured. Set MEDIA_STORAGE_PROVIDER=s3 and S3_* credentials to enable remote backups.',
+      backupId: manifest.backupId,
+      sha256: manifest.sha256,
+      dbSizeBytes: manifest.dbSizeBytes,
+      integrityOk: manifest.integrityOk,
+      foreignKeyViolations: manifest.foreignKeyViolations,
+    };
+  }
+
+  const dbKey = `backups/sqlite/${manifest.backupId}/studio.db`;
+  const manifestKey = `backups/sqlite/${manifest.backupId}/manifest.json`;
+  const dbBuffer = fs.readFileSync(manifest.dbFile);
+  const manifestBuffer = Buffer.from(JSON.stringify(manifest, null, 2), 'utf8');
+
+  const dbUpload = await uploadBufferToObjectStorage({
+    key: dbKey,
+    body: dbBuffer,
+    contentType: 'application/x-sqlite3',
+    metadata: { backup_id: manifest.backupId },
+  });
+  await uploadBufferToObjectStorage({
+    key: manifestKey,
+    body: manifestBuffer,
+    contentType: 'application/json',
+    metadata: { backup_id: manifest.backupId, db_sha256: manifest.sha256 },
+  });
+
+  const manifestFile = path.join(path.dirname(manifest.dbFile), 'manifest.json');
+  manifest.cloudStorageUploaded = dbUpload.verified;
+  manifest.cloudStorageKey = dbKey;
+  manifest.cloudStorageNote = dbUpload.verified
+    ? 'Uploaded and size-verified in configured R2/S3 bucket.'
+    : 'Uploaded to R2/S3 bucket; size verification mismatch.';
+  fs.writeFileSync(manifestFile, JSON.stringify(manifest, null, 2), { mode: 0o600 });
+
+  return {
+    ok: dbUpload.verified,
+    uploaded: true,
+    configured: true,
+    backupId: manifest.backupId,
+    sha256: manifest.sha256,
+    dbSizeBytes: manifest.dbSizeBytes,
+    dbKey,
+    manifestKey,
+    integrityOk: manifest.integrityOk,
+    foreignKeyViolations: manifest.foreignKeyViolations,
+  };
+}
+
+export async function verifyRoundTripRestore(params: {
+  backupFile: string;
+  stagingDir: string;
+  expectedSha256?: string;
+}): Promise<{ ok: boolean; stagingDbPath: string; sha256: string; tableCounts: Record<string, number> }> {
+  const stagingDbPath = path.join(path.resolve(params.stagingDir), `restore-check-${Date.now()}.db`);
+  const restored = await restoreDatabaseSnapshot({
+    backupFile: params.backupFile,
+    targetDbPath: stagingDbPath,
+    expectedSha256: params.expectedSha256,
+  });
+  const check = verifyBackupSnapshot(stagingDbPath, params.expectedSha256);
+  return {
+    ok: restored.restored && check.ok,
+    stagingDbPath,
+    sha256: check.sha256,
+    tableCounts: check.tableCounts,
+  };
 }
 
 export function listBackupSnapshots(customDir?: string): BackupManifest[] {

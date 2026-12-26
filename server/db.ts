@@ -991,6 +991,30 @@ const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_jobs_tenant_status ON publishing_jobs(tenant_id, status);
     `,
   },
+  {
+    version: 20,
+    name: 'stage_b_review_mode_and_gemini_expiry',
+    sql: `
+      ALTER TABLE channels ADD COLUMN publishing_mode TEXT NOT NULL DEFAULT 'review' CHECK(publishing_mode IN ('review', 'full_auto'));
+      ALTER TABLE content_projects ADD COLUMN gemini_file_name TEXT;
+      ALTER TABLE content_projects ADD COLUMN gemini_file_expires_at TEXT;
+      ALTER TABLE content_projects ADD COLUMN approved_by TEXT;
+
+      -- Enforce Review Mode as the hard default for all existing channels until explicitly opted in.
+      UPDATE channels
+      SET publishing_mode = 'review',
+          approval_required = 1,
+          agent_auto_approve = 0;
+
+      -- Protect any existing auto-scheduled publish jobs from firing without explicit human approval.
+      UPDATE publishing_jobs
+      SET status = 'needs_review',
+          stage = 'review_mode_hold',
+          status_reason = 'Held by Stage B Review Mode safeguard; explicit human approval required.'
+      WHERE status = 'scheduled'
+        AND stage = 'agent_scheduled_publish';
+    `,
+  },
 ];
 
 export function createCloudId(prefix: 'ch' | 'tr' | 'dr' | 'pub'): string {
@@ -1154,6 +1178,10 @@ export function runMigrations(db: Database.Database): void {
     ['daily_reports', 'error_message', 'TEXT'],
     ['usage_ledger', 'units', 'REAL NOT NULL DEFAULT 1'],
     ['notifications', 'content_id', 'INTEGER'],
+    ['channels', 'publishing_mode', "TEXT NOT NULL DEFAULT 'review'"],
+    ['content_projects', 'gemini_file_name', 'TEXT'],
+    ['content_projects', 'gemini_file_expires_at', 'TEXT'],
+    ['content_projects', 'approved_by', 'TEXT'],
   ];
   for (const [table, col, colDef] of requiredColumns) {
     const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;

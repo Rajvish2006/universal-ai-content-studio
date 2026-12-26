@@ -3,11 +3,16 @@ import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { config, EXPORTS_DIR, redactSecrets } from '../config.ts';
 import { addOwnerLog, createNotification, getOrInitUserSettings, nowIso, recordUsageEntry } from '../db.ts';
-import { resolveSafePath, safeFetchExternalUrl } from '../security.ts';
+import { resolveConfinedStudioFile, safeFetchExternalUrl } from '../security.ts';
 import { ensureValidAccessToken } from './oauth.ts';
 import { getMediaStorageStatus, isValidDefaultBucketUrl, uploadAndSignVideoForMeta } from './storage.ts';
 import { runContentQualityGate } from './qualityGate.ts';
 import { recordAuditLog } from './tenant.ts';
+import {
+  assertHumanPublishApproval,
+  computePublishContentHash,
+  PublishApprovalError,
+} from './publishApproval.ts';
 
 import { buildSrtSubtitles, getOwnerExportPath, mapLanguageToIso639 } from './media.ts';
 
@@ -141,6 +146,7 @@ export async function publishToYouTube(
         scheduled_publish_at?: string | null;
         subtitle_style: string;
         approval_status: string;
+        approved_by?: string | null;
         status: string;
       }
     | undefined;
@@ -168,7 +174,14 @@ export async function publishToYouTube(
     );
   }
 
-  let safeRenderedPath: string | null = project.rendered_path ? resolveSafePath(EXPORTS_DIR, project.rendered_path) : null;
+  let safeRenderedPath: string | null = null;
+  if (project.rendered_path) {
+    try {
+      safeRenderedPath = resolveConfinedStudioFile(EXPORTS_DIR, project.rendered_path, { expectedOwnerUid: ownerUid });
+    } catch {
+      safeRenderedPath = null;
+    }
+  }
   if ((!safeRenderedPath || !fs.existsSync(safeRenderedPath)) && (project as { staged_video_url?: string | null }).staged_video_url) {
     const stagedUrl = String((project as { staged_video_url?: string | null }).staged_video_url || '');
     if (isValidDefaultBucketUrl(stagedUrl, ownerUid)) {
@@ -243,6 +256,31 @@ export async function publishToYouTube(
       { status: 400 },
     );
   }
+
+  // Non-bypassable Stage 3D Review Mode gate: automated actors and missing/stale human ledger approvals are blocked.
+  const ytApprovedBy = String(project.approved_by || '').trim().toLowerCase();
+  if (ytApprovedBy && ['agent', 'worker:', 'system:', 'cron:'].some((p) => ytApprovedBy.startsWith(p))) {
+    throw new PublishApprovalError(
+      'NON_HUMAN_APPROVAL_BLOCKED',
+      'Automated agent or worker approval cannot authorize a live YouTube upload in Review Mode.',
+    );
+  }
+  const ytContentSha = computePublishContentHash({
+    contentId: project.id,
+    channelId: channel.id,
+    platform: 'youtube',
+    title: project.title,
+    caption: project.caption_text || '',
+    script: project.script || '',
+    renderedPath: project.rendered_path || '',
+  });
+  assertHumanPublishApproval(db, {
+    ownerUid,
+    channelId: channel.id,
+    contentId: project.id,
+    platform: 'youtube',
+    contentSha256: ytContentSha,
+  });
 
   if (!options.bypassQualityGate) {
     const qg = await runContentQualityGate(db, ownerUid, project.id, { persist: true, notifyOnFail: true });
@@ -429,7 +467,7 @@ export async function publishToYouTube(
       let srtText = (options.srtContent || '').trim();
       if (!srtText && project.subtitle_path) {
         try {
-          const safeSrtPath = resolveSafePath(EXPORTS_DIR, project.subtitle_path);
+          const safeSrtPath = resolveConfinedStudioFile(EXPORTS_DIR, project.subtitle_path, { expectedOwnerUid: ownerUid });
           if (fs.existsSync(safeSrtPath)) srtText = fs.readFileSync(safeSrtPath, 'utf8');
         } catch {
           // fall through to generated SRT
@@ -637,6 +675,7 @@ export async function publishToInstagramReel(
         staged_video_url: string | null;
         staged_storage_path: string | null;
         approval_status: string;
+        approved_by?: string | null;
         scheduled_publish_at?: string | null;
       }
     | undefined;
@@ -666,7 +705,14 @@ export async function publishToInstagramReel(
   if (project.approval_status !== 'approved') {
     throw Object.assign(new Error('Content must be approved before publishing.'), { status: 409 });
   }
-  let safeRenderedPath: string | null = project.rendered_path ? resolveSafePath(EXPORTS_DIR, project.rendered_path) : null;
+  let safeRenderedPath: string | null = null;
+  if (project.rendered_path) {
+    try {
+      safeRenderedPath = resolveConfinedStudioFile(EXPORTS_DIR, project.rendered_path, { expectedOwnerUid: ownerUid });
+    } catch {
+      safeRenderedPath = null;
+    }
+  }
   const hasLocalRenderedFile = Boolean(safeRenderedPath && fs.existsSync(safeRenderedPath));
   const stagedUrl = String((project as { staged_video_url?: string | null }).staged_video_url || '').trim();
   const hasValidStagedUrl = Boolean(stagedUrl && isValidDefaultBucketUrl(stagedUrl, ownerUid));
@@ -741,6 +787,31 @@ export async function publishToInstagramReel(
       { status: 400 },
     );
   }
+
+  // Non-bypassable Stage 3D Review Mode gate: automated actors and missing/stale human ledger approvals are blocked.
+  const igApprovedBy = String(project.approved_by || '').trim().toLowerCase();
+  if (igApprovedBy && ['agent', 'worker:', 'system:', 'cron:'].some((p) => igApprovedBy.startsWith(p))) {
+    throw new PublishApprovalError(
+      'NON_HUMAN_APPROVAL_BLOCKED',
+      'Automated agent or worker approval cannot authorize a live Instagram Reel publish in Review Mode.',
+    );
+  }
+  const igContentSha = computePublishContentHash({
+    contentId: project.id,
+    channelId: channel.id,
+    platform: 'instagram',
+    title: project.title,
+    caption: project.caption_text || '',
+    script: project.script || '',
+    renderedPath: project.rendered_path || '',
+  });
+  assertHumanPublishApproval(db, {
+    ownerUid,
+    channelId: channel.id,
+    contentId: project.id,
+    platform: 'instagram',
+    contentSha256: igContentSha,
+  });
 
   if (!options.bypassQualityGate) {
     const qg = await runContentQualityGate(db, ownerUid, project.id, { persist: true, notifyOnFail: true });
@@ -1070,6 +1141,10 @@ export async function publishToInstagramReel(
       contentId: project.id,
     });
 
+    if (cleanupStorage && pubJson.id && containerId && channel.id) {
+      await cleanupStorage().catch(() => {});
+    }
+
     return {
       status: 'published',
       uploaded: true,
@@ -1096,6 +1171,9 @@ export async function publishToInstagramReel(
          VALUES (?, ?, ?, 'instagram', ?, ?, 'public', ?)`,
       ).run(ownerUid, channel.id, project.id, reconciled.mediaId, reconciled.permalink, doneAt);
       appendJobEvent(db, jobId, ownerUid, `Reconciled existing Instagram Reel: ${reconciled.mediaId}`, 100);
+      if (cleanupStorage && reconciled.mediaId && containerId && channel.id) {
+        await cleanupStorage().catch(() => {});
+      }
       return {
         status: 'published',
         uploaded: true,
@@ -1115,9 +1193,8 @@ export async function publishToInstagramReel(
     );
     appendJobEvent(db, jobId, ownerUid, `Instagram publish error: ${msg}`);
     addOwnerLog(db, ownerUid, 'publisher', `Instagram Reel publish failed: ${msg}`, channel.id, 'ERROR');
+    // Staged media is intentionally RETAINED on failure/timeout/ambiguous state for retry & reconciliation.
     throw Object.assign(new Error(msg), { status: (err as { status?: number })?.status || 502 });
-  } finally {
-    if (cleanupStorage) await cleanupStorage();
   }
 }
 

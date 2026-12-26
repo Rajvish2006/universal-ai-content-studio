@@ -21,6 +21,7 @@ import {
   STUDIO_ADMIN_UID,
   createAuthMiddleware,
   createWorkerAuthMiddleware,
+  defaultFirebaseTokenVerifier,
   hashPassword,
   isAdminUser,
   requireAdminMiddleware,
@@ -34,7 +35,30 @@ import {
   type TokenVerifier,
   type UserRole,
 } from './auth.ts';
-import { resolveSafePath } from './security.ts';
+import {
+  claimCronExecutionWindow,
+  completeCronExecutionWindow,
+  CronAuthError,
+  ensureCronTablesSync,
+  getConfiguredCronKeyRing,
+  verifyAndConsumeCronRequest,
+} from './services/cronAuth.ts';
+import { ensureQueueColumnsSync, reclaimExpiredAtomicLeases } from './services/jobQueue.ts';
+import {
+  ensureResourceUsageTableSync,
+  listResourceUsageSummary,
+} from './services/resourceGuard.ts';
+import {
+  computePublishContentHash,
+  ensurePublishApprovalsTableSync,
+  PublishApprovalError,
+  recordHumanPublishApproval,
+  type ApprovalDecision,
+  type PublishPlatform,
+} from './services/publishApproval.ts';
+import { checkPostgresReady, getPostgresPool, isPostgresConfigured } from './db/pg.ts';
+import { resolveDataBackendMode } from './repositories/index.ts';
+import { resolveConfinedStudioFile, resolveSafePath } from './security.ts';
 import {
   buildGeminiFallbackChain,
   createLlmProvider,
@@ -52,7 +76,9 @@ import {
 } from './services/llm.ts';
 import {
   bindGeminiUsageDatabase,
+  getConfiguredGeminiRpmLimit,
   getDefaultGeminiModel,
+  getGeminiPauseState,
   getGeminiQuotaStatus,
   isGeminiFreeTierOnly,
 } from './services/geminiGateway.ts';
@@ -96,7 +122,13 @@ import {
   startChannelOAuth,
   testInstagramWebhookConnection,
 } from './services/oauth.ts';
-import { getMediaStorageStatus, isValidDefaultBucketUrl, stageVideoToGeminiDefaultFiles } from './services/storage.ts';
+import {
+  getMediaStorageStatus,
+  isGeminiStagedFileValid,
+  isObjectStorageConfigured,
+  isValidDefaultBucketUrl,
+  stageVideoToGeminiDefaultFiles,
+} from './services/storage.ts';
 import {
   createDeterministicIdempotencyKey,
   publishToInstagramReel,
@@ -142,6 +174,7 @@ import {
   heartbeatWorkerJob,
   leaseNextWorkerJob,
   listWorkerDevices,
+  reclaimExpiredWorkerLeases,
   registerWorkerDevice,
 } from './services/workerQueue.ts';
 import { runContentQualityGate } from './services/qualityGate.ts';
@@ -153,6 +186,7 @@ import {
   getConfiguredReportDeliveryMode,
 } from './services/reports.ts';
 import {
+  backupDatabaseSnapshotToR2,
   createFullDatabaseBackup,
   getWorkerAndQueueHealth,
   listBackupSnapshots,
@@ -341,7 +375,16 @@ export function createStudioApp(
   app.use('/api', apiRateLimiter);
   app.use(['/api/admin/bootstrap', '/api/auth/admin-login', '/api/auth/login', '/api/auth/register', '/api/auth/password-login'], authRateLimiter);
 
-  app.use(express.json({ limit: '10mb' }));
+  app.use(
+    express.json({
+      limit: '10mb',
+      verify: (req: Request, _res: Response, buf: Buffer) => {
+        if ((req.originalUrl || '').startsWith('/api/cron/')) {
+          (req as Request & { rawBody?: Buffer }).rawBody = Buffer.from(buf);
+        }
+      },
+    }),
+  );
 
   const upload = multer({
     storage: multer.diskStorage({
@@ -1810,6 +1853,7 @@ export function createStudioApp(
         connected: Boolean(r.connected),
         active: Boolean(r.active),
         approval_required: Boolean(r.approval_required),
+        publishing_mode: String(r.publishing_mode || 'review'),
         agent_enabled: Boolean(r.agent_enabled),
         agent_auto_approve: Boolean(r.agent_auto_approve),
         preferred_times: JSON.parse(String(r.preferred_times_json || '["12:30"]')),
@@ -1872,6 +1916,16 @@ export function createStudioApp(
     if (rawTimer && !/^([01]\d|2[0-3]):[0-5]\d$/.test(rawTimer)) {
       return res.status(422).json({ detail: 'schedule_timer_time must be in HH:MM 24-hour format.' });
     }
+    const requestedFullAuto = req.body?.publishing_mode === 'full_auto';
+    const fullAutoConfirmed = req.body?.confirm_full_auto === true;
+    if (requestedFullAuto && !fullAutoConfirmed) {
+      return res.status(400).json({
+        detail: 'Enabling Full Auto publishing requires explicit confirmation (confirm_full_auto: true).',
+      });
+    }
+    const publishingMode = requestedFullAuto && fullAutoConfirmed ? 'full_auto' : 'review';
+    const approvalRequired = publishingMode === 'full_auto' ? 0 : 1;
+    const effectiveAgentAutoApprove = publishingMode === 'full_auto' ? 1 : agentAutoApprove;
     const info = db
       .prepare(
         `INSERT INTO channels (
@@ -1881,8 +1935,8 @@ export function createStudioApp(
            publish_window_start, publish_window_end, timezone, schedule_timer_time, automation_mode,
            agent_enabled, agent_auto_approve, training_profile_id,
            content_format, default_privacy_status, execution_preference,
-           approval_required, active, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?)`,
+           publishing_mode, approval_required, active, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
       )
       .run(
         tenantId,
@@ -1907,11 +1961,13 @@ export function createStudioApp(
         rawTimer,
         automationMode,
         agentEnabled,
-        agentAutoApprove,
+        effectiveAgentAutoApprove,
         trainingProfileId,
         contentFormat,
         defaultPrivacyStatus,
         executionPreference,
+        publishingMode,
+        approvalRequired,
         now,
         now,
       );
@@ -2013,6 +2069,36 @@ export function createStudioApp(
     if (typeof req.body?.agent_auto_approve === 'boolean') {
       updates.push('agent_auto_approve = ?');
       params.push(req.body.agent_auto_approve ? 1 : 0);
+    }
+    if (req.body?.publishing_mode !== undefined) {
+      const requestedMode = String(req.body.publishing_mode);
+      if (requestedMode !== 'review' && requestedMode !== 'full_auto') {
+        return res.status(422).json({ detail: 'publishing_mode must be review or full_auto.' });
+      }
+      if (requestedMode === 'full_auto') {
+        if (req.body?.confirm_full_auto !== true) {
+          return res.status(400).json({
+            detail: 'Enabling Full Auto publishing requires explicit confirmation (confirm_full_auto: true).',
+          });
+        }
+        updates.push('publishing_mode = ?', 'approval_required = ?', 'agent_auto_approve = ?');
+        params.push('full_auto', 0, 1);
+      } else {
+        updates.push('publishing_mode = ?', 'approval_required = ?', 'agent_auto_approve = ?');
+        params.push('review', 1, 0);
+      }
+    } else if (typeof req.body?.approval_required === 'boolean') {
+      if (req.body.approval_required === false && req.body?.confirm_full_auto !== true) {
+        return res.status(400).json({
+          detail: 'Disabling required human approval requires explicit confirmation (confirm_full_auto: true).',
+        });
+      }
+      updates.push('approval_required = ?');
+      params.push(req.body.approval_required ? 1 : 0);
+      if (req.body.approval_required) {
+        updates.push('publishing_mode = ?', 'agent_auto_approve = ?');
+        params.push('review', 0);
+      }
     }
     if (req.body?.training_profile_id === null || req.body?.training_profile_id === '') {
       updates.push('training_profile_id = NULL');
@@ -2805,6 +2891,15 @@ export function createStudioApp(
           r.subtitle_path || r.rendered_path || r.script
             ? `/api/exports/${r.channel_id}/${r.id}/subtitles`
             : null,
+        gemini_file_name: r.gemini_file_name || null,
+        gemini_file_expires_at: r.gemini_file_expires_at || null,
+        gemini_staging_expired: r.gemini_file_uri
+          ? !isGeminiStagedFileValid({
+              gemini_file_uri: String(r.gemini_file_uri || ''),
+              gemini_file_expires_at: r.gemini_file_expires_at ? String(r.gemini_file_expires_at) : null,
+            })
+          : false,
+        approved_by: r.approved_by || null,
       })),
     );
   });
@@ -2911,7 +3006,15 @@ export function createStudioApp(
       const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, '_');
       const targetDir = path.join(EXPORTS_DIR, safeUid, `channel-${existing.channel_id}`);
       fs.mkdirSync(targetDir, { recursive: true });
-      const targetSrt = resolveSafePath(EXPORTS_DIR, existing.subtitle_path || path.join(targetDir, `content-${contentId}.srt`));
+      const canonicalSrt = path.join(targetDir, `content-${contentId}.srt`);
+      let targetSrt = resolveSafePath(EXPORTS_DIR, canonicalSrt);
+      if (existing.subtitle_path) {
+        try {
+          targetSrt = resolveConfinedStudioFile(EXPORTS_DIR, existing.subtitle_path, { expectedOwnerUid: uid });
+        } catch {
+          targetSrt = resolveSafePath(EXPORTS_DIR, canonicalSrt);
+        }
+      }
       fs.writeFileSync(targetSrt, req.body.srt_content.slice(0, 200000), 'utf8');
       updates.push('subtitle_path = ?');
       params.push(targetSrt);
@@ -3025,12 +3128,66 @@ export function createStudioApp(
       return res.status(422).json({ detail: 'approval_status must be approved, rejected, or pending_review' });
     }
     const now = nowIso();
-    const info = db
-      .prepare('UPDATE content_projects SET approval_status = ?, approved_at = ?, updated_at = ? WHERE id = ? AND owner_uid = ?')
-      .run(status, status === 'approved' ? now : null, now, contentId, uid);
-    if (info.changes === 0) return res.status(404).json({ detail: 'Content project not found' });
-    addOwnerLog(db, uid, 'review', `Content #${contentId} marked ${status}.`);
-    res.json({ id: contentId, approval_status: status });
+    const approvedBy = status === 'approved' ? `human:${uid}` : null;
+    const project = db
+      .prepare(
+        `SELECT cp.id, cp.owner_uid, cp.channel_id, cp.tenant_id, cp.title, cp.caption_text, cp.script, cp.rendered_path, c.platform
+         FROM content_projects cp
+         JOIN channels c ON c.id = cp.channel_id
+         WHERE cp.id = ? AND cp.owner_uid = ?`,
+      )
+      .get(contentId, uid) as
+      | {
+          id: number;
+          owner_uid: string;
+          channel_id: number;
+          tenant_id: string;
+          title: string;
+          caption_text: string;
+          script: string;
+          rendered_path: string | null;
+          platform: PublishPlatform;
+        }
+      | undefined;
+    if (!project) return res.status(404).json({ detail: 'Content project not found' });
+
+    db.prepare('UPDATE content_projects SET approval_status = ?, approved_at = ?, approved_by = ?, updated_at = ? WHERE id = ? AND owner_uid = ?').run(
+      status,
+      status === 'approved' ? now : null,
+      approvedBy,
+      now,
+      contentId,
+      uid,
+    );
+
+    if (project.platform === 'youtube' || project.platform === 'instagram') {
+      const contentSha256 = computePublishContentHash({
+        contentId: project.id,
+        channelId: project.channel_id,
+        platform: project.platform,
+        title: project.title,
+        caption: project.caption_text || '',
+        script: project.script || '',
+        renderedPath: project.rendered_path || '',
+      });
+      recordHumanPublishApproval(db, {
+        tenantId: project.tenant_id,
+        ownerUid: project.owner_uid,
+        channelId: project.channel_id,
+        contentId: project.id,
+        platform: project.platform,
+        contentSha256,
+        approverUid: uid,
+        approverRole: req.authUser!.role,
+        actorType: 'human',
+        decision: status === 'approved' ? 'approved' : status === 'rejected' ? 'rejected' : 'revoked',
+        note: 'Recorded via content review endpoint',
+        ttlSeconds: 86400,
+      });
+    }
+
+    addOwnerLog(db, uid, 'review', `Content #${contentId} marked ${status} by ${uid}.`);
+    res.json({ id: contentId, approval_status: status, approved_by: approvedBy });
   });
 
   // --- Media Toolchain, Asset Import, Persistent Render & Authenticated Exports ---
@@ -3478,6 +3635,10 @@ export function createStudioApp(
     const projects = db.prepare(sql).all(...params) as Array<{
       id: number;
       channel_id: number;
+      tenant_id: string;
+      title: string;
+      caption_text: string;
+      script: string;
       platform: 'youtube' | 'instagram';
       rendered_path: string | null;
       staged_video_url: string | null;
@@ -3489,8 +3650,33 @@ export function createStudioApp(
     const tx = db.transaction(() => {
       for (const p of projects) {
         db.prepare(
-          "UPDATE content_projects SET approval_status = 'approved', approved_at = COALESCE(approved_at, ?), auto_publish = ?, updated_at = ? WHERE id = ? AND owner_uid = ?",
-        ).run(now, scheduleLive ? 1 : 0, now, p.id, uid);
+          "UPDATE content_projects SET approval_status = 'approved', approved_at = COALESCE(approved_at, ?), approved_by = ?, auto_publish = ?, updated_at = ? WHERE id = ? AND owner_uid = ?",
+        ).run(now, `human:${uid}`, scheduleLive ? 1 : 0, now, p.id, uid);
+        if (p.platform === 'youtube' || p.platform === 'instagram') {
+          const contentSha256 = computePublishContentHash({
+            contentId: p.id,
+            channelId: p.channel_id,
+            platform: p.platform,
+            title: p.title,
+            caption: p.caption_text || '',
+            script: p.script || '',
+            renderedPath: p.rendered_path || '',
+          });
+          recordHumanPublishApproval(db, {
+            tenantId: p.tenant_id || '',
+            ownerUid: uid,
+            channelId: p.channel_id,
+            contentId: p.id,
+            platform: p.platform,
+            contentSha256,
+            approverUid: uid,
+            approverRole: req.authUser!.role,
+            actorType: 'human',
+            decision: 'approved',
+            note: 'Recorded via approve-and-schedule endpoint',
+            ttlSeconds: 86400,
+          });
+        }
         approvedCount++;
 
         if (scheduleLive && p.rendered_path) {
@@ -3588,7 +3774,12 @@ export function createStudioApp(
       return res.status(409).json({ detail: 'Render the vertical MP4 first before staging to Gemini Files.' });
     }
     try {
-      const safePath = resolveSafePath(EXPORTS_DIR, project.rendered_path);
+      let safePath = '';
+      try {
+        safePath = resolveConfinedStudioFile(EXPORTS_DIR, project.rendered_path, { expectedOwnerUid: uid });
+      } catch {
+        return res.status(409).json({ detail: 'Rendered MP4 missing or invalid on this server. Re-render the video and try again.' });
+      }
       if (!fs.existsSync(safePath)) {
         return res.status(409).json({ detail: 'Rendered MP4 missing on disk.' });
       }
@@ -3596,14 +3787,12 @@ export function createStudioApp(
         filePath: safePath,
         displayName: `${project.title || 'Studio Render'} (#${project.id})`,
       });
-      db.prepare('UPDATE content_projects SET gemini_file_uri = ?, updated_at = ? WHERE id = ? AND owner_uid = ?').run(
-        uploaded.uri,
-        nowIso(),
-        contentId,
-        uid,
-      );
-      addOwnerLog(db, uid, 'storage', `Uploaded rendered MP4 #${contentId} to free Gemini Files bucket.`);
-      res.json(uploaded);
+      const expiresAt = uploaded.expirationTime || new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString();
+      db.prepare(
+        'UPDATE content_projects SET gemini_file_name = ?, gemini_file_uri = ?, gemini_file_expires_at = ?, updated_at = ? WHERE id = ? AND owner_uid = ?',
+      ).run(uploaded.name, uploaded.uri, expiresAt, nowIso(), contentId, uid);
+      addOwnerLog(db, uid, 'storage', `Uploaded rendered MP4 #${contentId} to free Gemini Files bucket (expires ${expiresAt}).`);
+      res.json({ ...uploaded, expirationTime: expiresAt });
     } catch (err) {
       const status = (err as { status?: number })?.status || 502;
       res.status(status).json({ detail: redactSecrets(err) });
@@ -3620,7 +3809,7 @@ export function createStudioApp(
 
     if (project.rendered_path) {
       try {
-        const safePath = resolveSafePath(EXPORTS_DIR, project.rendered_path);
+        const safePath = resolveConfinedStudioFile(EXPORTS_DIR, project.rendered_path, { expectedOwnerUid: uid });
         fs.rmSync(safePath, { force: true });
       } catch {
         // ignore
@@ -3628,14 +3817,14 @@ export function createStudioApp(
     }
     if (project.subtitle_path) {
       try {
-        const safeSrtPath = resolveSafePath(EXPORTS_DIR, project.subtitle_path);
+        const safeSrtPath = resolveConfinedStudioFile(EXPORTS_DIR, project.subtitle_path, { expectedOwnerUid: uid });
         fs.rmSync(safeSrtPath, { force: true });
       } catch {
         // ignore
       }
     }
     db.prepare(
-      "UPDATE content_projects SET rendered_path = NULL, subtitle_path = NULL, render_encoder = NULL, staged_video_url = NULL, staged_storage_path = NULL, gemini_file_uri = NULL, status = 'draft', updated_at = ? WHERE id = ? AND owner_uid = ?",
+      "UPDATE content_projects SET rendered_path = NULL, subtitle_path = NULL, render_encoder = NULL, staged_video_url = NULL, staged_storage_path = NULL, gemini_file_name = NULL, gemini_file_uri = NULL, gemini_file_expires_at = NULL, status = 'draft', updated_at = ? WHERE id = ? AND owner_uid = ?",
     ).run(nowIso(), contentId, uid);
     res.json({ cleaned: true });
   });
@@ -3655,7 +3844,7 @@ export function createStudioApp(
     }
     if (project.rendered_path) {
       try {
-        const safePath = resolveSafePath(EXPORTS_DIR, project.rendered_path);
+        const safePath = resolveConfinedStudioFile(EXPORTS_DIR, project.rendered_path, { expectedOwnerUid: uid });
         if (fs.existsSync(safePath) && fs.statSync(safePath).isFile()) {
           const mt = signMediaAccessToken({ uid, chid: channelId, cid: contentId, kind: 'video' }, 600);
           return res.json({
@@ -3714,7 +3903,7 @@ export function createStudioApp(
     }
     let safePath = '';
     try {
-      safePath = resolveSafePath(EXPORTS_DIR, project.rendered_path);
+      safePath = resolveConfinedStudioFile(EXPORTS_DIR, project.rendered_path, { expectedOwnerUid: resolvedUid });
     } catch {
       return res.status(403).json({ detail: 'Access denied' });
     }
@@ -3801,7 +3990,7 @@ export function createStudioApp(
       let srtContent = '';
       if (project.subtitle_path) {
         try {
-          const safeSrt = resolveSafePath(EXPORTS_DIR, project.subtitle_path);
+          const safeSrt = resolveConfinedStudioFile(EXPORTS_DIR, project.subtitle_path, { expectedOwnerUid: uid });
           if (fs.existsSync(safeSrt) && fs.statSync(safeSrt).isFile()) {
             srtContent = fs.readFileSync(safeSrt, 'utf8');
           }
@@ -4860,29 +5049,62 @@ export function createStudioApp(
 
     setSchedulerPaused(false);
 
+    const enableFullAuto = req.body?.publishing_mode === 'full_auto' && req.body?.confirm_full_auto === true;
     const updatedChannelsRes = targetChannelId
-      ? db
-          .prepare(
-            `UPDATE channels
-             SET execution_preference = 'cloud',
-                 automation_mode = 'auto',
-                 agent_enabled = 1,
-                 agent_auto_approve = 1,
-                 updated_at = ?
-             WHERE owner_uid = ? AND id = ? AND active = 1`,
-          )
-          .run(ts, uid, targetChannelId)
-      : db
-          .prepare(
-            `UPDATE channels
-             SET execution_preference = 'cloud',
-                 automation_mode = 'auto',
-                 agent_enabled = 1,
-                 agent_auto_approve = 1,
-                 updated_at = ?
-             WHERE owner_uid = ? AND active = 1`,
-          )
-          .run(ts, uid);
+      ? enableFullAuto
+        ? db
+            .prepare(
+              `UPDATE channels
+               SET execution_preference = 'cloud',
+                   automation_mode = 'auto',
+                   agent_enabled = 1,
+                   publishing_mode = 'full_auto',
+                   approval_required = 0,
+                   agent_auto_approve = 1,
+                   updated_at = ?
+               WHERE owner_uid = ? AND id = ? AND active = 1`,
+            )
+            .run(ts, uid, targetChannelId)
+        : db
+            .prepare(
+              `UPDATE channels
+               SET execution_preference = 'cloud',
+                   automation_mode = 'auto',
+                   agent_enabled = 1,
+                   publishing_mode = 'review',
+                   approval_required = 1,
+                   agent_auto_approve = 0,
+                   updated_at = ?
+               WHERE owner_uid = ? AND id = ? AND active = 1`,
+            )
+            .run(ts, uid, targetChannelId)
+      : enableFullAuto
+        ? db
+            .prepare(
+              `UPDATE channels
+               SET execution_preference = 'cloud',
+                   automation_mode = 'auto',
+                   agent_enabled = 1,
+                   publishing_mode = 'full_auto',
+                   approval_required = 0,
+                   agent_auto_approve = 1,
+                   updated_at = ?
+               WHERE owner_uid = ? AND active = 1`,
+            )
+            .run(ts, uid)
+        : db
+            .prepare(
+              `UPDATE channels
+               SET execution_preference = 'cloud',
+                   automation_mode = 'auto',
+                   agent_enabled = 1,
+                   publishing_mode = 'review',
+                   approval_required = 1,
+                   agent_auto_approve = 0,
+                   updated_at = ?
+               WHERE owner_uid = ? AND active = 1`,
+            )
+            .run(ts, uid);
 
     const promotedJobs = promoteStalledLocalWorkerJobsForCloudChannels(db, targetChannelId);
     addOwnerLog(
@@ -5108,6 +5330,24 @@ export function createStudioApp(
       updates.push('agent_goal = ?');
       params.push(req.body.agent_goal.trim().slice(0, 400));
     }
+    if (req.body?.publishing_mode !== undefined) {
+      const requestedMode = String(req.body.publishing_mode);
+      if (requestedMode !== 'review' && requestedMode !== 'full_auto') {
+        return res.status(422).json({ detail: 'publishing_mode must be review or full_auto.' });
+      }
+      if (requestedMode === 'full_auto') {
+        if (req.body?.confirm_full_auto !== true) {
+          return res.status(400).json({
+            detail: 'Enabling Full Auto publishing requires explicit confirmation (confirm_full_auto: true).',
+          });
+        }
+        updates.push('publishing_mode = ?', 'approval_required = ?', 'agent_auto_approve = ?');
+        params.push('full_auto', 0, 1);
+      } else {
+        updates.push('publishing_mode = ?', 'approval_required = ?', 'agent_auto_approve = ?');
+        params.push('review', 1, 0);
+      }
+    }
     if (updates.length > 0) {
       updates.push('updated_at = ?');
       params.push(nowIso(), channelId, uid);
@@ -5121,6 +5361,8 @@ export function createStudioApp(
       ...updated,
       agent_enabled: Boolean(updated.agent_enabled),
       agent_auto_approve: Boolean(updated.agent_auto_approve),
+      approval_required: Boolean(updated.approval_required),
+      publishing_mode: String(updated.publishing_mode || 'review'),
     });
   });
 
@@ -6399,6 +6641,27 @@ export function createStudioApp(
           .get(job.content_id) as { rendered_path: string | null; subtitle_path: string | null } | undefined)
       : undefined;
 
+    let validatedRenderedPath: string | undefined;
+    let validatedSubtitlePath: string | undefined;
+    try {
+      if (typeof req.body?.rendered_local_path === 'string' && req.body.rendered_local_path.trim()) {
+        validatedRenderedPath = resolveConfinedStudioFile(EXPORTS_DIR, req.body.rendered_local_path, {
+          expectedOwnerUid: w.ownerUid,
+        });
+      } else if (contentRow?.rendered_path) {
+        validatedRenderedPath = contentRow.rendered_path;
+      }
+      if (typeof req.body?.subtitle_local_path === 'string' && req.body.subtitle_local_path.trim()) {
+        validatedSubtitlePath = resolveConfinedStudioFile(EXPORTS_DIR, req.body.subtitle_local_path, {
+          expectedOwnerUid: w.ownerUid,
+        });
+      } else if (contentRow?.subtitle_path) {
+        validatedSubtitlePath = contentRow.subtitle_path;
+      }
+    } catch {
+      return res.status(400).json({ detail: 'Invalid worker artifact path: must stay within the studio exports directory.' });
+    }
+
     const out = completeWorkerJob(db, {
       jobId,
       workerId: w.deviceId,
@@ -6406,14 +6669,8 @@ export function createStudioApp(
       ownerUid: w.ownerUid,
       leaseToken: String(req.body?.lease_token || ''),
       result: (req.body?.result && typeof req.body.result === 'object' ? req.body.result : req.body) as Record<string, unknown>,
-      renderedLocalPath:
-        typeof req.body?.rendered_local_path === 'string'
-          ? req.body.rendered_local_path
-          : contentRow?.rendered_path || undefined,
-      subtitleLocalPath:
-        typeof req.body?.subtitle_local_path === 'string'
-          ? req.body.subtitle_local_path
-          : contentRow?.subtitle_path || undefined,
+      renderedLocalPath: validatedRenderedPath,
+      subtitleLocalPath: validatedSubtitlePath,
     });
     if (!out.ok) return res.status(typeof out.status === 'number' ? out.status : 400).json({ detail: out.detail });
 
@@ -7059,7 +7316,7 @@ export function createStudioApp(
     if (!row || !row.thumbnail_path) return res.status(404).json({ detail: 'Thumbnail not generated yet' });
     let safe = '';
     try {
-      safe = resolveSafePath(EXPORTS_DIR, row.thumbnail_path);
+      safe = resolveConfinedStudioFile(EXPORTS_DIR, row.thumbnail_path, { expectedOwnerUid: uid });
     } catch {
       return res.status(403).json({ detail: 'Access denied' });
     }
@@ -7551,6 +7808,51 @@ export function createStudioApp(
     }
   });
 
+  app.get('/api/admin/backups/status', requireAuth, requireAdmin, (_req, res) => {
+    const snapshots = listBackupSnapshots();
+    const latest = snapshots[0] || null;
+    res.json({
+      r2_configured: isObjectStorageConfigured(),
+      media_storage: getMediaStorageStatus(),
+      total_snapshots: snapshots.length,
+      latest_snapshot: latest
+        ? {
+            backupId: latest.backupId,
+            createdAt: latest.createdAt,
+            dbSizeBytes: latest.dbSizeBytes,
+            sha256: latest.sha256,
+            integrityOk: latest.integrityOk,
+            foreignKeyViolations: latest.foreignKeyViolations,
+            cloudStorageUploaded: latest.cloudStorageUploaded,
+            cloudStorageKey: latest.cloudStorageKey || null,
+            cloudStorageNote: latest.cloudStorageNote || null,
+          }
+        : null,
+    });
+  });
+
+  app.post('/api/admin/backups/r2', requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const label = typeof req.body?.label === 'string' ? req.body.label : 'r2-sync';
+      const result = await backupDatabaseSnapshotToR2(db, { label });
+      recordAuditLog(db, {
+        actorUid: req.authUser!.uid,
+        action: 'database_backup_r2_attempt',
+        resourceType: 'backup',
+        resourceId: result.backupId,
+        details: {
+          configured: result.configured,
+          uploaded: result.uploaded,
+          ok: result.ok,
+          sha256: result.sha256,
+        },
+      });
+      res.status(result.configured ? (result.ok ? 201 : 502) : 202).json(result);
+    } catch (err) {
+      res.status(500).json({ detail: redactSecrets(err) || 'Failed to run R2 backup snapshot' });
+    }
+  });
+
   app.get('/api/admin/workers/health', requireAuth, requireAdmin, (_req, res) => {
     res.json(getWorkerAndQueueHealth(db));
   });
@@ -7810,6 +8112,315 @@ export function createStudioApp(
       details: { status: result.status, dry_run: req.body?.dry_run === true, force: req.body?.force === true },
     });
     res.json(result);
+  });
+
+  // --- Stage 3C: Readiness Probe (deep check — NOT polled by idle uptime monitors) ---
+  app.get('/api/ready', async (_req: Request, res: Response) => {
+    const mode = resolveDataBackendMode();
+    let sqliteOk = false;
+    try {
+      const ping = db.prepare('SELECT 1 AS ok').get() as { ok?: number } | undefined;
+      sqliteOk = ping?.ok === 1;
+    } catch {
+      sqliteOk = false;
+    }
+
+    let postgresStatus: { configured: boolean; ok?: boolean; latencyMs?: number; error?: string } = {
+      configured: isPostgresConfigured(),
+    };
+    if (mode === 'postgres' && isPostgresConfigured()) {
+      const pgCheck = await checkPostgresReady(getPostgresPool());
+      postgresStatus = { configured: true, ok: pgCheck.ok, latencyMs: pgCheck.latencyMs, ...(pgCheck.error ? { error: pgCheck.error } : {}) };
+    }
+
+    const toolchain = await detectMediaToolchain();
+    const appSecretLoaded = Boolean(config.appSecret && config.appSecret.length >= 16);
+    const dbReady = mode === 'postgres' ? Boolean(postgresStatus.ok) : sqliteOk;
+    const ready = dbReady && appSecretLoaded;
+
+    res.status(ready ? 200 : 503).json({
+      status: ready ? 'ready' : 'not_ready',
+      data_backend: mode,
+      sqlite_ok: sqliteOk,
+      postgres: postgresStatus,
+      app_secret_loaded: appSecretLoaded,
+      app_secret_source: config.appSecretSource,
+      ffmpeg_available: toolchain.ffmpegAvailable,
+      media_storage_provider: config.mediaStorageProvider,
+      firestore_dual_write_enabled:
+        mode !== 'postgres' && String(process.env.DISABLE_FIRESTORE_DUAL_WRITE || '').toLowerCase() !== 'true',
+    });
+  });
+
+  // --- Stage 3C: Authoritative Capabilities (disables Firestore dual-write on Postgres) ---
+  app.get('/api/system/capabilities', requireAuth, (_req: AuthedRequest, res: Response) => {
+    const mode = resolveDataBackendMode();
+    const dualWriteDisabled =
+      mode === 'postgres' || String(process.env.DISABLE_FIRESTORE_DUAL_WRITE || '').toLowerCase() === 'true';
+    res.json({
+      data_backend: mode,
+      authoritative_db: mode === 'postgres' ? 'neon_postgres' : 'sqlite',
+      firestore_dual_write_enabled: !dualWriteDisabled,
+      free_tier_only: isGeminiFreeTierOnly(),
+      review_mode_mandatory: true,
+      worker_mode: String(process.env.WORKER_MODE || 'embedded').toLowerCase(),
+      gemini_rpm_limit: getConfiguredGeminiRpmLimit(),
+      gemini_pause_state: getGeminiPauseState(),
+    });
+  });
+
+  // --- Stage 3C: Free-Tier Resource Usage & Quotas ---
+  app.get('/api/system/quotas', requireAuth, async (_req: AuthedRequest, res: Response) => {
+    ensureResourceUsageTableSync(db);
+    const resources = await listResourceUsageSummary(db);
+    res.json({
+      free_tier_only: isGeminiFreeTierOnly(),
+      gemini: {
+        quota: getGeminiQuotaStatus(),
+        rpm_limit: getConfiguredGeminiRpmLimit(),
+        pause_state: getGeminiPauseState(),
+      },
+      resources,
+      disclaimer:
+        'App counters measure Express-originated operations accurately. SDK retries, direct presigned downloads, and exact billing meters require provider-dashboard reconciliation. Zero cost and unlimited uptime are not guaranteed.',
+    });
+  });
+
+  // --- Stage 3C: Hardened HMAC + Timestamp + Nonce Replay-Protected Cron Tick ---
+  app.post('/api/cron/tick', async (req: Request, res: Response) => {
+    const startedAt = Date.now();
+    const ring = getConfiguredCronKeyRing();
+    if (!ring) {
+      return res.status(503).json({
+        detail: 'CRON_SIGNING_KEY_CURRENT is not configured on the server.',
+      });
+    }
+
+    ensureCronTablesSync(db);
+    ensureQueueColumnsSync(db);
+    const rawBody = (req as Request & { rawBody?: Buffer }).rawBody ?? Buffer.from(JSON.stringify(req.body || {}), 'utf8');
+
+    let verified: { keyId: string; windowKey: string; nonce: string };
+    try {
+      verified = await verifyAndConsumeCronRequest(db, ring, {
+        keyId: String(req.headers['x-cron-key-id'] || ''),
+        timestamp: String(req.headers['x-cron-timestamp'] || ''),
+        nonce: String(req.headers['x-cron-nonce'] || ''),
+        signature: String(req.headers['x-cron-signature'] || ''),
+        rawBody,
+      });
+    } catch (err) {
+      if (err instanceof CronAuthError) {
+        return res.status(err.status).json({ detail: err.message, code: err.code });
+      }
+      return res.status(401).json({ detail: 'Cron authentication failed.' });
+    }
+
+    const claimed = await claimCronExecutionWindow(db, verified.windowKey);
+    if (!claimed) {
+      return res.json({ status: 'ok', skipped: true, reason: 'window_already_executed', window_key: verified.windowKey });
+    }
+
+    try {
+      const leaseSweep = await reclaimExpiredAtomicLeases(db);
+      const workerReclaimed = reclaimExpiredWorkerLeases(db);
+      const reportsDispatched = await dispatchDueMorningReportsIST(db);
+      const durationMs = Date.now() - startedAt;
+      await completeCronExecutionWindow(db, {
+        windowKey: verified.windowKey,
+        status: 'completed',
+        jobsClaimed: leaseSweep.reclaimedRenders,
+        durationMs,
+      });
+      return res.json({
+        status: 'ok',
+        skipped: false,
+        window_key: verified.windowKey,
+        reclaimed_renders: leaseSweep.reclaimedRenders,
+        held_uploads_for_review: leaseSweep.heldUploadsForReview,
+        worker_leases_reclaimed: workerReclaimed,
+        reports_dispatched: reportsDispatched,
+        duration_ms: durationMs,
+      });
+    } catch (err) {
+      await completeCronExecutionWindow(db, {
+        windowKey: verified.windowKey,
+        status: 'failed',
+        jobsClaimed: 0,
+        durationMs: Date.now() - startedAt,
+      });
+      return res.status(500).json({ detail: redactSecrets(err) });
+    }
+  });
+
+  // --- Stage 3C: Explicit Dual-Proof Firebase Account Linking (NEVER merges on email alone) ---
+  app.post('/api/auth/link-firebase', authRateLimiter, requireAuth, async (req: AuthedRequest, res: Response) => {
+    const legacyUser = req.authUser!;
+    if (legacyUser.authType === 'firebase') {
+      return res.status(409).json({
+        detail: 'Current session is already a Firebase identity. Sign in with the legacy password session first to link it.',
+      });
+    }
+    const firebaseIdToken = String(req.body?.firebase_id_token || '').trim();
+    const confirmLink = req.body?.confirm === true;
+    if (!firebaseIdToken || !confirmLink) {
+      return res.status(422).json({
+        detail: 'Both a fresh firebase_id_token and explicit confirm: true are required. Identities are never merged by email alone.',
+      });
+    }
+
+    const verifier = options?.tokenVerifier || defaultFirebaseTokenVerifier;
+    let firebaseUser: { uid: string; email: string; emailVerified: boolean; name?: string };
+    try {
+      firebaseUser = await verifier(firebaseIdToken);
+    } catch {
+      return res.status(401).json({ detail: 'Invalid or expired Firebase ID token.' });
+    }
+
+    if (!firebaseUser.uid || firebaseUser.uid === legacyUser.uid) {
+      return res.status(422).json({ detail: 'Target Firebase UID must be distinct from the current legacy session UID.' });
+    }
+
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS account_link_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        legacy_uid TEXT NOT NULL,
+        firebase_uid TEXT NOT NULL,
+        linked_by_uid TEXT NOT NULL,
+        verification_method TEXT NOT NULL CHECK (verification_method IN ('dual_session_proof')),
+        notes TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+    `);
+
+    const now = nowIso();
+    db.prepare(
+      `INSERT INTO account_link_events (legacy_uid, firebase_uid, linked_by_uid, verification_method, notes, created_at)
+       VALUES (?, ?, ?, 'dual_session_proof', ?, ?)`,
+    ).run(
+      legacyUser.uid,
+      firebaseUser.uid,
+      legacyUser.uid,
+      'Explicit dual-session proof verified (legacy session + Firebase ID token).',
+      now,
+    );
+
+    recordAuditLog(db, {
+      actorUid: legacyUser.uid,
+      actorRole: legacyUser.role,
+      action: 'auth.account_link_requested',
+      resourceType: 'user',
+      resourceId: firebaseUser.uid,
+      details: { legacy_uid: legacyUser.uid, firebase_uid: firebaseUser.uid, method: 'dual_session_proof' },
+    });
+
+    return res.json({
+      linked_event_recorded: true,
+      legacy_uid: legacyUser.uid,
+      firebase_uid: firebaseUser.uid,
+      verification_method: 'dual_session_proof',
+      note: 'Identity link verified and audited. Data ownership migration remains an explicit admin-reviewed operation.',
+    });
+  });
+
+  // --- Stage 3C: Human-Only Review Mode Approval Ledger ---
+  app.post('/api/projects/:id/review-approval', requireAuth, (req: AuthedRequest, res: Response) => {
+    const contentId = Number(req.params.id);
+    if (!Number.isInteger(contentId) || contentId <= 0) {
+      return res.status(422).json({ detail: 'Invalid project ID.' });
+    }
+    const platform = String(req.body?.platform || '').trim().toLowerCase() as PublishPlatform;
+    const decision = String(req.body?.decision || '').trim().toLowerCase() as ApprovalDecision;
+    if ((platform !== 'youtube' && platform !== 'instagram') || !['approved', 'rejected', 'revoked'].includes(decision)) {
+      return res.status(422).json({ detail: 'Valid platform (youtube|instagram) and decision (approved|rejected|revoked) are required.' });
+    }
+
+    const project = db
+      .prepare('SELECT id, owner_uid, channel_id, tenant_id, title, caption_text, script, rendered_path FROM content_projects WHERE id = ? AND owner_uid = ?')
+      .get(contentId, req.authUser!.uid) as
+      | {
+          id: number;
+          owner_uid: string;
+          channel_id: number;
+          tenant_id: string;
+          title: string;
+          caption_text: string;
+          script: string;
+          rendered_path: string | null;
+        }
+      | undefined;
+
+    if (!project) {
+      return res.status(404).json({ detail: 'Project not found or not owned by this account.' });
+    }
+
+    const contentSha256 = computePublishContentHash({
+      contentId: project.id,
+      channelId: project.channel_id,
+      platform,
+      title: project.title,
+      caption: project.caption_text || '',
+      script: project.script || '',
+      renderedPath: project.rendered_path || '',
+    });
+
+    try {
+      const saved = recordHumanPublishApproval(db, {
+        tenantId: project.tenant_id,
+        ownerUid: project.owner_uid,
+        channelId: project.channel_id,
+        contentId: project.id,
+        platform,
+        contentSha256,
+        approverUid: req.authUser!.uid,
+        approverRole: req.authUser!.role,
+        actorType: 'human',
+        decision,
+        note: typeof req.body?.note === 'string' ? req.body.note : '',
+        ttlSeconds: Number(req.body?.ttl_seconds) || 86400,
+      });
+
+      recordAuditLog(db, {
+        actorUid: req.authUser!.uid,
+        actorRole: req.authUser!.role,
+        action: `review_approval.${decision}`,
+        resourceType: 'content_project',
+        resourceId: project.id,
+        details: { platform, content_sha256: contentSha256, approval_id: saved.id },
+      });
+
+      return res.json({
+        approval_id: saved.id,
+        content_id: project.id,
+        platform,
+        decision,
+        content_sha256: contentSha256,
+        approved_at: saved.approvedAt,
+        expires_at: saved.expiresAt,
+      });
+    } catch (err) {
+      if (err instanceof PublishApprovalError) {
+        return res.status(err.status).json({ detail: err.message, code: err.code });
+      }
+      return res.status(500).json({ detail: redactSecrets(err) });
+    }
+  });
+
+  app.get('/api/projects/:id/review-approval', requireAuth, (req: AuthedRequest, res: Response) => {
+    const contentId = Number(req.params.id);
+    if (!Number.isInteger(contentId) || contentId <= 0) {
+      return res.status(422).json({ detail: 'Invalid project ID.' });
+    }
+    ensurePublishApprovalsTableSync(db);
+    const rows = db
+      .prepare(
+        `SELECT id, platform, content_sha256, approver_uid, approver_role, decision, note, approved_at, expires_at
+         FROM publish_approvals
+         WHERE content_id = ? AND owner_uid = ?
+         ORDER BY id DESC LIMIT 20`,
+      )
+      .all(contentId, req.authUser!.uid);
+    res.json({ approvals: rows });
   });
 
   return app;

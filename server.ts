@@ -76,48 +76,93 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
-  setInterval(() => {
-    void processNextPendingJob(db);
-  }, 5000);
+  const runEmbeddedWorker = String(process.env.WORKER_MODE || 'embedded').trim().toLowerCase() !== 'external';
+  const intervals: Array<ReturnType<typeof setInterval>> = [];
 
-  setInterval(() => {
-    reclaimExpiredWorkerLeases(db);
-    void checkConnectivityAndResume(db).then(({ recovery }) => {
-      if (recovery.resumed > 0) void processNextPendingJob(db);
-    });
-    void dispatchDueMorningReportsIST(db);
-    void runDueChannelAgents(db).then((ran) => {
-      if (ran > 0) void processNextPendingJob(db);
-    });
-  }, 60000);
+  if (runEmbeddedWorker) {
+    intervals.push(
+      setInterval(() => {
+        void processNextPendingJob(db);
+      }, 5000),
+    );
 
-  const startupConnTimer = setTimeout(() => {
-    void checkConnectivityAndResume(db, { force: true }).then(({ recovery }) => {
-      if (recovery.resumed > 0) void processNextPendingJob(db);
-    });
-  }, 2500);
-  startupConnTimer.unref?.();
+    intervals.push(
+      setInterval(() => {
+        reclaimExpiredWorkerLeases(db);
+        void checkConnectivityAndResume(db).then(({ recovery }) => {
+          if (recovery.resumed > 0) void processNextPendingJob(db);
+        });
+        void dispatchDueMorningReportsIST(db);
+        void runDueChannelAgents(db).then((ran) => {
+          if (ran > 0) void processNextPendingJob(db);
+        });
+      }, 60000),
+    );
 
-  const startupJobTimer = setTimeout(() => {
-    void processNextPendingJob(db);
-  }, 1500);
-  startupJobTimer.unref?.();
+    const startupConnTimer = setTimeout(() => {
+      void checkConnectivityAndResume(db, { force: true }).then(({ recovery }) => {
+        if (recovery.resumed > 0) void processNextPendingJob(db);
+      });
+    }, 2500);
+    startupConnTimer.unref?.();
 
-  const startupAgentTimer = setTimeout(() => {
-    void runDueChannelAgents(db).then((ran) => {
-      if (ran > 0) void processNextPendingJob(db);
-    });
-  }, 8000);
-  startupAgentTimer.unref?.();
+    const startupJobTimer = setTimeout(() => {
+      void processNextPendingJob(db);
+    }, 1500);
+    startupJobTimer.unref?.();
 
-  const startupReportTimer = setTimeout(() => {
-    void dispatchDueMorningReportsIST(db);
-  }, 60000);
-  startupReportTimer.unref?.();
+    const startupAgentTimer = setTimeout(() => {
+      void runDueChannelAgents(db).then((ran) => {
+        if (ran > 0) void processNextPendingJob(db);
+      });
+    }, 8000);
+    startupAgentTimer.unref?.();
 
-  app.listen(config.port, '0.0.0.0', () => {
+    const startupReportTimer = setTimeout(() => {
+      void dispatchDueMorningReportsIST(db);
+    }, 60000);
+    startupReportTimer.unref?.();
+  } else {
+    console.log('WORKER_MODE=external: embedded intervals disabled (API-only mode).');
+  }
+
+  const server = app.listen(config.port, '0.0.0.0', () => {
     console.log(`Universal AI Content Studio listening on http://0.0.0.0:${config.port}`);
   });
+
+  let shuttingDown = false;
+  const gracefulShutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[api] Received ${signal}; starting graceful shutdown...`);
+    for (const iv of intervals) clearInterval(iv);
+
+    const forceExit = setTimeout(() => {
+      console.error('[api] Graceful shutdown timed out after 10s; forcing exit.');
+      process.exit(1);
+    }, 10_000);
+    forceExit.unref?.();
+
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+    try {
+      const { closePostgresPools } = await import('./server/db/pg.ts');
+      await closePostgresPools();
+    } catch {
+      // ignore if pg pool was never initialized
+    }
+    try {
+      db.close();
+    } catch {
+      // ignore close error
+    }
+    clearTimeout(forceExit);
+    process.exit(0);
+  };
+
+  process.on('SIGTERM', () => { void gracefulShutdown('SIGTERM'); });
+  process.on('SIGINT', () => { void gracefulShutdown('SIGINT'); });
 }
 
 startServer();

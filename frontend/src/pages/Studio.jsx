@@ -1839,6 +1839,7 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
               settings={settings}
               trainingProfiles={trainingData?.profiles || []}
               onRefreshAuth={onRefreshAuth}
+              onRefreshSettings={load}
               onLogout={onLogout}
               act={act}
               busy={busy}
@@ -6593,6 +6594,7 @@ function AccountSettingsPage({
   settings,
   trainingProfiles = [],
   onRefreshAuth,
+  onRefreshSettings,
   onLogout,
   act,
   busy,
@@ -7227,10 +7229,22 @@ function AccountSettingsPage({
             </div>
             <div className="checklist-item">
               <span>Video Renderer (FFmpeg)</span>
-              <span className={`status-text ${settings.toolchain?.ffmpegAvailable ? 'ok' : 'err'}`}>
-                {settings.toolchain?.ffmpegAvailable ? 'Ready' : 'Missing'}
-              </span>
+              {settings.toolchain === undefined ? (
+                <span className="status-text warn">Checking...</span>
+              ) : (
+                <span
+                  className={`status-text ${settings.toolchain?.ffmpegAvailable ? 'ok' : 'err'}`}
+                  title={settings.toolchain?.ffmpegAvailable ? (settings.toolchain?.ffmpegVersion || 'FFmpeg ready') : (settings.toolchain?.error || 'FFmpeg binary not found on this server')}
+                >
+                  {settings.toolchain?.ffmpegAvailable ? 'Ready' : 'Missing'}
+                </span>
+              )}
             </div>
+            {settings.toolchain && !settings.toolchain.ffmpegAvailable && settings.toolchain.error && (
+              <div className="checklist-item" style={{ fontSize: '0.82rem', opacity: 0.85 }}>
+                <span style={{ wordBreak: 'break-word' }}>{settings.toolchain.error}</span>
+              </div>
+            )}
           </div>
           <div className="draft-actions" style={{ marginTop: 14 }}>
             {firebaseUser?.authType === 'firebase' && !emailVerified && (
@@ -7250,6 +7264,7 @@ function AccountSettingsPage({
                   await reloadFirebaseUser().catch(() => {});
                 }
                 await onRefreshAuth();
+                await onRefreshSettings?.();
               }}
             >
               Refresh Status

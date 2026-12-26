@@ -1,0 +1,28 @@
+{"created_at":"2026-12-26T07:04:52.569Z","description":"","id":1,"name":"Gaming","owner_uid":null,"research_rules_json":"{}","sensitivity":"standard"}
+{"created_at":"2026-12-26T07:04:52.569Z","description":"","id":2,"name":"Technology","owner_uid":null,"research_rules_json":"{}","sensitivity":"standard"}
+{"created_at":"2026-12-26T07:04:52.569Z","description":"","id":3,"name":"Artificial Intelligence","owner_uid":null,"research_rules_json":"{}","sensitivity":"standard"}
+{"created_at":"2026-12-26T07:04:52.569Z","description":"","id":4,"name":"Business","owner_uid":null,"research_rules_json":"{}","sensitivity":"standard"}
+{"created_at":"2026-12-26T07:04:52.569Z","description":"","id":5,"name":"Finance","owner_uid":null,"research_rules_json":"{}","sensitivity":"high"}
+{"created_at":"2026-12-26T07:04:52.569Z","description":"","id":6,"name":"Education","owner_uid":null,"research_rules_json":"{}","sensitivity":"standard"}
+{"created_at":"2026-12-26T07:04:52.569Z","description":"","id":7,"name":"Motivation","owner_uid":null,"research_rules_json":"{}","sensitivity":"standard"}
+{"created_at":"2026-12-26T07:04:52.569Z","description":"","id":8,"name":"Facts","owner_uid":null,"research_rules_json":"{}","sensitivity":"standard"}
+{"created_at":"2026-12-26T07:04:52.569Z","description":"","id":9,"name":"History","owner_uid":null,"research_rules_json":"{}","sensitivity":"standard"}
+{"created_at":"2026-12-26T07:04:52.569Z","description":"","id":10,"name":"Science","owner_uid":null,"research_rules_json":"{}","sensitivity":"standard"}
+{"created_at":"2026-12-26T07:04:52.569Z","description":"","id":11,"name":"Entertainment","owner_uid":null,"research_rules_json":"{}","sensitivity":"standard"}
+{"created_at":"2026-12-26T07:04:52.569Z","description":"","id":12,"name":"Movies and entertainment news","owner_uid":null,"research_rules_json":"{}","sensitivity":"standard"}
+{"created_at":"2026-12-26T07:04:52.569Z","description":"","id":13,"name":"Anime","owner_uid":null,"research_rules_json":"{}","sensitivity":"standard"}
+{"created_at":"2026-12-26T07:04:52.569Z","description":"","id":14,"name":"Sports","owner_uid":null,"research_rules_json":"{}","sensitivity":"standard"}
+{"created_at":"2026-12-26T07:04:52.569Z","description":"","id":15,"name":"Cricket","owner_uid":null,"research_rules_json":"{}","sensitivity":"standard"}
+{"created_at":"2026-12-26T07:04:52.569Z","description":"","id":16,"name":"Football","owner_uid":null,"research_rules_json":"{}","sensitivity":"standard"}
+{"created_at":"2026-12-26T07:04:52.569Z","description":"","id":17,"name":"Fitness","owner_uid":null,"research_rules_json":"{}","sensitivity":"standard"}
+{"created_at":"2026-12-26T07:04:52.569Z","description":"","id":18,"name":"Health education","owner_uid":null,"research_rules_json":"{}","sensitivity":"high"}
+{"created_at":"2026-12-26T07:04:52.569Z","description":"","id":19,"name":"Travel","owner_uid":null,"research_rules_json":"{}","sensitivity":"standard"}
+{"created_at":"2026-12-26T07:04:52.569Z","description":"","id":20,"name":"Food","owner_uid":null,"research_rules_json":"{}","sensitivity":"standard"}
+{"created_at":"2026-12-26T07:04:52.569Z","description":"","id":21,"name":"Cooking","owner_uid":null,"research_rules_json":"{}","sensitivity":"standard"}
+{"created_at":"2026-12-26T07:04:52.569Z","description":"","id":22,"name":"Lifestyle","owner_uid":null,"research_rules_json":"{}","sensitivity":"standard"}
+{"created_at":"2026-12-26T07:04:52.569Z","description":"","id":23,"name":"Fashion","owner_uid":null,"research_rules_json":"{}","sensitivity":"standard"}
+{"created_at":"2026-12-26T07:04:52.569Z","description":"","id":24,"name":"Automobile","owner_uid":null,"research_rules_json":"{}","sensitivity":"standard"}
+{"created_at":"2026-12-26T07:04:52.569Z","description":"","id":25,"name":"Real estate","owner_uid":null,"research_rules_json":"{}","sensitivity":"standard"}
+{"created_at":"2026-12-26T07:04:52.569Z","description":"","id":26,"name":"News and current affairs","owner_uid":null,"research_rules_json":"{}","sensitivity":"high"}
+{"created_at":"2026-12-26T07:04:52.569Z","description":"","id":27,"name":"Personal development","owner_uid":null,"research_rules_json":"{}","sensitivity":"standard"}
+{"created_at":"2026-12-26T07:04:52.569Z","description":"","id":28,"name":"Other","owner_uid":null,"research_rules_json":"{}","sensitivity":"standard"}

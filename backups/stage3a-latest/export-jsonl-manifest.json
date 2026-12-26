@@ -1,0 +1,207 @@
+{
+  "sourceDb": "backups/stage3a-latest/studio.db",
+  "mode": "dry_run_export_only",
+  "strictValidationSelfTest": {
+    "badJsonCaught": true,
+    "badTsCaught": true
+  },
+  "dynamicTenantCheckPassed": true,
+  "plannedRepairsAwaitingApproval": [
+    {
+      "type": "backfill_tenant_id_on_import_only",
+      "channelId": 1,
+      "resolvedTenantId": "ten_KBFFEMayOvVRC9lXlmlZv1v0rCz2",
+      "appliedToSqlite": false
+    },
+    {
+      "type": "set_agent_auto_approve_zero_on_import_only",
+      "channelId": 1,
+      "previousValue": 1,
+      "proposedValue": 0,
+      "appliedToSqlite": false
+    },
+    {
+      "type": "backfill_tenant_id_on_import_only",
+      "channelId": 2,
+      "resolvedTenantId": "ten_KBFFEMayOvVRC9lXlmlZv1v0rCz2",
+      "appliedToSqlite": false
+    },
+    {
+      "type": "set_agent_auto_approve_zero_on_import_only",
+      "channelId": 2,
+      "previousValue": 1,
+      "proposedValue": 0,
+      "appliedToSqlite": false
+    }
+  ],
+  "totalTables": 33,
+  "totalRows": 652,
+  "tables": {
+    "admin_credentials": {
+      "rowCount": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "file": "tables/admin_credentials.jsonl"
+    },
+    "agent_messages": {
+      "rowCount": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "file": "tables/agent_messages.jsonl"
+    },
+    "agent_runs": {
+      "rowCount": 8,
+      "sha256": "b23636aa936ce999f900e0185dda33e0245cc0b1479080efcf7abe30712ad4e9",
+      "file": "tables/agent_runs.jsonl"
+    },
+    "ai_training_profiles": {
+      "rowCount": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "file": "tables/ai_training_profiles.jsonl"
+    },
+    "analytics_snapshots": {
+      "rowCount": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "file": "tables/analytics_snapshots.jsonl"
+    },
+    "audit_logs": {
+      "rowCount": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "file": "tables/audit_logs.jsonl"
+    },
+    "channels": {
+      "rowCount": 2,
+      "sha256": "6de0a99f87f3511ae94ce0f87684e87cccd4475b7b2cd89864d4dbd250bbe3b7",
+      "file": "tables/channels.jsonl"
+    },
+    "content_projects": {
+      "rowCount": 56,
+      "sha256": "ec0a9d50ae452cbc437b2d2bf08d5728390111721f10f1585e37bb855757d452",
+      "file": "tables/content_projects.jsonl"
+    },
+    "daily_reports": {
+      "rowCount": 1,
+      "sha256": "f239343a539cc24af892f09e9d99a4d142c387b7e366e69bc1d2bdd76399862f",
+      "file": "tables/daily_reports.jsonl"
+    },
+    "data_deletion_requests": {
+      "rowCount": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "file": "tables/data_deletion_requests.jsonl"
+    },
+    "knowledge_chunks": {
+      "rowCount": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "file": "tables/knowledge_chunks.jsonl"
+    },
+    "media_assets": {
+      "rowCount": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "file": "tables/media_assets.jsonl"
+    },
+    "model_providers_config": {
+      "rowCount": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "file": "tables/model_providers_config.jsonl"
+    },
+    "niches": {
+      "rowCount": 28,
+      "sha256": "f839cb09a3960435cad93b0b7d27c24c7cc4c59da977060ca449b38f71edbb49",
+      "file": "tables/niches.jsonl"
+    },
+    "notifications": {
+      "rowCount": 1,
+      "sha256": "24db33a0db58dbdf6cbe4bdc599c79ffc967078a1aa080edeb2bbea8749b3423",
+      "file": "tables/notifications.jsonl"
+    },
+    "oauth_nonces": {
+      "rowCount": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "file": "tables/oauth_nonces.jsonl"
+    },
+    "platform_accounts": {
+      "rowCount": 2,
+      "sha256": "642677b8d31cef6c5ec45f2a04968e86e489a3f6cd16bec6210cf5cd12487abe",
+      "file": "tables/platform_accounts.jsonl"
+    },
+    "published_posts": {
+      "rowCount": 10,
+      "sha256": "ed6f83b24b5ee3425735289a23dab3e1ead35378637515a77d9825719d0cc5a8",
+      "file": "tables/published_posts.jsonl"
+    },
+    "publishing_jobs": {
+      "rowCount": 14,
+      "sha256": "e212889226e335bac7f270b1da991144a3299909c222ec4a4b225f3dc5c23f32",
+      "file": "tables/publishing_jobs.jsonl"
+    },
+    "schema_migrations": {
+      "rowCount": 20,
+      "sha256": "c54e6f2bed9b4a0a9ff0be74a152cfdd7019eeec816c614c285c9312bdd0cfcf",
+      "file": "tables/schema_migrations.jsonl"
+    },
+    "system_logs": {
+      "rowCount": 24,
+      "sha256": "95a73315d93bff61b99ac7b7c858f1678fe62caab145457ba12567caaed37cd1",
+      "file": "tables/system_logs.jsonl"
+    },
+    "system_runtime_state": {
+      "rowCount": 1,
+      "sha256": "c0a9e2c9a9fc22cc81cd75b44ff4abf156d69c80c799edad55e827d17cc445aa",
+      "file": "tables/system_runtime_state.jsonl"
+    },
+    "tenant_members": {
+      "rowCount": 1,
+      "sha256": "8ccb8b2848b243ff69659a92f0022dfa64ca69ae8c30e65ebc097fdddb292ec6",
+      "file": "tables/tenant_members.jsonl"
+    },
+    "tenants": {
+      "rowCount": 1,
+      "sha256": "05b8c60b75dfc68921299e47abc443866b9ac90db478fa4fc7387af0b4767e18",
+      "file": "tables/tenants.jsonl"
+    },
+    "training_examples": {
+      "rowCount": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "file": "tables/training_examples.jsonl"
+    },
+    "trends": {
+      "rowCount": 458,
+      "sha256": "d4c3f4d108db38c10d5aa5d788d3d93881f285e4538028681bccdcbdfae0bc91",
+      "file": "tables/trends.jsonl"
+    },
+    "usage_ledger": {
+      "rowCount": 20,
+      "sha256": "41f0326712e1cf7cf4893be659078d8e48ba1c55978b4eee6098de62b839914d",
+      "file": "tables/usage_ledger.jsonl"
+    },
+    "user_settings": {
+      "rowCount": 1,
+      "sha256": "7fbfaeab44a65589167d3d31964d009a4a1654ab085fb43d7d57c0f5f5e225bf",
+      "file": "tables/user_settings.jsonl"
+    },
+    "users": {
+      "rowCount": 1,
+      "sha256": "96b05cec94de3f4b834419482bca609eed11957375a51331c3e2e18b1f3ab77c",
+      "file": "tables/users.jsonl"
+    },
+    "video_episodes": {
+      "rowCount": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "file": "tables/video_episodes.jsonl"
+    },
+    "video_templates": {
+      "rowCount": 3,
+      "sha256": "d2ea286a5c84e33a804597665532c715a46fed38522c2fc934cc1f4475d5d7a2",
+      "file": "tables/video_templates.jsonl"
+    },
+    "voice_profiles": {
+      "rowCount": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "file": "tables/voice_profiles.jsonl"
+    },
+    "worker_devices": {
+      "rowCount": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "file": "tables/worker_devices.jsonl"
+    }
+  },
+  "compositeSha256": "83b39ea495e92ae52a81a514e8f5c73603761b735ecc0f3b6c37cdfe0063d071"
+}

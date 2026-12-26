@@ -391,7 +391,7 @@
         "contentId": { "type": "string", "maxLength": 128 },
         "jobType": { "type": "string", "maxLength": 64 },
         "executionTarget": { "type": "string", "enum": ["cloud", "local_worker"] },
-        "status": { "type": "string", "enum": ["pending", "scheduled", "running", "ready", "published", "paused_emergency", "failed", "canceled"] },
+        "status": { "type": "string", "enum": ["draft", "pending", "generating", "rendering", "running", "ready", "scheduled", "waiting_for_internet", "uploading", "published", "paused_emergency", "failed", "needs_review", "canceled"] },
         "progress": { "type": "integer" },
         "workerId": { "type": "string", "maxLength": 128 },
         "scheduledAt": { "type": "string", "maxLength": 64 },
