@@ -1,0 +1,57 @@
+{
+  "name": "universal-ai-content-studio",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx server.ts",
+    "build": "vite build --config frontend/vite.config.js && node scripts/prune-node-modules.mjs",
+    "postinstall": "node scripts/prune-node-modules.mjs",
+    "start": "node server.ts",
+    "lint": "tsc --noEmit",
+    "test": "tsx --test tests/studio.test.ts"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.1182.0",
+    "@aws-sdk/s3-request-presigner": "^3.1182.0",
+    "@google/genai": "^3.6.1",
+    "@grpc/grpc-js": "1.13.6",
+    "@resvg/resvg-js": "^2.6.2",
+    "@types/pg": "^8.23.1",
+    "better-sqlite3": "^13.2.0",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "express-rate-limit": "^8.7.6",
+    "firebase-admin": "^14.5.1",
+    "helmet": "^9.0.0",
+    "multer": "^1.4.5-lts.1",
+    "pg": "^8.23.1",
+    "websocket-driver": "0.8.3"
+  },
+  "devDependencies": {
+    "@firebase/eslint-plugin-security-rules": "^0.0.2",
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/express": "^5.0.0",
+    "@types/multer": "^1.4.12",
+    "@types/node": "^22.10.2",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "autoprefixer": "^10.4.20",
+    "esbuild": "0.25.10",
+    "eslint": "^10.16.0",
+    "firebase": "^13.4.0",
+    "lucide-react": "^0.468.0",
+    "postcss": "^8.4.49",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "tailwindcss": "^3.4.15",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vite": "6.4.6"
+  },
+  "overrides": {
+    "@grpc/grpc-js": ">=1.13.6",
+    "websocket-driver": ">=0.8.3"
+  }
+}

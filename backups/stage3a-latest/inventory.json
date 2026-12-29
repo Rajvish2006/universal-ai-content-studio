@@ -1,0 +1,5396 @@
+{
+  "generatedAt": "2026-12-26T07:26:46.933Z",
+  "sourceDbPath": "backups/stage3a-latest/studio.db",
+  "sourceDbSizeBytes": 1175552,
+  "sourceDbSha256": "37991df8957b9622c736110244a02f5dbbb13531bbee9409eaab9ec6ef66bbae",
+  "pragmas": {
+    "journalMode": "wal",
+    "pageSize": 4096,
+    "pageCount": 287,
+    "freelistCount": 0
+  },
+  "integrityOk": true,
+  "integrityResult": [
+    {
+      "integrity_check": "ok"
+    }
+  ],
+  "foreignKeyViolations": [],
+  "tableCount": 33,
+  "indexCount": 35,
+  "triggerCount": 0,
+  "viewCount": 0,
+  "totalRows": 652,
+  "migrationsCount": 20,
+  "migrations": [
+    {
+      "version": 1,
+      "name": "initial_tenant_isolated_schema",
+      "applied_at": "2026-12-26T07:04:52.522Z"
+    },
+    {
+      "version": 2,
+      "name": "free_tier_and_default_bucket",
+      "applied_at": "2026-12-26T07:04:52.524Z"
+    },
+    {
+      "version": 3,
+      "name": "autopilot_and_channel_content_brief",
+      "applied_at": "2026-12-26T07:04:52.526Z"
+    },
+    {
+      "version": 4,
+      "name": "per_user_ollama_url",
+      "applied_at": "2026-12-26T07:04:52.526Z"
+    },
+    {
+      "version": 5,
+      "name": "rolling_brief_and_production_questions",
+      "applied_at": "2026-12-26T07:04:52.527Z"
+    },
+    {
+      "version": 6,
+      "name": "subtitles_and_upload_captions",
+      "applied_at": "2026-12-26T07:04:52.528Z"
+    },
+    {
+      "version": 7,
+      "name": "cloud_sync_ids",
+      "applied_at": "2026-12-26T07:04:52.529Z"
+    },
+    {
+      "version": 8,
+      "name": "voiceover_visuals_and_ai_channel_agent",
+      "applied_at": "2026-12-26T07:04:52.531Z"
+    },
+    {
+      "version": 9,
+      "name": "live_conversational_agent_messages",
+      "applied_at": "2026-12-26T07:04:52.531Z"
+    },
+    {
+      "version": 10,
+      "name": "admin_portal_and_client_login_management",
+      "applied_at": "2026-12-26T07:04:52.533Z"
+    },
+    {
+      "version": 11,
+      "name": "auth_provider_analytics_and_cloud_reset_flag",
+      "applied_at": "2026-12-26T07:04:52.534Z"
+    },
+    {
+      "version": 12,
+      "name": "ai_training_profiles_character_design_and_voice_effects",
+      "applied_at": "2026-12-26T07:04:52.536Z"
+    },
+    {
+      "version": 13,
+      "name": "autonomous_platform_v2_tenants_workers_rag_storyteller_reports",
+      "applied_at": "2026-12-26T07:04:52.554Z"
+    },
+    {
+      "version": 14,
+      "name": "meta_fb_config_id_in_user_settings",
+      "applied_at": "2026-12-26T07:04:52.555Z"
+    },
+    {
+      "version": 15,
+      "name": "meta_fb_app_id_in_user_settings",
+      "applied_at": "2026-12-26T07:04:52.556Z"
+    },
+    {
+      "version": 16,
+      "name": "timezone_and_schedule_timer_columns",
+      "applied_at": "2026-12-26T07:04:52.557Z"
+    },
+    {
+      "version": 17,
+      "name": "phase2_routing_mode_data_deletion_and_daily_reports",
+      "applied_at": "2026-12-26T07:04:52.560Z"
+    },
+    {
+      "version": 18,
+      "name": "offline_first_queue_statuses_and_runtime_state",
+      "applied_at": "2026-12-26T07:04:52.562Z"
+    },
+    {
+      "version": 19,
+      "name": "restore_paused_emergency_job_status",
+      "applied_at": "2026-12-26T07:04:52.565Z"
+    },
+    {
+      "version": 20,
+      "name": "stage_b_review_mode_and_gemini_expiry",
+      "applied_at": "2026-12-26T07:04:52.567Z"
+    }
+  ],
+  "badJsonCount": 0,
+  "badTimestampCount": 0,
+  "anomalies": [],
+  "channelTenantCheck": [
+    {
+      "id": 1,
+      "name": "creayexlocal",
+      "platform": "instagram",
+      "ownerUid": "KBFFEMayOvVRC9lXlmlZv1v0rCz2",
+      "currentTenantId": "",
+      "publishingMode": "review",
+      "approvalRequired": 1,
+      "agentAutoApprove": 1,
+      "matchingTenants": 1,
+      "verifiedOwnerMatches": 1
+    },
+    {
+      "id": 2,
+      "name": "createxlocal",
+      "platform": "youtube",
+      "ownerUid": "KBFFEMayOvVRC9lXlmlZv1v0rCz2",
+      "currentTenantId": "",
+      "publishingMode": "review",
+      "approvalRequired": 1,
+      "agentAutoApprove": 1,
+      "matchingTenants": 1,
+      "verifiedOwnerMatches": 1
+    }
+  ],
+  "summaryFlags": {
+    "emptyTenantChannelIds": [
+      1,
+      2
+    ],
+    "reviewModeAutoApproveAnomalyChannelIds": [
+      1,
+      2
+    ]
+  },
+  "tables": [
+    {
+      "name": "admin_credentials",
+      "sqliteSql": "CREATE TABLE admin_credentials (\n        id INTEGER PRIMARY KEY CHECK (id = 1),\n        email TEXT NOT NULL UNIQUE,\n        display_name TEXT NOT NULL DEFAULT 'Studio Administrator',\n        password_hash TEXT NOT NULL,\n        token_version INTEGER NOT NULL DEFAULT 1,\n        created_at TEXT NOT NULL,\n        updated_at TEXT NOT NULL\n      )",
+      "rowCount": 0,
+      "hasAutoincrement": false,
+      "sequenceValue": null,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "email",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "display_name",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'Studio Administrator'",
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "password_hash",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "token_version",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "1",
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "created_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "updated_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [],
+      "checks": [
+        "CHECK (id = 1)"
+      ],
+      "uniques": [],
+      "indexes": []
+    },
+    {
+      "name": "agent_messages",
+      "sqliteSql": "CREATE TABLE agent_messages (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        owner_uid TEXT NOT NULL,\n        channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,\n        role TEXT NOT NULL CHECK(role IN ('user', 'agent')),\n        text TEXT NOT NULL,\n        actions_json TEXT NOT NULL DEFAULT '[]',\n        steps_json TEXT NOT NULL DEFAULT '[]',\n        analytics_json TEXT NOT NULL DEFAULT '{}',\n        provider TEXT NOT NULL DEFAULT '',\n        model TEXT NOT NULL DEFAULT '',\n        created_at TEXT NOT NULL\n      )",
+      "rowCount": 0,
+      "hasAutoincrement": true,
+      "sequenceValue": null,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "owner_uid",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "channel_id",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "role",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "text",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "actions_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'[]'",
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "steps_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'[]'",
+          "pk": 0
+        },
+        {
+          "cid": 7,
+          "name": "analytics_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'{}'",
+          "pk": 0
+        },
+        {
+          "cid": 8,
+          "name": "provider",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 9,
+          "name": "model",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 10,
+          "name": "created_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [
+        {
+          "id": 0,
+          "seq": 0,
+          "table": "channels",
+          "from": "channel_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE"
+        }
+      ],
+      "checks": [
+        "CHECK(role IN ('user', 'agent'))"
+      ],
+      "uniques": [],
+      "indexes": [
+        {
+          "name": "idx_agent_messages_owner",
+          "sql": "CREATE INDEX idx_agent_messages_owner ON agent_messages(owner_uid, channel_id, created_at ASC)"
+        }
+      ]
+    },
+    {
+      "name": "agent_runs",
+      "sqliteSql": "CREATE TABLE agent_runs (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        owner_uid TEXT NOT NULL,\n        channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,\n        trigger_type TEXT NOT NULL DEFAULT 'manual',\n        provider TEXT NOT NULL DEFAULT 'gemini',\n        model TEXT NOT NULL DEFAULT '',\n        goal TEXT NOT NULL DEFAULT '',\n        status TEXT NOT NULL DEFAULT 'running' CHECK(status IN ('running', 'completed', 'failed')),\n        summary TEXT NOT NULL DEFAULT '',\n        steps_json TEXT NOT NULL DEFAULT '[]',\n        actions_json TEXT NOT NULL DEFAULT '[]',\n        error TEXT,\n        created_at TEXT NOT NULL,\n        completed_at TEXT\n      )",
+      "rowCount": 8,
+      "hasAutoincrement": true,
+      "sequenceValue": 8,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "owner_uid",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "channel_id",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "trigger_type",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'manual'",
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "provider",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'gemini'",
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "model",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "goal",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 7,
+          "name": "status",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'running'",
+          "pk": 0
+        },
+        {
+          "cid": 8,
+          "name": "summary",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 9,
+          "name": "steps_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'[]'",
+          "pk": 0
+        },
+        {
+          "cid": 10,
+          "name": "actions_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'[]'",
+          "pk": 0
+        },
+        {
+          "cid": 11,
+          "name": "error",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 12,
+          "name": "created_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 13,
+          "name": "completed_at",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [
+        {
+          "id": 0,
+          "seq": 0,
+          "table": "channels",
+          "from": "channel_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE"
+        }
+      ],
+      "checks": [
+        "CHECK(status IN ('running', 'completed', 'failed'))"
+      ],
+      "uniques": [],
+      "indexes": [
+        {
+          "name": "idx_agent_runs_owner",
+          "sql": "CREATE INDEX idx_agent_runs_owner ON agent_runs(owner_uid, channel_id, created_at DESC)"
+        }
+      ]
+    },
+    {
+      "name": "ai_training_profiles",
+      "sqliteSql": "CREATE TABLE ai_training_profiles (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        owner_uid TEXT NOT NULL,\n        name TEXT NOT NULL,\n        target_type TEXT NOT NULL DEFAULT 'character_and_script',\n        base_provider TEXT NOT NULL DEFAULT 'gemini',\n        base_model TEXT NOT NULL DEFAULT '',\n        system_instructions TEXT NOT NULL DEFAULT '',\n        style_rules TEXT NOT NULL DEFAULT '',\n        sample_examples_json TEXT NOT NULL DEFAULT '[]',\n        character_design_json TEXT NOT NULL DEFAULT '{}',\n        ollama_custom_model TEXT NOT NULL DEFAULT '',\n        last_trained_at TEXT,\n        created_at TEXT NOT NULL,\n        updated_at TEXT NOT NULL\n      , tenant_id TEXT NOT NULL DEFAULT '', evaluation_score REAL NOT NULL DEFAULT 0, active_version INTEGER NOT NULL DEFAULT 1)",
+      "rowCount": 0,
+      "hasAutoincrement": true,
+      "sequenceValue": null,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "owner_uid",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "name",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "target_type",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'character_and_script'",
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "base_provider",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'gemini'",
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "base_model",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "system_instructions",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 7,
+          "name": "style_rules",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 8,
+          "name": "sample_examples_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'[]'",
+          "pk": 0
+        },
+        {
+          "cid": 9,
+          "name": "character_design_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'{}'",
+          "pk": 0
+        },
+        {
+          "cid": 10,
+          "name": "ollama_custom_model",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 11,
+          "name": "last_trained_at",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 12,
+          "name": "created_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 13,
+          "name": "updated_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 14,
+          "name": "tenant_id",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 15,
+          "name": "evaluation_score",
+          "type": "REAL",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 16,
+          "name": "active_version",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "1",
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [],
+      "checks": [],
+      "uniques": [],
+      "indexes": [
+        {
+          "name": "idx_ai_training_owner",
+          "sql": "CREATE INDEX idx_ai_training_owner ON ai_training_profiles(owner_uid)"
+        }
+      ]
+    },
+    {
+      "name": "analytics_snapshots",
+      "sqliteSql": "CREATE TABLE analytics_snapshots (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        owner_uid TEXT NOT NULL,\n        channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,\n        platform TEXT NOT NULL,\n        metric_source TEXT NOT NULL,\n        time_range TEXT NOT NULL,\n        metrics_json TEXT NOT NULL DEFAULT '{}',\n        error TEXT,\n        fetched_at TEXT NOT NULL\n      )",
+      "rowCount": 0,
+      "hasAutoincrement": true,
+      "sequenceValue": null,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "owner_uid",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "channel_id",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "platform",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "metric_source",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "time_range",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "metrics_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'{}'",
+          "pk": 0
+        },
+        {
+          "cid": 7,
+          "name": "error",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 8,
+          "name": "fetched_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [
+        {
+          "id": 0,
+          "seq": 0,
+          "table": "channels",
+          "from": "channel_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE"
+        }
+      ],
+      "checks": [],
+      "uniques": [],
+      "indexes": [
+        {
+          "name": "idx_analytics_owner",
+          "sql": "CREATE INDEX idx_analytics_owner ON analytics_snapshots(owner_uid)"
+        }
+      ]
+    },
+    {
+      "name": "audit_logs",
+      "sqliteSql": "CREATE TABLE audit_logs (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        tenant_id TEXT NOT NULL DEFAULT '',\n        actor_uid TEXT NOT NULL,\n        actor_role TEXT NOT NULL DEFAULT '',\n        action TEXT NOT NULL,\n        resource_type TEXT NOT NULL,\n        resource_id TEXT NOT NULL DEFAULT '',\n        details_json TEXT NOT NULL DEFAULT '{}',\n        ip_address TEXT NOT NULL DEFAULT '',\n        created_at TEXT NOT NULL\n      )",
+      "rowCount": 0,
+      "hasAutoincrement": true,
+      "sequenceValue": null,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "tenant_id",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "actor_uid",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "actor_role",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "action",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "resource_type",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "resource_id",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 7,
+          "name": "details_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'{}'",
+          "pk": 0
+        },
+        {
+          "cid": 8,
+          "name": "ip_address",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 9,
+          "name": "created_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [],
+      "checks": [],
+      "uniques": [],
+      "indexes": [
+        {
+          "name": "idx_audit_logs_tenant",
+          "sql": "CREATE INDEX idx_audit_logs_tenant ON audit_logs(tenant_id, created_at DESC)"
+        }
+      ]
+    },
+    {
+      "name": "channels",
+      "sqliteSql": "CREATE TABLE channels (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        owner_uid TEXT NOT NULL,\n        name TEXT NOT NULL,\n        platform TEXT NOT NULL CHECK(platform IN ('youtube', 'instagram')),\n        external_id TEXT,\n        niche_id INTEGER NOT NULL REFERENCES niches(id),\n        language TEXT NOT NULL DEFAULT 'English',\n        audience TEXT NOT NULL DEFAULT '',\n        style TEXT NOT NULL DEFAULT 'Educational',\n        tone TEXT NOT NULL DEFAULT 'Clear and informative',\n        duration_seconds INTEGER NOT NULL DEFAULT 35,\n        voice TEXT NOT NULL DEFAULT '',\n        subtitle_style TEXT NOT NULL DEFAULT 'Bold',\n        posts_per_day INTEGER NOT NULL DEFAULT 1,\n        preferred_times_json TEXT NOT NULL DEFAULT '[\"12:30\"]',\n        publish_window_start TEXT NOT NULL DEFAULT '08:00',\n        publish_window_end TEXT NOT NULL DEFAULT '22:00',\n        timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',\n        automation_mode TEXT NOT NULL DEFAULT 'manual',\n        approval_required INTEGER NOT NULL DEFAULT 1,\n        active INTEGER NOT NULL DEFAULT 1,\n        created_at TEXT NOT NULL,\n        updated_at TEXT NOT NULL\n      , content_kind TEXT NOT NULL DEFAULT 'Educational Explainer', content_brief TEXT NOT NULL DEFAULT '', preferred_feed_url TEXT NOT NULL DEFAULT '', cloud_id TEXT, agent_enabled INTEGER NOT NULL DEFAULT 0, agent_goal TEXT NOT NULL DEFAULT '', agent_auto_approve INTEGER NOT NULL DEFAULT 0, agent_last_run_at TEXT, training_profile_id INTEGER, tenant_id TEXT NOT NULL DEFAULT '', content_format TEXT NOT NULL DEFAULT 'short', default_privacy_status TEXT NOT NULL DEFAULT 'private', execution_preference TEXT NOT NULL DEFAULT 'auto', series_memory_json TEXT NOT NULL DEFAULT '{}', schedule_timer_time TEXT NOT NULL DEFAULT '', ai_model_override TEXT NOT NULL DEFAULT '', publishing_mode TEXT NOT NULL DEFAULT 'review' CHECK(publishing_mode IN ('review', 'full_auto')))",
+      "rowCount": 2,
+      "hasAutoincrement": true,
+      "sequenceValue": 2,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "owner_uid",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "name",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "platform",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "external_id",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "niche_id",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "language",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'English'",
+          "pk": 0
+        },
+        {
+          "cid": 7,
+          "name": "audience",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 8,
+          "name": "style",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'Educational'",
+          "pk": 0
+        },
+        {
+          "cid": 9,
+          "name": "tone",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'Clear and informative'",
+          "pk": 0
+        },
+        {
+          "cid": 10,
+          "name": "duration_seconds",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "35",
+          "pk": 0
+        },
+        {
+          "cid": 11,
+          "name": "voice",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 12,
+          "name": "subtitle_style",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'Bold'",
+          "pk": 0
+        },
+        {
+          "cid": 13,
+          "name": "posts_per_day",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "1",
+          "pk": 0
+        },
+        {
+          "cid": 14,
+          "name": "preferred_times_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'[\"12:30\"]'",
+          "pk": 0
+        },
+        {
+          "cid": 15,
+          "name": "publish_window_start",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'08:00'",
+          "pk": 0
+        },
+        {
+          "cid": 16,
+          "name": "publish_window_end",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'22:00'",
+          "pk": 0
+        },
+        {
+          "cid": 17,
+          "name": "timezone",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'Asia/Kolkata'",
+          "pk": 0
+        },
+        {
+          "cid": 18,
+          "name": "automation_mode",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'manual'",
+          "pk": 0
+        },
+        {
+          "cid": 19,
+          "name": "approval_required",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "1",
+          "pk": 0
+        },
+        {
+          "cid": 20,
+          "name": "active",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "1",
+          "pk": 0
+        },
+        {
+          "cid": 21,
+          "name": "created_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 22,
+          "name": "updated_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 23,
+          "name": "content_kind",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'Educational Explainer'",
+          "pk": 0
+        },
+        {
+          "cid": 24,
+          "name": "content_brief",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 25,
+          "name": "preferred_feed_url",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 26,
+          "name": "cloud_id",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 27,
+          "name": "agent_enabled",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 28,
+          "name": "agent_goal",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 29,
+          "name": "agent_auto_approve",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 30,
+          "name": "agent_last_run_at",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 31,
+          "name": "training_profile_id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 32,
+          "name": "tenant_id",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 33,
+          "name": "content_format",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'short'",
+          "pk": 0
+        },
+        {
+          "cid": 34,
+          "name": "default_privacy_status",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'private'",
+          "pk": 0
+        },
+        {
+          "cid": 35,
+          "name": "execution_preference",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'auto'",
+          "pk": 0
+        },
+        {
+          "cid": 36,
+          "name": "series_memory_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'{}'",
+          "pk": 0
+        },
+        {
+          "cid": 37,
+          "name": "schedule_timer_time",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 38,
+          "name": "ai_model_override",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 39,
+          "name": "publishing_mode",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'review'",
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [
+        {
+          "id": 0,
+          "seq": 0,
+          "table": "niches",
+          "from": "niche_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "NO ACTION"
+        }
+      ],
+      "checks": [
+        "CHECK(platform IN ('youtube', 'instagram'))",
+        "CHECK(publishing_mode IN ('review', 'full_auto'))"
+      ],
+      "uniques": [],
+      "indexes": [
+        {
+          "name": "idx_channels_owner",
+          "sql": "CREATE INDEX idx_channels_owner ON channels(owner_uid)"
+        },
+        {
+          "name": "idx_channels_owner_cloud",
+          "sql": "CREATE UNIQUE INDEX idx_channels_owner_cloud ON channels(owner_uid, cloud_id) WHERE cloud_id IS NOT NULL"
+        }
+      ]
+    },
+    {
+      "name": "content_projects",
+      "sqliteSql": "CREATE TABLE content_projects (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        owner_uid TEXT NOT NULL,\n        channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,\n        trend_id INTEGER REFERENCES trends(id) ON DELETE SET NULL,\n        title TEXT NOT NULL,\n        hook TEXT NOT NULL DEFAULT '',\n        topic TEXT NOT NULL,\n        language TEXT NOT NULL DEFAULT 'English',\n        duration_seconds INTEGER NOT NULL DEFAULT 35,\n        tone TEXT NOT NULL DEFAULT 'Educational',\n        script TEXT NOT NULL DEFAULT '',\n        description TEXT NOT NULL DEFAULT '',\n        hashtags_json TEXT NOT NULL DEFAULT '[]',\n        scenes_json TEXT NOT NULL DEFAULT '[]',\n        claims_to_check_json TEXT NOT NULL DEFAULT '[]',\n        source_urls_json TEXT NOT NULL DEFAULT '[]',\n        sourced_facts_json TEXT NOT NULL DEFAULT '[]',\n        creative_suggestions_json TEXT NOT NULL DEFAULT '[]',\n        provider_name TEXT NOT NULL DEFAULT '',\n        model_id TEXT NOT NULL DEFAULT '',\n        approval_status TEXT NOT NULL DEFAULT 'pending_review' CHECK(approval_status IN ('pending_review', 'approved', 'rejected')),\n        approved_at TEXT,\n        rendered_path TEXT,\n        render_encoder TEXT,\n        status TEXT NOT NULL DEFAULT 'draft',\n        created_at TEXT NOT NULL,\n        updated_at TEXT NOT NULL\n      , staged_video_url TEXT, staged_storage_path TEXT, gemini_file_uri TEXT, batch_id TEXT, scheduled_publish_at TEXT, auto_render INTEGER NOT NULL DEFAULT 0, include_narration INTEGER NOT NULL DEFAULT 0, auto_publish INTEGER NOT NULL DEFAULT 0, wave_index INTEGER NOT NULL DEFAULT 0, generate_at TEXT, production_brief_json TEXT NOT NULL DEFAULT '{}', subtitle_path TEXT, subtitle_style TEXT NOT NULL DEFAULT 'Bold', caption_text TEXT NOT NULL DEFAULT '', cloud_id TEXT, training_profile_id INTEGER, presenter_mode TEXT NOT NULL DEFAULT 'auto', tenant_id TEXT NOT NULL DEFAULT '', content_format TEXT NOT NULL DEFAULT 'short', aspect_ratio TEXT NOT NULL DEFAULT '9:16', chapters_json TEXT NOT NULL DEFAULT '[]', series_id TEXT NOT NULL DEFAULT '', episode_number INTEGER NOT NULL DEFAULT 0, thumbnail_path TEXT, quality_checked INTEGER NOT NULL DEFAULT 0, quality_issues_json TEXT NOT NULL DEFAULT '[]', privacy_status TEXT NOT NULL DEFAULT 'private', gemini_file_name TEXT, gemini_file_expires_at TEXT, approved_by TEXT)",
+      "rowCount": 56,
+      "hasAutoincrement": true,
+      "sequenceValue": 56,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "owner_uid",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "channel_id",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "trend_id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "title",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "hook",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "topic",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 7,
+          "name": "language",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'English'",
+          "pk": 0
+        },
+        {
+          "cid": 8,
+          "name": "duration_seconds",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "35",
+          "pk": 0
+        },
+        {
+          "cid": 9,
+          "name": "tone",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'Educational'",
+          "pk": 0
+        },
+        {
+          "cid": 10,
+          "name": "script",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 11,
+          "name": "description",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 12,
+          "name": "hashtags_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'[]'",
+          "pk": 0
+        },
+        {
+          "cid": 13,
+          "name": "scenes_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'[]'",
+          "pk": 0
+        },
+        {
+          "cid": 14,
+          "name": "claims_to_check_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'[]'",
+          "pk": 0
+        },
+        {
+          "cid": 15,
+          "name": "source_urls_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'[]'",
+          "pk": 0
+        },
+        {
+          "cid": 16,
+          "name": "sourced_facts_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'[]'",
+          "pk": 0
+        },
+        {
+          "cid": 17,
+          "name": "creative_suggestions_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'[]'",
+          "pk": 0
+        },
+        {
+          "cid": 18,
+          "name": "provider_name",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 19,
+          "name": "model_id",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 20,
+          "name": "approval_status",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'pending_review'",
+          "pk": 0
+        },
+        {
+          "cid": 21,
+          "name": "approved_at",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 22,
+          "name": "rendered_path",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 23,
+          "name": "render_encoder",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 24,
+          "name": "status",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'draft'",
+          "pk": 0
+        },
+        {
+          "cid": 25,
+          "name": "created_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 26,
+          "name": "updated_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 27,
+          "name": "staged_video_url",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 28,
+          "name": "staged_storage_path",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 29,
+          "name": "gemini_file_uri",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 30,
+          "name": "batch_id",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 31,
+          "name": "scheduled_publish_at",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 32,
+          "name": "auto_render",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 33,
+          "name": "include_narration",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 34,
+          "name": "auto_publish",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 35,
+          "name": "wave_index",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 36,
+          "name": "generate_at",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 37,
+          "name": "production_brief_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'{}'",
+          "pk": 0
+        },
+        {
+          "cid": 38,
+          "name": "subtitle_path",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 39,
+          "name": "subtitle_style",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'Bold'",
+          "pk": 0
+        },
+        {
+          "cid": 40,
+          "name": "caption_text",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 41,
+          "name": "cloud_id",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 42,
+          "name": "training_profile_id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 43,
+          "name": "presenter_mode",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'auto'",
+          "pk": 0
+        },
+        {
+          "cid": 44,
+          "name": "tenant_id",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 45,
+          "name": "content_format",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'short'",
+          "pk": 0
+        },
+        {
+          "cid": 46,
+          "name": "aspect_ratio",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'9:16'",
+          "pk": 0
+        },
+        {
+          "cid": 47,
+          "name": "chapters_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'[]'",
+          "pk": 0
+        },
+        {
+          "cid": 48,
+          "name": "series_id",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 49,
+          "name": "episode_number",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 50,
+          "name": "thumbnail_path",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 51,
+          "name": "quality_checked",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 52,
+          "name": "quality_issues_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'[]'",
+          "pk": 0
+        },
+        {
+          "cid": 53,
+          "name": "privacy_status",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'private'",
+          "pk": 0
+        },
+        {
+          "cid": 54,
+          "name": "gemini_file_name",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 55,
+          "name": "gemini_file_expires_at",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 56,
+          "name": "approved_by",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [
+        {
+          "id": 0,
+          "seq": 0,
+          "table": "trends",
+          "from": "trend_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "SET NULL"
+        },
+        {
+          "id": 1,
+          "seq": 0,
+          "table": "channels",
+          "from": "channel_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE"
+        }
+      ],
+      "checks": [
+        "CHECK(approval_status IN ('pending_review', 'approved', 'rejected'))"
+      ],
+      "uniques": [],
+      "indexes": [
+        {
+          "name": "idx_projects_owner",
+          "sql": "CREATE INDEX idx_projects_owner ON content_projects(owner_uid)"
+        },
+        {
+          "name": "idx_projects_owner_cloud",
+          "sql": "CREATE UNIQUE INDEX idx_projects_owner_cloud ON content_projects(owner_uid, cloud_id) WHERE cloud_id IS NOT NULL"
+        }
+      ]
+    },
+    {
+      "name": "daily_reports",
+      "sqliteSql": "CREATE TABLE \"daily_reports\" (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        tenant_id TEXT NOT NULL DEFAULT '',\n        owner_uid TEXT NOT NULL,\n        report_date TEXT NOT NULL,\n        timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',\n        recipient_email TEXT NOT NULL,\n        subject TEXT NOT NULL DEFAULT '',\n        summary_json TEXT NOT NULL DEFAULT '{}',\n        delivery_status TEXT NOT NULL DEFAULT 'generated' CHECK(delivery_status IN ('pending', 'generated', 'stored_in_app', 'sent', 'delivered', 'failed', 'skipped')),\n        delivery_provider TEXT NOT NULL DEFAULT '',\n        error_message TEXT,\n        attempts INTEGER NOT NULL DEFAULT 0,\n        locked_at TEXT,\n        sent_at TEXT,\n        created_at TEXT NOT NULL,\n        updated_at TEXT NOT NULL DEFAULT '',\n        UNIQUE(owner_uid, report_date)\n      )",
+      "rowCount": 1,
+      "hasAutoincrement": true,
+      "sequenceValue": 1,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "tenant_id",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "owner_uid",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "report_date",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "timezone",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'Asia/Kolkata'",
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "recipient_email",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "subject",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 7,
+          "name": "summary_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'{}'",
+          "pk": 0
+        },
+        {
+          "cid": 8,
+          "name": "delivery_status",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'generated'",
+          "pk": 0
+        },
+        {
+          "cid": 9,
+          "name": "delivery_provider",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 10,
+          "name": "error_message",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 11,
+          "name": "attempts",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 12,
+          "name": "locked_at",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 13,
+          "name": "sent_at",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 14,
+          "name": "created_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 15,
+          "name": "updated_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [],
+      "checks": [
+        "CHECK(delivery_status IN ('pending', 'generated', 'stored_in_app', 'sent', 'delivered', 'failed', 'skipped'))"
+      ],
+      "uniques": [
+        "UNIQUE(owner_uid, report_date)"
+      ],
+      "indexes": [
+        {
+          "name": "idx_daily_reports_owner",
+          "sql": "CREATE INDEX idx_daily_reports_owner ON daily_reports(owner_uid, report_date DESC)"
+        }
+      ]
+    },
+    {
+      "name": "data_deletion_requests",
+      "sqliteSql": "CREATE TABLE data_deletion_requests (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        confirmation_code TEXT NOT NULL UNIQUE,\n        signed_request_hash TEXT NOT NULL,\n        meta_user_id TEXT NOT NULL,\n        status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'completed', 'failed')),\n        revoked_accounts_count INTEGER NOT NULL DEFAULT 0,\n        affected_tenants_json TEXT NOT NULL DEFAULT '[]',\n        error_message TEXT,\n        requested_at TEXT NOT NULL,\n        completed_at TEXT,\n        updated_at TEXT NOT NULL\n      )",
+      "rowCount": 0,
+      "hasAutoincrement": true,
+      "sequenceValue": null,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "confirmation_code",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "signed_request_hash",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "meta_user_id",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "status",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'pending'",
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "revoked_accounts_count",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "affected_tenants_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'[]'",
+          "pk": 0
+        },
+        {
+          "cid": 7,
+          "name": "error_message",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 8,
+          "name": "requested_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 9,
+          "name": "completed_at",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 10,
+          "name": "updated_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [],
+      "checks": [
+        "CHECK(status IN ('pending', 'completed', 'failed'))"
+      ],
+      "uniques": [],
+      "indexes": [
+        {
+          "name": "idx_data_deletion_hash",
+          "sql": "CREATE INDEX idx_data_deletion_hash ON data_deletion_requests(signed_request_hash)"
+        },
+        {
+          "name": "idx_data_deletion_meta_user",
+          "sql": "CREATE INDEX idx_data_deletion_meta_user ON data_deletion_requests(meta_user_id)"
+        }
+      ]
+    },
+    {
+      "name": "knowledge_chunks",
+      "sqliteSql": "CREATE TABLE knowledge_chunks (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        tenant_id TEXT NOT NULL DEFAULT '',\n        owner_uid TEXT NOT NULL,\n        channel_id INTEGER REFERENCES channels(id) ON DELETE CASCADE,\n        source_type TEXT NOT NULL DEFAULT 'channel_learning',\n        source_id TEXT,\n        title TEXT NOT NULL DEFAULT '',\n        chunk_text TEXT NOT NULL DEFAULT '',\n        chunk_index INTEGER NOT NULL DEFAULT 0,\n        metadata_json TEXT NOT NULL DEFAULT '{}',\n        embedding_json TEXT NOT NULL DEFAULT '[]',\n        embedding_model TEXT NOT NULL DEFAULT '',\n        created_at TEXT NOT NULL\n      )",
+      "rowCount": 0,
+      "hasAutoincrement": true,
+      "sequenceValue": null,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "tenant_id",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "owner_uid",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "channel_id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "source_type",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'channel_learning'",
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "source_id",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "title",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 7,
+          "name": "chunk_text",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 8,
+          "name": "chunk_index",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 9,
+          "name": "metadata_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'{}'",
+          "pk": 0
+        },
+        {
+          "cid": 10,
+          "name": "embedding_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'[]'",
+          "pk": 0
+        },
+        {
+          "cid": 11,
+          "name": "embedding_model",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 12,
+          "name": "created_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [
+        {
+          "id": 0,
+          "seq": 0,
+          "table": "channels",
+          "from": "channel_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE"
+        }
+      ],
+      "checks": [],
+      "uniques": [],
+      "indexes": [
+        {
+          "name": "idx_knowledge_chunks_scope",
+          "sql": "CREATE INDEX idx_knowledge_chunks_scope ON knowledge_chunks(tenant_id, owner_uid, channel_id)"
+        }
+      ]
+    },
+    {
+      "name": "media_assets",
+      "sqliteSql": "CREATE TABLE media_assets (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        owner_uid TEXT NOT NULL,\n        channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,\n        path TEXT NOT NULL,\n        asset_type TEXT NOT NULL DEFAULT 'video',\n        mime_type TEXT NOT NULL DEFAULT 'video/mp4',\n        rights TEXT NOT NULL DEFAULT 'user_owned',\n        rights_note TEXT NOT NULL DEFAULT '',\n        duration_seconds REAL,\n        metadata_json TEXT NOT NULL DEFAULT '{}',\n        created_at TEXT NOT NULL\n      , tenant_id TEXT NOT NULL DEFAULT '')",
+      "rowCount": 0,
+      "hasAutoincrement": true,
+      "sequenceValue": null,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "owner_uid",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "channel_id",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "path",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "asset_type",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'video'",
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "mime_type",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'video/mp4'",
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "rights",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'user_owned'",
+          "pk": 0
+        },
+        {
+          "cid": 7,
+          "name": "rights_note",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 8,
+          "name": "duration_seconds",
+          "type": "REAL",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 9,
+          "name": "metadata_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'{}'",
+          "pk": 0
+        },
+        {
+          "cid": 10,
+          "name": "created_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 11,
+          "name": "tenant_id",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [
+        {
+          "id": 0,
+          "seq": 0,
+          "table": "channels",
+          "from": "channel_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE"
+        }
+      ],
+      "checks": [],
+      "uniques": [],
+      "indexes": [
+        {
+          "name": "idx_assets_owner",
+          "sql": "CREATE INDEX idx_assets_owner ON media_assets(owner_uid)"
+        }
+      ]
+    },
+    {
+      "name": "model_providers_config",
+      "sqliteSql": "CREATE TABLE model_providers_config (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        tenant_id TEXT NOT NULL DEFAULT '',\n        owner_uid TEXT NOT NULL,\n        provider_type TEXT NOT NULL CHECK(provider_type IN ('gemini', 'ollama')),\n        display_name TEXT NOT NULL,\n        base_url TEXT NOT NULL DEFAULT '',\n        default_model TEXT NOT NULL DEFAULT '',\n        available_models_json TEXT NOT NULL DEFAULT '[]',\n        routing_roles_json TEXT NOT NULL DEFAULT '[]',\n        priority INTEGER NOT NULL DEFAULT 1,\n        enabled INTEGER NOT NULL DEFAULT 1,\n        timeout_ms INTEGER NOT NULL DEFAULT 60000,\n        last_health_status TEXT NOT NULL DEFAULT 'unknown',\n        last_latency_ms INTEGER,\n        last_checked_at TEXT,\n        last_error TEXT,\n        updated_at TEXT NOT NULL,\n        UNIQUE(owner_uid, provider_type)\n      )",
+      "rowCount": 0,
+      "hasAutoincrement": true,
+      "sequenceValue": null,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "tenant_id",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "owner_uid",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "provider_type",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "display_name",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "base_url",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "default_model",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 7,
+          "name": "available_models_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'[]'",
+          "pk": 0
+        },
+        {
+          "cid": 8,
+          "name": "routing_roles_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'[]'",
+          "pk": 0
+        },
+        {
+          "cid": 9,
+          "name": "priority",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "1",
+          "pk": 0
+        },
+        {
+          "cid": 10,
+          "name": "enabled",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "1",
+          "pk": 0
+        },
+        {
+          "cid": 11,
+          "name": "timeout_ms",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "60000",
+          "pk": 0
+        },
+        {
+          "cid": 12,
+          "name": "last_health_status",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'unknown'",
+          "pk": 0
+        },
+        {
+          "cid": 13,
+          "name": "last_latency_ms",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 14,
+          "name": "last_checked_at",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 15,
+          "name": "last_error",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 16,
+          "name": "updated_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [],
+      "checks": [
+        "CHECK(provider_type IN ('gemini', 'ollama'))"
+      ],
+      "uniques": [
+        "UNIQUE(owner_uid, provider_type)"
+      ],
+      "indexes": []
+    },
+    {
+      "name": "niches",
+      "sqliteSql": "CREATE TABLE niches (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        owner_uid TEXT,\n        name TEXT NOT NULL,\n        description TEXT NOT NULL DEFAULT '',\n        sensitivity TEXT NOT NULL DEFAULT 'standard',\n        research_rules_json TEXT NOT NULL DEFAULT '{}',\n        created_at TEXT NOT NULL\n      )",
+      "rowCount": 28,
+      "hasAutoincrement": true,
+      "sequenceValue": 196,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "owner_uid",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "name",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "description",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "sensitivity",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'standard'",
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "research_rules_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'{}'",
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "created_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [],
+      "checks": [],
+      "uniques": [],
+      "indexes": [
+        {
+          "name": "idx_niches_owner_name",
+          "sql": "CREATE UNIQUE INDEX idx_niches_owner_name\n        ON niches(owner_uid, LOWER(name)) WHERE owner_uid IS NOT NULL"
+        },
+        {
+          "name": "idx_niches_system_name",
+          "sql": "CREATE UNIQUE INDEX idx_niches_system_name\n        ON niches(LOWER(name)) WHERE owner_uid IS NULL"
+        }
+      ]
+    },
+    {
+      "name": "notifications",
+      "sqliteSql": "CREATE TABLE notifications (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        tenant_id TEXT NOT NULL DEFAULT '',\n        owner_uid TEXT NOT NULL,\n        channel_id INTEGER,\n        content_id INTEGER,\n        severity TEXT NOT NULL DEFAULT 'info' CHECK(severity IN ('info', 'warning', 'error', 'critical')),\n        category TEXT NOT NULL DEFAULT 'system',\n        title TEXT NOT NULL,\n        message TEXT NOT NULL,\n        read INTEGER NOT NULL DEFAULT 0,\n        metadata_json TEXT NOT NULL DEFAULT '{}',\n        created_at TEXT NOT NULL\n      )",
+      "rowCount": 1,
+      "hasAutoincrement": true,
+      "sequenceValue": 1,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "tenant_id",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "owner_uid",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "channel_id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "content_id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "severity",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'info'",
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "category",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'system'",
+          "pk": 0
+        },
+        {
+          "cid": 7,
+          "name": "title",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 8,
+          "name": "message",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 9,
+          "name": "read",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 10,
+          "name": "metadata_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'{}'",
+          "pk": 0
+        },
+        {
+          "cid": 11,
+          "name": "created_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [],
+      "checks": [
+        "CHECK(severity IN ('info', 'warning', 'error', 'critical'))"
+      ],
+      "uniques": [],
+      "indexes": [
+        {
+          "name": "idx_notifications_owner",
+          "sql": "CREATE INDEX idx_notifications_owner ON notifications(owner_uid, read, created_at DESC)"
+        }
+      ]
+    },
+    {
+      "name": "oauth_nonces",
+      "sqliteSql": "CREATE TABLE oauth_nonces (\n        nonce TEXT PRIMARY KEY,\n        owner_uid TEXT NOT NULL,\n        channel_id INTEGER NOT NULL,\n        platform TEXT NOT NULL,\n        expires_at INTEGER NOT NULL,\n        consumed INTEGER NOT NULL DEFAULT 0\n      )",
+      "rowCount": 0,
+      "hasAutoincrement": false,
+      "sequenceValue": null,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "nonce",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "owner_uid",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "channel_id",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "platform",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "expires_at",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "consumed",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [],
+      "checks": [],
+      "uniques": [],
+      "indexes": []
+    },
+    {
+      "name": "platform_accounts",
+      "sqliteSql": "CREATE TABLE platform_accounts (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        owner_uid TEXT NOT NULL,\n        channel_id INTEGER NOT NULL UNIQUE REFERENCES channels(id) ON DELETE CASCADE,\n        platform TEXT NOT NULL CHECK(platform IN ('youtube', 'instagram')),\n        connected INTEGER NOT NULL DEFAULT 0,\n        account_id TEXT NOT NULL DEFAULT '',\n        account_label TEXT NOT NULL DEFAULT '',\n        account_type TEXT NOT NULL DEFAULT '',\n        granted_scopes TEXT NOT NULL DEFAULT '',\n        token_ciphertext TEXT,\n        expires_at TEXT,\n        last_refreshed_at TEXT,\n        last_error TEXT,\n        updated_at TEXT NOT NULL\n      , tenant_id TEXT NOT NULL DEFAULT '')",
+      "rowCount": 2,
+      "hasAutoincrement": true,
+      "sequenceValue": 2,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "owner_uid",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "channel_id",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "platform",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "connected",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "account_id",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "account_label",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 7,
+          "name": "account_type",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 8,
+          "name": "granted_scopes",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 9,
+          "name": "token_ciphertext",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 10,
+          "name": "expires_at",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 11,
+          "name": "last_refreshed_at",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 12,
+          "name": "last_error",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 13,
+          "name": "updated_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 14,
+          "name": "tenant_id",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [
+        {
+          "id": 0,
+          "seq": 0,
+          "table": "channels",
+          "from": "channel_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE"
+        }
+      ],
+      "checks": [
+        "CHECK(platform IN ('youtube', 'instagram'))"
+      ],
+      "uniques": [],
+      "indexes": [
+        {
+          "name": "idx_accounts_owner",
+          "sql": "CREATE INDEX idx_accounts_owner ON platform_accounts(owner_uid)"
+        }
+      ]
+    },
+    {
+      "name": "published_posts",
+      "sqliteSql": "CREATE TABLE published_posts (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        owner_uid TEXT NOT NULL,\n        channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,\n        content_id INTEGER NOT NULL REFERENCES content_projects(id) ON DELETE CASCADE,\n        platform TEXT NOT NULL,\n        platform_post_id TEXT NOT NULL,\n        platform_url TEXT NOT NULL DEFAULT '',\n        privacy_status TEXT NOT NULL DEFAULT 'private',\n        scheduled_publish_at TEXT,\n        published_at TEXT NOT NULL, cloud_id TEXT, tenant_id TEXT NOT NULL DEFAULT '',\n        UNIQUE(owner_uid, channel_id, content_id, platform)\n      )",
+      "rowCount": 10,
+      "hasAutoincrement": true,
+      "sequenceValue": 10,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "owner_uid",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "channel_id",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "content_id",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "platform",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "platform_post_id",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "platform_url",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 7,
+          "name": "privacy_status",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'private'",
+          "pk": 0
+        },
+        {
+          "cid": 8,
+          "name": "scheduled_publish_at",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 9,
+          "name": "published_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 10,
+          "name": "cloud_id",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 11,
+          "name": "tenant_id",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [
+        {
+          "id": 0,
+          "seq": 0,
+          "table": "content_projects",
+          "from": "content_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE"
+        },
+        {
+          "id": 1,
+          "seq": 0,
+          "table": "channels",
+          "from": "channel_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE"
+        }
+      ],
+      "checks": [],
+      "uniques": [
+        "UNIQUE(owner_uid, channel_id, content_id, platform)"
+      ],
+      "indexes": [
+        {
+          "name": "idx_posts_owner",
+          "sql": "CREATE INDEX idx_posts_owner ON published_posts(owner_uid)"
+        },
+        {
+          "name": "idx_posts_owner_cloud",
+          "sql": "CREATE UNIQUE INDEX idx_posts_owner_cloud ON published_posts(owner_uid, cloud_id) WHERE cloud_id IS NOT NULL"
+        }
+      ]
+    },
+    {
+      "name": "publishing_jobs",
+      "sqliteSql": "CREATE TABLE \"publishing_jobs\" (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        owner_uid TEXT NOT NULL,\n        channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,\n        content_id INTEGER REFERENCES content_projects(id) ON DELETE CASCADE,\n        job_type TEXT NOT NULL DEFAULT 'render',\n        status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN (\n          'draft',\n          'pending',\n          'generating',\n          'rendering',\n          'running',\n          'ready',\n          'scheduled',\n          'waiting_for_internet',\n          'uploading',\n          'published',\n          'paused_emergency',\n          'failed',\n          'needs_review',\n          'canceled'\n        )),\n        stage TEXT NOT NULL DEFAULT 'queued',\n        progress INTEGER NOT NULL DEFAULT 0,\n        scheduled_at TEXT,\n        original_scheduled_at TEXT,\n        next_retry_at TEXT,\n        attempts INTEGER NOT NULL DEFAULT 0,\n        max_attempts INTEGER NOT NULL DEFAULT 3,\n        error TEXT,\n        last_error_code TEXT,\n        is_permanent_error INTEGER NOT NULL DEFAULT 0,\n        status_reason TEXT NOT NULL DEFAULT '',\n        network_blocked_at TEXT,\n        logs_json TEXT NOT NULL DEFAULT '[]',\n        history_json TEXT NOT NULL DEFAULT '[]',\n        platform_container_id TEXT,\n        platform_post_id TEXT,\n        platform_url TEXT,\n        external_post_id TEXT,\n        external_post_url TEXT,\n        idempotency_key TEXT NOT NULL UNIQUE,\n        created_at TEXT NOT NULL,\n        updated_at TEXT NOT NULL,\n        tenant_id TEXT NOT NULL DEFAULT '',\n        execution_target TEXT NOT NULL DEFAULT 'cloud',\n        worker_id TEXT,\n        lease_token TEXT,\n        lease_expires_at TEXT,\n        heartbeat_at TEXT,\n        payload_json TEXT NOT NULL DEFAULT '{}',\n        result_json TEXT NOT NULL DEFAULT '{}'\n      )",
+      "rowCount": 14,
+      "hasAutoincrement": true,
+      "sequenceValue": 14,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "owner_uid",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "channel_id",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "content_id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "job_type",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'render'",
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "status",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'pending'",
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "stage",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'queued'",
+          "pk": 0
+        },
+        {
+          "cid": 7,
+          "name": "progress",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 8,
+          "name": "scheduled_at",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 9,
+          "name": "original_scheduled_at",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 10,
+          "name": "next_retry_at",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 11,
+          "name": "attempts",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 12,
+          "name": "max_attempts",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "3",
+          "pk": 0
+        },
+        {
+          "cid": 13,
+          "name": "error",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 14,
+          "name": "last_error_code",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 15,
+          "name": "is_permanent_error",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 16,
+          "name": "status_reason",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 17,
+          "name": "network_blocked_at",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 18,
+          "name": "logs_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'[]'",
+          "pk": 0
+        },
+        {
+          "cid": 19,
+          "name": "history_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'[]'",
+          "pk": 0
+        },
+        {
+          "cid": 20,
+          "name": "platform_container_id",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 21,
+          "name": "platform_post_id",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 22,
+          "name": "platform_url",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 23,
+          "name": "external_post_id",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 24,
+          "name": "external_post_url",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 25,
+          "name": "idempotency_key",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 26,
+          "name": "created_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 27,
+          "name": "updated_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 28,
+          "name": "tenant_id",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 29,
+          "name": "execution_target",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'cloud'",
+          "pk": 0
+        },
+        {
+          "cid": 30,
+          "name": "worker_id",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 31,
+          "name": "lease_token",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 32,
+          "name": "lease_expires_at",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 33,
+          "name": "heartbeat_at",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 34,
+          "name": "payload_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'{}'",
+          "pk": 0
+        },
+        {
+          "cid": 35,
+          "name": "result_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'{}'",
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [
+        {
+          "id": 0,
+          "seq": 0,
+          "table": "content_projects",
+          "from": "content_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE"
+        },
+        {
+          "id": 1,
+          "seq": 0,
+          "table": "channels",
+          "from": "channel_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE"
+        }
+      ],
+      "checks": [
+        "CHECK(status IN ( 'draft', 'pending', 'generating', 'rendering', 'running', 'ready', 'scheduled', 'waiting_for_internet', 'uploading', 'published', 'paused_emergency', 'failed', 'needs_review', 'canceled' ))"
+      ],
+      "uniques": [],
+      "indexes": [
+        {
+          "name": "idx_jobs_owner",
+          "sql": "CREATE INDEX idx_jobs_owner ON publishing_jobs(owner_uid)"
+        },
+        {
+          "name": "idx_jobs_status_sched",
+          "sql": "CREATE INDEX idx_jobs_status_sched ON publishing_jobs(status, scheduled_at, next_retry_at)"
+        },
+        {
+          "name": "idx_jobs_tenant_status",
+          "sql": "CREATE INDEX idx_jobs_tenant_status ON publishing_jobs(tenant_id, status)"
+        }
+      ]
+    },
+    {
+      "name": "schema_migrations",
+      "sqliteSql": "CREATE TABLE schema_migrations (\n      version INTEGER PRIMARY KEY,\n      name TEXT NOT NULL,\n      applied_at TEXT NOT NULL\n    )",
+      "rowCount": 20,
+      "hasAutoincrement": false,
+      "sequenceValue": null,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "version",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "name",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "applied_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [],
+      "checks": [],
+      "uniques": [],
+      "indexes": []
+    },
+    {
+      "name": "system_logs",
+      "sqliteSql": "CREATE TABLE system_logs (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        owner_uid TEXT NOT NULL,\n        level TEXT NOT NULL DEFAULT 'INFO',\n        component TEXT NOT NULL,\n        message TEXT NOT NULL,\n        channel_id INTEGER,\n        created_at TEXT NOT NULL\n      )",
+      "rowCount": 24,
+      "hasAutoincrement": true,
+      "sequenceValue": 24,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "owner_uid",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "level",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'INFO'",
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "component",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "message",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "channel_id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "created_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [],
+      "checks": [],
+      "uniques": [],
+      "indexes": [
+        {
+          "name": "idx_logs_owner",
+          "sql": "CREATE INDEX idx_logs_owner ON system_logs(owner_uid)"
+        }
+      ]
+    },
+    {
+      "name": "system_runtime_state",
+      "sqliteSql": "CREATE TABLE system_runtime_state (\n        id INTEGER PRIMARY KEY CHECK (id = 1),\n        automation_state TEXT NOT NULL DEFAULT 'running' CHECK(automation_state IN ('running', 'paused', 'stopped')),\n        internet_online INTEGER NOT NULL DEFAULT 0,\n        youtube_api_status TEXT NOT NULL DEFAULT 'unknown' CHECK(youtube_api_status IN ('unknown', 'available', 'unavailable', 'degraded')),\n        instagram_api_status TEXT NOT NULL DEFAULT 'unknown' CHECK(instagram_api_status IN ('unknown', 'available', 'unavailable', 'degraded')),\n        ollama_online INTEGER NOT NULL DEFAULT 0,\n        ollama_url TEXT NOT NULL DEFAULT '',\n        ollama_models_json TEXT NOT NULL DEFAULT '[]',\n        last_connectivity_check_at TEXT,\n        last_internet_recovery_at TEXT,\n        last_daily_workflow_at TEXT,\n        last_error TEXT,\n        updated_at TEXT NOT NULL\n      )",
+      "rowCount": 1,
+      "hasAutoincrement": false,
+      "sequenceValue": null,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "automation_state",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'running'",
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "internet_online",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "youtube_api_status",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'unknown'",
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "instagram_api_status",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'unknown'",
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "ollama_online",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "ollama_url",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 7,
+          "name": "ollama_models_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'[]'",
+          "pk": 0
+        },
+        {
+          "cid": 8,
+          "name": "last_connectivity_check_at",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 9,
+          "name": "last_internet_recovery_at",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 10,
+          "name": "last_daily_workflow_at",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 11,
+          "name": "last_error",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 12,
+          "name": "updated_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [],
+      "checks": [
+        "CHECK (id = 1)",
+        "CHECK(automation_state IN ('running', 'paused', 'stopped'))",
+        "CHECK(youtube_api_status IN ('unknown', 'available', 'unavailable', 'degraded'))",
+        "CHECK(instagram_api_status IN ('unknown', 'available', 'unavailable', 'degraded'))"
+      ],
+      "uniques": [],
+      "indexes": []
+    },
+    {
+      "name": "tenant_members",
+      "sqliteSql": "CREATE TABLE tenant_members (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,\n        uid TEXT NOT NULL,\n        email TEXT NOT NULL DEFAULT '',\n        role TEXT NOT NULL CHECK(role IN (\n          'Super Admin', 'Tenant Admin', 'Channel Manager',\n          'Editor', 'Creator', 'Viewer', 'Worker'\n        )),\n        active INTEGER NOT NULL DEFAULT 1,\n        invited_by TEXT NOT NULL DEFAULT '',\n        created_at TEXT NOT NULL,\n        updated_at TEXT NOT NULL,\n        UNIQUE(tenant_id, uid)\n      )",
+      "rowCount": 1,
+      "hasAutoincrement": true,
+      "sequenceValue": 1,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "tenant_id",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "uid",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "email",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "role",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "active",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "1",
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "invited_by",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 7,
+          "name": "created_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 8,
+          "name": "updated_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [
+        {
+          "id": 0,
+          "seq": 0,
+          "table": "tenants",
+          "from": "tenant_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE"
+        }
+      ],
+      "checks": [
+        "CHECK(role IN ( 'Super Admin', 'Tenant Admin', 'Channel Manager', 'Editor', 'Creator', 'Viewer', 'Worker' ))"
+      ],
+      "uniques": [
+        "UNIQUE(tenant_id, uid)"
+      ],
+      "indexes": [
+        {
+          "name": "idx_tenant_members_uid",
+          "sql": "CREATE INDEX idx_tenant_members_uid ON tenant_members(uid, active)"
+        }
+      ]
+    },
+    {
+      "name": "tenants",
+      "sqliteSql": "CREATE TABLE tenants (\n        id TEXT PRIMARY KEY,\n        name TEXT NOT NULL,\n        slug TEXT NOT NULL UNIQUE,\n        owner_uid TEXT NOT NULL,\n        plan TEXT NOT NULL DEFAULT 'free_autonomous',\n        daily_publish_limit INTEGER NOT NULL DEFAULT 10,\n        emergency_stop INTEGER NOT NULL DEFAULT 0,\n        report_email TEXT NOT NULL DEFAULT '',\n        report_timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',\n        created_at TEXT NOT NULL,\n        updated_at TEXT NOT NULL\n      )",
+      "rowCount": 1,
+      "hasAutoincrement": false,
+      "sequenceValue": null,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "name",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "slug",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "owner_uid",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "plan",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'free_autonomous'",
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "daily_publish_limit",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "10",
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "emergency_stop",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 7,
+          "name": "report_email",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 8,
+          "name": "report_timezone",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'Asia/Kolkata'",
+          "pk": 0
+        },
+        {
+          "cid": 9,
+          "name": "created_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 10,
+          "name": "updated_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [],
+      "checks": [],
+      "uniques": [],
+      "indexes": [
+        {
+          "name": "idx_tenants_owner",
+          "sql": "CREATE INDEX idx_tenants_owner ON tenants(owner_uid)"
+        }
+      ]
+    },
+    {
+      "name": "training_examples",
+      "sqliteSql": "CREATE TABLE training_examples (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        tenant_id TEXT NOT NULL DEFAULT '',\n        owner_uid TEXT NOT NULL,\n        channel_id INTEGER REFERENCES channels(id) ON DELETE SET NULL,\n        training_profile_id INTEGER REFERENCES ai_training_profiles(id) ON DELETE CASCADE,\n        user_prompt TEXT NOT NULL DEFAULT '',\n        ideal_output TEXT NOT NULL DEFAULT '',\n        content_format TEXT NOT NULL DEFAULT 'short',\n        quality_score REAL NOT NULL DEFAULT 85,\n        source_type TEXT NOT NULL DEFAULT 'manual',\n        approved INTEGER NOT NULL DEFAULT 1,\n        created_at TEXT NOT NULL\n      )",
+      "rowCount": 0,
+      "hasAutoincrement": true,
+      "sequenceValue": null,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "tenant_id",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "owner_uid",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "channel_id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "training_profile_id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "user_prompt",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "ideal_output",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 7,
+          "name": "content_format",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'short'",
+          "pk": 0
+        },
+        {
+          "cid": 8,
+          "name": "quality_score",
+          "type": "REAL",
+          "notnull": true,
+          "defaultValue": "85",
+          "pk": 0
+        },
+        {
+          "cid": 9,
+          "name": "source_type",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'manual'",
+          "pk": 0
+        },
+        {
+          "cid": 10,
+          "name": "approved",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "1",
+          "pk": 0
+        },
+        {
+          "cid": 11,
+          "name": "created_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [
+        {
+          "id": 0,
+          "seq": 0,
+          "table": "ai_training_profiles",
+          "from": "training_profile_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE"
+        },
+        {
+          "id": 1,
+          "seq": 0,
+          "table": "channels",
+          "from": "channel_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "SET NULL"
+        }
+      ],
+      "checks": [],
+      "uniques": [],
+      "indexes": [
+        {
+          "name": "idx_training_examples_profile",
+          "sql": "CREATE INDEX idx_training_examples_profile ON training_examples(owner_uid, training_profile_id)"
+        }
+      ]
+    },
+    {
+      "name": "trends",
+      "sqliteSql": "CREATE TABLE trends (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        owner_uid TEXT NOT NULL,\n        niche_id INTEGER NOT NULL REFERENCES niches(id),\n        channel_id INTEGER REFERENCES channels(id) ON DELETE SET NULL,\n        topic TEXT NOT NULL,\n        source_title TEXT NOT NULL,\n        source_url TEXT NOT NULL,\n        publisher TEXT NOT NULL DEFAULT '',\n        published_at TEXT,\n        fetched_at TEXT NOT NULL,\n        verified INTEGER NOT NULL DEFAULT 0,\n        verification_note TEXT NOT NULL DEFAULT '',\n        review_status TEXT NOT NULL DEFAULT 'pending' CHECK(review_status IN ('pending', 'approved', 'rejected')),\n        reviewed_at TEXT,\n        keywords_json TEXT NOT NULL DEFAULT '[]',\n        relevance REAL NOT NULL DEFAULT 0.5,\n        trend_score REAL NOT NULL DEFAULT 0.5,\n        reliability REAL NOT NULL DEFAULT 0.5,\n        summary TEXT NOT NULL DEFAULT ''\n      , cloud_id TEXT)",
+      "rowCount": 458,
+      "hasAutoincrement": true,
+      "sequenceValue": 500,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "owner_uid",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "niche_id",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "channel_id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "topic",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "source_title",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "source_url",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 7,
+          "name": "publisher",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 8,
+          "name": "published_at",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 9,
+          "name": "fetched_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 10,
+          "name": "verified",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 11,
+          "name": "verification_note",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 12,
+          "name": "review_status",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'pending'",
+          "pk": 0
+        },
+        {
+          "cid": 13,
+          "name": "reviewed_at",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 14,
+          "name": "keywords_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'[]'",
+          "pk": 0
+        },
+        {
+          "cid": 15,
+          "name": "relevance",
+          "type": "REAL",
+          "notnull": true,
+          "defaultValue": "0.5",
+          "pk": 0
+        },
+        {
+          "cid": 16,
+          "name": "trend_score",
+          "type": "REAL",
+          "notnull": true,
+          "defaultValue": "0.5",
+          "pk": 0
+        },
+        {
+          "cid": 17,
+          "name": "reliability",
+          "type": "REAL",
+          "notnull": true,
+          "defaultValue": "0.5",
+          "pk": 0
+        },
+        {
+          "cid": 18,
+          "name": "summary",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 19,
+          "name": "cloud_id",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [
+        {
+          "id": 0,
+          "seq": 0,
+          "table": "channels",
+          "from": "channel_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "SET NULL"
+        },
+        {
+          "id": 1,
+          "seq": 0,
+          "table": "niches",
+          "from": "niche_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "NO ACTION"
+        }
+      ],
+      "checks": [
+        "CHECK(review_status IN ('pending', 'approved', 'rejected'))"
+      ],
+      "uniques": [],
+      "indexes": [
+        {
+          "name": "idx_trends_owner",
+          "sql": "CREATE INDEX idx_trends_owner ON trends(owner_uid)"
+        },
+        {
+          "name": "idx_trends_owner_cloud",
+          "sql": "CREATE UNIQUE INDEX idx_trends_owner_cloud ON trends(owner_uid, cloud_id) WHERE cloud_id IS NOT NULL"
+        },
+        {
+          "name": "idx_trends_owner_niche_url",
+          "sql": "CREATE UNIQUE INDEX idx_trends_owner_niche_url ON trends(owner_uid, niche_id, source_url)"
+        }
+      ]
+    },
+    {
+      "name": "usage_ledger",
+      "sqliteSql": "CREATE TABLE usage_ledger (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        tenant_id TEXT NOT NULL DEFAULT '',\n        owner_uid TEXT NOT NULL,\n        channel_id INTEGER,\n        provider TEXT NOT NULL,\n        model TEXT NOT NULL DEFAULT '',\n        operation TEXT NOT NULL,\n        input_tokens INTEGER NOT NULL DEFAULT 0,\n        output_tokens INTEGER NOT NULL DEFAULT 0,\n        audio_seconds REAL NOT NULL DEFAULT 0,\n        video_seconds REAL NOT NULL DEFAULT 0,\n        latency_ms INTEGER NOT NULL DEFAULT 0,\n        estimated_cost_usd REAL NOT NULL DEFAULT 0,\n        units REAL NOT NULL DEFAULT 1,\n        status TEXT NOT NULL DEFAULT 'ok',\n        metadata_json TEXT NOT NULL DEFAULT '{}',\n        created_at TEXT NOT NULL\n      )",
+      "rowCount": 20,
+      "hasAutoincrement": true,
+      "sequenceValue": 20,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "tenant_id",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "owner_uid",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "channel_id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "provider",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "model",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "operation",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 7,
+          "name": "input_tokens",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 8,
+          "name": "output_tokens",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 9,
+          "name": "audio_seconds",
+          "type": "REAL",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 10,
+          "name": "video_seconds",
+          "type": "REAL",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 11,
+          "name": "latency_ms",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 12,
+          "name": "estimated_cost_usd",
+          "type": "REAL",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 13,
+          "name": "units",
+          "type": "REAL",
+          "notnull": true,
+          "defaultValue": "1",
+          "pk": 0
+        },
+        {
+          "cid": 14,
+          "name": "status",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'ok'",
+          "pk": 0
+        },
+        {
+          "cid": 15,
+          "name": "metadata_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'{}'",
+          "pk": 0
+        },
+        {
+          "cid": 16,
+          "name": "created_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [],
+      "checks": [],
+      "uniques": [],
+      "indexes": [
+        {
+          "name": "idx_usage_ledger_owner",
+          "sql": "CREATE INDEX idx_usage_ledger_owner ON usage_ledger(tenant_id, owner_uid, created_at DESC)"
+        }
+      ]
+    },
+    {
+      "name": "user_settings",
+      "sqliteSql": "CREATE TABLE user_settings (\n        owner_uid TEXT PRIMARY KEY,\n        simulation_mode INTEGER NOT NULL DEFAULT 1,\n        automation_enabled INTEGER NOT NULL DEFAULT 0,\n        llm_provider TEXT NOT NULL DEFAULT 'gemini',\n        gemini_model TEXT NOT NULL DEFAULT '',\n        ollama_model TEXT NOT NULL DEFAULT '',\n        tts_provider TEXT NOT NULL DEFAULT 'none',\n        updated_at TEXT NOT NULL\n      , free_tier_only INTEGER NOT NULL DEFAULT 1, ollama_url TEXT NOT NULL DEFAULT '', tts_voice TEXT NOT NULL DEFAULT 'Kore', cloud_purge_pending INTEGER NOT NULL DEFAULT 0, tts_effect TEXT NOT NULL DEFAULT 'studio', presenter_mode TEXT NOT NULL DEFAULT 'auto', active_training_profile_id INTEGER, routing_mode TEXT NOT NULL DEFAULT 'intelligent', ollama_timeout_ms INTEGER NOT NULL DEFAULT 45000, cloud_fallback_enabled INTEGER NOT NULL DEFAULT 1, local_fallback_enabled INTEGER NOT NULL DEFAULT 1, report_email TEXT NOT NULL DEFAULT '', daily_report_enabled INTEGER NOT NULL DEFAULT 1, emergency_stop INTEGER NOT NULL DEFAULT 0, meta_fb_config_id TEXT NOT NULL DEFAULT '', meta_fb_app_id TEXT NOT NULL DEFAULT '', timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata')",
+      "rowCount": 1,
+      "hasAutoincrement": false,
+      "sequenceValue": null,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "owner_uid",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "simulation_mode",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "1",
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "automation_enabled",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "llm_provider",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'gemini'",
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "gemini_model",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "ollama_model",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "tts_provider",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'none'",
+          "pk": 0
+        },
+        {
+          "cid": 7,
+          "name": "updated_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 8,
+          "name": "free_tier_only",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "1",
+          "pk": 0
+        },
+        {
+          "cid": 9,
+          "name": "ollama_url",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 10,
+          "name": "tts_voice",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'Kore'",
+          "pk": 0
+        },
+        {
+          "cid": 11,
+          "name": "cloud_purge_pending",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 12,
+          "name": "tts_effect",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'studio'",
+          "pk": 0
+        },
+        {
+          "cid": 13,
+          "name": "presenter_mode",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'auto'",
+          "pk": 0
+        },
+        {
+          "cid": 14,
+          "name": "active_training_profile_id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 15,
+          "name": "routing_mode",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'intelligent'",
+          "pk": 0
+        },
+        {
+          "cid": 16,
+          "name": "ollama_timeout_ms",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "45000",
+          "pk": 0
+        },
+        {
+          "cid": 17,
+          "name": "cloud_fallback_enabled",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "1",
+          "pk": 0
+        },
+        {
+          "cid": 18,
+          "name": "local_fallback_enabled",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "1",
+          "pk": 0
+        },
+        {
+          "cid": 19,
+          "name": "report_email",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 20,
+          "name": "daily_report_enabled",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "1",
+          "pk": 0
+        },
+        {
+          "cid": 21,
+          "name": "emergency_stop",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 22,
+          "name": "meta_fb_config_id",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 23,
+          "name": "meta_fb_app_id",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 24,
+          "name": "timezone",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'Asia/Kolkata'",
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [],
+      "checks": [],
+      "uniques": [],
+      "indexes": []
+    },
+    {
+      "name": "users",
+      "sqliteSql": "CREATE TABLE users (\n        uid TEXT PRIMARY KEY,\n        email TEXT NOT NULL,\n        email_verified INTEGER NOT NULL DEFAULT 0,\n        display_name TEXT NOT NULL DEFAULT '',\n        created_at TEXT NOT NULL,\n        updated_at TEXT NOT NULL\n      , role TEXT NOT NULL DEFAULT 'user', active INTEGER NOT NULL DEFAULT 1, company TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', password_hash TEXT NOT NULL DEFAULT '', token_version INTEGER NOT NULL DEFAULT 1, created_by TEXT NOT NULL DEFAULT '', last_login_at TEXT, auth_provider TEXT NOT NULL DEFAULT 'firebase')",
+      "rowCount": 1,
+      "hasAutoincrement": false,
+      "sequenceValue": null,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "uid",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "email",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "email_verified",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "display_name",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "created_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "updated_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "role",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'user'",
+          "pk": 0
+        },
+        {
+          "cid": 7,
+          "name": "active",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "1",
+          "pk": 0
+        },
+        {
+          "cid": 8,
+          "name": "company",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 9,
+          "name": "phone",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 10,
+          "name": "notes",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 11,
+          "name": "password_hash",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 12,
+          "name": "token_version",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "1",
+          "pk": 0
+        },
+        {
+          "cid": 13,
+          "name": "created_by",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 14,
+          "name": "last_login_at",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 15,
+          "name": "auth_provider",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'firebase'",
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [],
+      "checks": [],
+      "uniques": [],
+      "indexes": []
+    },
+    {
+      "name": "video_episodes",
+      "sqliteSql": "CREATE TABLE video_episodes (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        tenant_id TEXT NOT NULL DEFAULT '',\n        owner_uid TEXT NOT NULL,\n        channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,\n        content_id INTEGER REFERENCES content_projects(id) ON DELETE SET NULL,\n        series_id TEXT NOT NULL,\n        series_title TEXT NOT NULL DEFAULT '',\n        episode_number INTEGER NOT NULL DEFAULT 1,\n        title TEXT NOT NULL,\n        recap_summary TEXT NOT NULL DEFAULT '',\n        continuity_notes TEXT NOT NULL DEFAULT '',\n        next_episode_hook TEXT NOT NULL DEFAULT '',\n        characters_json TEXT NOT NULL DEFAULT '[]',\n        future_ideas_json TEXT NOT NULL DEFAULT '[]',\n        status TEXT NOT NULL DEFAULT 'draft',\n        created_at TEXT NOT NULL,\n        updated_at TEXT NOT NULL,\n        UNIQUE(channel_id, series_id, episode_number)\n      )",
+      "rowCount": 0,
+      "hasAutoincrement": true,
+      "sequenceValue": null,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "tenant_id",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "owner_uid",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "channel_id",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "content_id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "series_id",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "series_title",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 7,
+          "name": "episode_number",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "1",
+          "pk": 0
+        },
+        {
+          "cid": 8,
+          "name": "title",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 9,
+          "name": "recap_summary",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 10,
+          "name": "continuity_notes",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 11,
+          "name": "next_episode_hook",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 12,
+          "name": "characters_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'[]'",
+          "pk": 0
+        },
+        {
+          "cid": 13,
+          "name": "future_ideas_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'[]'",
+          "pk": 0
+        },
+        {
+          "cid": 14,
+          "name": "status",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'draft'",
+          "pk": 0
+        },
+        {
+          "cid": 15,
+          "name": "created_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 16,
+          "name": "updated_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [
+        {
+          "id": 0,
+          "seq": 0,
+          "table": "content_projects",
+          "from": "content_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "SET NULL"
+        },
+        {
+          "id": 1,
+          "seq": 0,
+          "table": "channels",
+          "from": "channel_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE"
+        }
+      ],
+      "checks": [],
+      "uniques": [
+        "UNIQUE(channel_id, series_id, episode_number)"
+      ],
+      "indexes": [
+        {
+          "name": "idx_video_episodes_series",
+          "sql": "CREATE INDEX idx_video_episodes_series ON video_episodes(owner_uid, channel_id, series_id, episode_number)"
+        }
+      ]
+    },
+    {
+      "name": "video_templates",
+      "sqliteSql": "CREATE TABLE video_templates (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        tenant_id TEXT NOT NULL DEFAULT '',\n        owner_uid TEXT,\n        name TEXT NOT NULL,\n        content_format TEXT NOT NULL DEFAULT 'short' CHECK(content_format IN ('short', 'long_video', 'storyteller')),\n        aspect_ratio TEXT NOT NULL DEFAULT '9:16',\n        duration_seconds INTEGER NOT NULL DEFAULT 35,\n        subtitle_style TEXT NOT NULL DEFAULT 'Bold',\n        presenter_mode TEXT NOT NULL DEFAULT 'auto',\n        template_config_json TEXT NOT NULL DEFAULT '{}',\n        is_system INTEGER NOT NULL DEFAULT 0,\n        created_at TEXT NOT NULL,\n        updated_at TEXT NOT NULL\n      )",
+      "rowCount": 3,
+      "hasAutoincrement": true,
+      "sequenceValue": 3,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "tenant_id",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "owner_uid",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "name",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "content_format",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'short'",
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "aspect_ratio",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'9:16'",
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "duration_seconds",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "35",
+          "pk": 0
+        },
+        {
+          "cid": 7,
+          "name": "subtitle_style",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'Bold'",
+          "pk": 0
+        },
+        {
+          "cid": 8,
+          "name": "presenter_mode",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'auto'",
+          "pk": 0
+        },
+        {
+          "cid": 9,
+          "name": "template_config_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'{}'",
+          "pk": 0
+        },
+        {
+          "cid": 10,
+          "name": "is_system",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 11,
+          "name": "created_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 12,
+          "name": "updated_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [],
+      "checks": [
+        "CHECK(content_format IN ('short', 'long_video', 'storyteller'))"
+      ],
+      "uniques": [],
+      "indexes": [
+        {
+          "name": "idx_video_templates_owner",
+          "sql": "CREATE INDEX idx_video_templates_owner ON video_templates(owner_uid, content_format)"
+        }
+      ]
+    },
+    {
+      "name": "voice_profiles",
+      "sqliteSql": "CREATE TABLE voice_profiles (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        tenant_id TEXT NOT NULL DEFAULT '',\n        owner_uid TEXT NOT NULL,\n        channel_id INTEGER REFERENCES channels(id) ON DELETE SET NULL,\n        name TEXT NOT NULL,\n        provider TEXT NOT NULL DEFAULT 'gemini' CHECK(provider IN ('gemini', 'elevenlabs', 'local_tts', 'piper', 'coqui')),\n        voice_id TEXT NOT NULL DEFAULT 'Kore',\n        language TEXT NOT NULL DEFAULT 'English',\n        effect_preset TEXT NOT NULL DEFAULT 'studio',\n        character_role TEXT NOT NULL DEFAULT 'narrator',\n        speaking_rate REAL NOT NULL DEFAULT 1.0,\n        pitch REAL NOT NULL DEFAULT 0.0,\n        config_json TEXT NOT NULL DEFAULT '{}',\n        created_at TEXT NOT NULL,\n        updated_at TEXT NOT NULL\n      )",
+      "rowCount": 0,
+      "hasAutoincrement": true,
+      "sequenceValue": null,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "tenant_id",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "owner_uid",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "channel_id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "name",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "provider",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'gemini'",
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "voice_id",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'Kore'",
+          "pk": 0
+        },
+        {
+          "cid": 7,
+          "name": "language",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'English'",
+          "pk": 0
+        },
+        {
+          "cid": 8,
+          "name": "effect_preset",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'studio'",
+          "pk": 0
+        },
+        {
+          "cid": 9,
+          "name": "character_role",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'narrator'",
+          "pk": 0
+        },
+        {
+          "cid": 10,
+          "name": "speaking_rate",
+          "type": "REAL",
+          "notnull": true,
+          "defaultValue": "1.0",
+          "pk": 0
+        },
+        {
+          "cid": 11,
+          "name": "pitch",
+          "type": "REAL",
+          "notnull": true,
+          "defaultValue": "0.0",
+          "pk": 0
+        },
+        {
+          "cid": 12,
+          "name": "config_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'{}'",
+          "pk": 0
+        },
+        {
+          "cid": 13,
+          "name": "created_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 14,
+          "name": "updated_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [
+        {
+          "id": 0,
+          "seq": 0,
+          "table": "channels",
+          "from": "channel_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "SET NULL"
+        }
+      ],
+      "checks": [
+        "CHECK(provider IN ('gemini', 'elevenlabs', 'local_tts', 'piper', 'coqui'))"
+      ],
+      "uniques": [],
+      "indexes": [
+        {
+          "name": "idx_voice_profiles_owner",
+          "sql": "CREATE INDEX idx_voice_profiles_owner ON voice_profiles(owner_uid, channel_id)"
+        }
+      ]
+    },
+    {
+      "name": "worker_devices",
+      "sqliteSql": "CREATE TABLE worker_devices (\n        id TEXT PRIMARY KEY,\n        tenant_id TEXT NOT NULL,\n        owner_uid TEXT NOT NULL,\n        device_name TEXT NOT NULL,\n        worker_uid TEXT NOT NULL DEFAULT '',\n        token_hash TEXT NOT NULL,\n        status TEXT NOT NULL DEFAULT 'offline' CHECK(status IN ('online', 'busy', 'offline', 'revoked')),\n        hardware_json TEXT NOT NULL DEFAULT '{}',\n        ollama_models_json TEXT NOT NULL DEFAULT '[]',\n        active_ollama_model TEXT NOT NULL DEFAULT '',\n        active_job_id INTEGER,\n        render_progress INTEGER NOT NULL DEFAULT 0,\n        completed_jobs_count INTEGER NOT NULL DEFAULT 0,\n        failed_jobs_count INTEGER NOT NULL DEFAULT 0,\n        last_heartbeat_at TEXT,\n        last_error TEXT,\n        created_at TEXT NOT NULL,\n        updated_at TEXT NOT NULL\n      )",
+      "rowCount": 0,
+      "hasAutoincrement": false,
+      "sequenceValue": null,
+      "columns": [
+        {
+          "cid": 0,
+          "name": "id",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 1
+        },
+        {
+          "cid": 1,
+          "name": "tenant_id",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 2,
+          "name": "owner_uid",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 3,
+          "name": "device_name",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 4,
+          "name": "worker_uid",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 5,
+          "name": "token_hash",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 6,
+          "name": "status",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'offline'",
+          "pk": 0
+        },
+        {
+          "cid": 7,
+          "name": "hardware_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'{}'",
+          "pk": 0
+        },
+        {
+          "cid": 8,
+          "name": "ollama_models_json",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "'[]'",
+          "pk": 0
+        },
+        {
+          "cid": 9,
+          "name": "active_ollama_model",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": "''",
+          "pk": 0
+        },
+        {
+          "cid": 10,
+          "name": "active_job_id",
+          "type": "INTEGER",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 11,
+          "name": "render_progress",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 12,
+          "name": "completed_jobs_count",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 13,
+          "name": "failed_jobs_count",
+          "type": "INTEGER",
+          "notnull": true,
+          "defaultValue": "0",
+          "pk": 0
+        },
+        {
+          "cid": 14,
+          "name": "last_heartbeat_at",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 15,
+          "name": "last_error",
+          "type": "TEXT",
+          "notnull": false,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 16,
+          "name": "created_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        },
+        {
+          "cid": 17,
+          "name": "updated_at",
+          "type": "TEXT",
+          "notnull": true,
+          "defaultValue": null,
+          "pk": 0
+        }
+      ],
+      "foreignKeys": [],
+      "checks": [
+        "CHECK(status IN ('online', 'busy', 'offline', 'revoked'))"
+      ],
+      "uniques": [],
+      "indexes": [
+        {
+          "name": "idx_worker_devices_tenant",
+          "sql": "CREATE INDEX idx_worker_devices_tenant ON worker_devices(tenant_id, owner_uid)"
+        }
+      ]
+    }
+  ],
+  "indexes": [
+    {
+      "name": "idx_agent_messages_owner",
+      "tbl_name": "agent_messages",
+      "sql": "CREATE INDEX idx_agent_messages_owner ON agent_messages(owner_uid, channel_id, created_at ASC)"
+    },
+    {
+      "name": "idx_agent_runs_owner",
+      "tbl_name": "agent_runs",
+      "sql": "CREATE INDEX idx_agent_runs_owner ON agent_runs(owner_uid, channel_id, created_at DESC)"
+    },
+    {
+      "name": "idx_ai_training_owner",
+      "tbl_name": "ai_training_profiles",
+      "sql": "CREATE INDEX idx_ai_training_owner ON ai_training_profiles(owner_uid)"
+    },
+    {
+      "name": "idx_analytics_owner",
+      "tbl_name": "analytics_snapshots",
+      "sql": "CREATE INDEX idx_analytics_owner ON analytics_snapshots(owner_uid)"
+    },
+    {
+      "name": "idx_audit_logs_tenant",
+      "tbl_name": "audit_logs",
+      "sql": "CREATE INDEX idx_audit_logs_tenant ON audit_logs(tenant_id, created_at DESC)"
+    },
+    {
+      "name": "idx_channels_owner",
+      "tbl_name": "channels",
+      "sql": "CREATE INDEX idx_channels_owner ON channels(owner_uid)"
+    },
+    {
+      "name": "idx_channels_owner_cloud",
+      "tbl_name": "channels",
+      "sql": "CREATE UNIQUE INDEX idx_channels_owner_cloud ON channels(owner_uid, cloud_id) WHERE cloud_id IS NOT NULL"
+    },
+    {
+      "name": "idx_projects_owner",
+      "tbl_name": "content_projects",
+      "sql": "CREATE INDEX idx_projects_owner ON content_projects(owner_uid)"
+    },
+    {
+      "name": "idx_projects_owner_cloud",
+      "tbl_name": "content_projects",
+      "sql": "CREATE UNIQUE INDEX idx_projects_owner_cloud ON content_projects(owner_uid, cloud_id) WHERE cloud_id IS NOT NULL"
+    },
+    {
+      "name": "idx_daily_reports_owner",
+      "tbl_name": "daily_reports",
+      "sql": "CREATE INDEX idx_daily_reports_owner ON daily_reports(owner_uid, report_date DESC)"
+    },
+    {
+      "name": "idx_data_deletion_hash",
+      "tbl_name": "data_deletion_requests",
+      "sql": "CREATE INDEX idx_data_deletion_hash ON data_deletion_requests(signed_request_hash)"
+    },
+    {
+      "name": "idx_data_deletion_meta_user",
+      "tbl_name": "data_deletion_requests",
+      "sql": "CREATE INDEX idx_data_deletion_meta_user ON data_deletion_requests(meta_user_id)"
+    },
+    {
+      "name": "idx_knowledge_chunks_scope",
+      "tbl_name": "knowledge_chunks",
+      "sql": "CREATE INDEX idx_knowledge_chunks_scope ON knowledge_chunks(tenant_id, owner_uid, channel_id)"
+    },
+    {
+      "name": "idx_assets_owner",
+      "tbl_name": "media_assets",
+      "sql": "CREATE INDEX idx_assets_owner ON media_assets(owner_uid)"
+    },
+    {
+      "name": "idx_niches_owner_name",
+      "tbl_name": "niches",
+      "sql": "CREATE UNIQUE INDEX idx_niches_owner_name\n        ON niches(owner_uid, LOWER(name)) WHERE owner_uid IS NOT NULL"
+    },
+    {
+      "name": "idx_niches_system_name",
+      "tbl_name": "niches",
+      "sql": "CREATE UNIQUE INDEX idx_niches_system_name\n        ON niches(LOWER(name)) WHERE owner_uid IS NULL"
+    },
+    {
+      "name": "idx_notifications_owner",
+      "tbl_name": "notifications",
+      "sql": "CREATE INDEX idx_notifications_owner ON notifications(owner_uid, read, created_at DESC)"
+    },
+    {
+      "name": "idx_accounts_owner",
+      "tbl_name": "platform_accounts",
+      "sql": "CREATE INDEX idx_accounts_owner ON platform_accounts(owner_uid)"
+    },
+    {
+      "name": "idx_posts_owner",
+      "tbl_name": "published_posts",
+      "sql": "CREATE INDEX idx_posts_owner ON published_posts(owner_uid)"
+    },
+    {
+      "name": "idx_posts_owner_cloud",
+      "tbl_name": "published_posts",
+      "sql": "CREATE UNIQUE INDEX idx_posts_owner_cloud ON published_posts(owner_uid, cloud_id) WHERE cloud_id IS NOT NULL"
+    },
+    {
+      "name": "idx_jobs_owner",
+      "tbl_name": "publishing_jobs",
+      "sql": "CREATE INDEX idx_jobs_owner ON publishing_jobs(owner_uid)"
+    },
+    {
+      "name": "idx_jobs_status_sched",
+      "tbl_name": "publishing_jobs",
+      "sql": "CREATE INDEX idx_jobs_status_sched ON publishing_jobs(status, scheduled_at, next_retry_at)"
+    },
+    {
+      "name": "idx_jobs_tenant_status",
+      "tbl_name": "publishing_jobs",
+      "sql": "CREATE INDEX idx_jobs_tenant_status ON publishing_jobs(tenant_id, status)"
+    },
+    {
+      "name": "idx_logs_owner",
+      "tbl_name": "system_logs",
+      "sql": "CREATE INDEX idx_logs_owner ON system_logs(owner_uid)"
+    },
+    {
+      "name": "idx_tenant_members_uid",
+      "tbl_name": "tenant_members",
+      "sql": "CREATE INDEX idx_tenant_members_uid ON tenant_members(uid, active)"
+    },
+    {
+      "name": "idx_tenants_owner",
+      "tbl_name": "tenants",
+      "sql": "CREATE INDEX idx_tenants_owner ON tenants(owner_uid)"
+    },
+    {
+      "name": "idx_training_examples_profile",
+      "tbl_name": "training_examples",
+      "sql": "CREATE INDEX idx_training_examples_profile ON training_examples(owner_uid, training_profile_id)"
+    },
+    {
+      "name": "idx_trends_owner",
+      "tbl_name": "trends",
+      "sql": "CREATE INDEX idx_trends_owner ON trends(owner_uid)"
+    },
+    {
+      "name": "idx_trends_owner_cloud",
+      "tbl_name": "trends",
+      "sql": "CREATE UNIQUE INDEX idx_trends_owner_cloud ON trends(owner_uid, cloud_id) WHERE cloud_id IS NOT NULL"
+    },
+    {
+      "name": "idx_trends_owner_niche_url",
+      "tbl_name": "trends",
+      "sql": "CREATE UNIQUE INDEX idx_trends_owner_niche_url ON trends(owner_uid, niche_id, source_url)"
+    },
+    {
+      "name": "idx_usage_ledger_owner",
+      "tbl_name": "usage_ledger",
+      "sql": "CREATE INDEX idx_usage_ledger_owner ON usage_ledger(tenant_id, owner_uid, created_at DESC)"
+    },
+    {
+      "name": "idx_video_episodes_series",
+      "tbl_name": "video_episodes",
+      "sql": "CREATE INDEX idx_video_episodes_series ON video_episodes(owner_uid, channel_id, series_id, episode_number)"
+    },
+    {
+      "name": "idx_video_templates_owner",
+      "tbl_name": "video_templates",
+      "sql": "CREATE INDEX idx_video_templates_owner ON video_templates(owner_uid, content_format)"
+    },
+    {
+      "name": "idx_voice_profiles_owner",
+      "tbl_name": "voice_profiles",
+      "sql": "CREATE INDEX idx_voice_profiles_owner ON voice_profiles(owner_uid, channel_id)"
+    },
+    {
+      "name": "idx_worker_devices_tenant",
+      "tbl_name": "worker_devices",
+      "sql": "CREATE INDEX idx_worker_devices_tenant ON worker_devices(tenant_id, owner_uid)"
+    }
+  ],
+  "triggers": [],
+  "views": [],
+  "sequences": [
+    {
+      "name": "agent_runs",
+      "seq": 8
+    },
+    {
+      "name": "channels",
+      "seq": 2
+    },
+    {
+      "name": "content_projects",
+      "seq": 56
+    },
+    {
+      "name": "daily_reports",
+      "seq": 1
+    },
+    {
+      "name": "niches",
+      "seq": 196
+    },
+    {
+      "name": "notifications",
+      "seq": 1
+    },
+    {
+      "name": "platform_accounts",
+      "seq": 2
+    },
+    {
+      "name": "published_posts",
+      "seq": 10
+    },
+    {
+      "name": "publishing_jobs",
+      "seq": 14
+    },
+    {
+      "name": "system_logs",
+      "seq": 24
+    },
+    {
+      "name": "tenant_members",
+      "seq": 1
+    },
+    {
+      "name": "trends",
+      "seq": 500
+    },
+    {
+      "name": "usage_ledger",
+      "seq": 20
+    },
+    {
+      "name": "video_templates",
+      "seq": 3
+    }
+  ]
+}
