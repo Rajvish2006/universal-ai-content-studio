@@ -1,0 +1,19 @@
+  * [33m9a92cdf[m[33m ([m[1;36mHEAD[m[33m -> [m[1;32mmain[m[33m, [m[1;31morigin/main[m[33m)[m Initial commit
+* [33m43f655e[m[33m ([m[1;31morigin/master[m[33m, [m[1;31morigin/HEAD[m[33m)[m refactor(frontend/backend): standardize CSS variables and add async DB client helpers
+* [33mcdac617[m feat(studio): add PostgreSQL support, job statuses, and worker modes
+* [33m575ca42[m chore: update dependencies and configuration templates
+* [33m886e292[m feat(auth): add signed media access tokens for robust video loading
+* [33m6ecdd75[m feat(studio): add advanced video player and caption components
+* [33ma69e8c3[m feat: add Instagram config options and enhance chat UI styling
+* [33ma736ff0[m feat: implement multi-tenancy and workspace management
+* [33m9441017[m feat(studio): add character design and TTS configuration
+* [33m0ecba11[m feat: centralize agent model resolution and automation
+* [33m43348c1[m feat(auth): implement custom session token support
+* [33m42b4b99[m feat: overhaul UI design and expand AI capabilities
+* [33mfc5ebac[m feat: add UserSettings schema and Firebase utilities
+* [33mdd7bfd2[m feat: implement batch processing and subtitle support
+* [33ma422a5f[m refactor: update build configuration and dependencies
+* [33m0059824[m feat: add batch content processing and media tools
+* [33me80c688[m feat(studio): add preselected trend and origin validation
+* [33m8fb189e[m chore: configure AI provider and storage settings
+* [33m1304621[m Initial Universal AI Content Studio

@@ -236,16 +236,45 @@ function speakWithBrowserTts(text) {
 function getFriendlyItemStatus(item) {
   if (item.status === 'published') return 'Published';
   if (item.status === 'canceled') return 'Canceled';
-  if (item.rendered_url || item.staged_video_url) return `Ready to upload (${item.subtitle_style || 'Bold'} captions)`;
-  if (item.job_type === 'render' && item.job_status === 'running') {
-    return `Creating video & captions (${item.job_progress || 0}%)`;
+  if (item.job_status === 'waiting_for_internet') {
+    return 'Queued offline — resumes automatically when online';
   }
-  if (item.job_type === 'render' && item.job_status === 'pending') {
-    return item.job_error ? `Retrying video render (${item.job_progress || 0}%)` : 'Waiting to render video';
+  if (item.rendered_url || item.staged_video_url) {
+    if (item.narration_status === 'failed') {
+      return `Video ready — Voiceover failed (click Retry Voiceover)`;
+    }
+    if (item.narration_status === 'offline_fallback') {
+      return `Ready (Offline voice · ${item.subtitle_style || 'Bold'} captions)`;
+    }
+    return `Ready to upload (${item.subtitle_style || 'Bold'} captions)`;
   }
-  if (item.job_type === 'render' && item.job_status === 'failed') {
-    return 'Video render failed';
+  if (['render', 'retry_video', 'retry_voiceover', 'retry_subtitles', 'retry_thumbnail'].includes(item.job_type) && ['running', 'rendering'].includes(item.job_status)) {
+    const label =
+      item.job_type === 'retry_voiceover'
+        ? 'Rebuilding voiceover'
+        : item.job_type === 'retry_subtitles'
+          ? 'Rebuilding captions'
+          : item.job_type === 'retry_thumbnail'
+            ? 'Rebuilding thumbnail'
+            : 'Creating video & captions';
+    return `${label} (${item.job_progress || 0}%)`;
   }
+  if (['generate', 'retry_script'].includes(item.job_type) && ['running', 'generating'].includes(item.job_status)) {
+    return 'Writing script & scenes';
+  }
+  if (['render', 'retry_video'].includes(item.job_type) && item.job_status === 'pending') {
+    return item.job_error
+      ? `Retrying video render (${item.job_progress || 0}%)`
+      : item.has_narration
+        ? 'Waiting to build video (voiceover saved)'
+        : 'Waiting to render video';
+  }
+  if (item.video_status === 'failed' || (['render', 'retry_video'].includes(item.job_type) && item.job_status === 'failed')) {
+    return item.has_narration
+      ? 'Video build failed (voiceover saved — retry video only)'
+      : 'Video render failed';
+  }
+  if (item.narration_status === 'failed') return 'Voiceover failed — retry voiceover';
   if (!item.has_script) return 'Writing script & scenes';
   return 'Script ready for video';
 }
@@ -1143,13 +1172,13 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
 
   const hasActiveWork = useMemo(
     () =>
-      jobs.some((j) => j.status === 'pending' || j.status === 'running') ||
+      jobs.some((j) => ['pending', 'running', 'generating', 'rendering', 'uploading'].includes(j.status)) ||
       agentRuns.some((r) => r.status === 'running') ||
       batches.some(
         (b) =>
           b.current_phase === 'generating_scripts' ||
           b.current_phase === 'rendering_videos' ||
-          b.items?.some((it) => it.job_status === 'running' || it.job_status === 'pending'),
+          b.items?.some((it) => ['running', 'pending', 'generating', 'rendering'].includes(it.job_status)),
       ),
     [jobs, batches, agentRuns],
   );
@@ -2366,14 +2395,74 @@ function CampaignBoardPage({
                           <div className="meta-line">
                             {getFriendlyItemStatus(it)}
                             {it.job_error ? ` — ${it.job_error}` : ''}
+                            {it.narration_status === 'failed' && it.narration_error ? ` · Voice error: ${it.narration_error}` : ''}
                           </div>
-                          {!it.rendered_url && !it.staged_video_url && it.job_type === 'render' && it.job_status === 'running' && (
+                          {!it.rendered_url && !it.staged_video_url && ['render', 'retry_video', 'retry_voiceover'].includes(it.job_type) && ['running', 'rendering'].includes(it.job_status) && (
                             <div className="progress-track" style={{ marginTop: 6, height: 5 }}>
                               <div className="progress-fill" style={{ width: `${Math.max(5, it.job_progress || 0)}%` }} />
                             </div>
                           )}
                         </div>
                         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                          {it.has_script && (it.narration_status === 'failed' || it.narration_status === 'offline_fallback') && it.status !== 'canceled' && (
+                            <button
+                              type="button"
+                              className="button secondary sm"
+                              disabled={busy}
+                              title="Rebuild voiceover only (attaches audio to existing video without re-rendering scenes)"
+                              onClick={() =>
+                                act(
+                                  () =>
+                                    api(`/content/${it.id}/retry-part`, {
+                                      method: 'POST',
+                                      body: JSON.stringify({ part: 'voiceover', allow_offline_tts: true }),
+                                    }),
+                                  'Voiceover retry queued',
+                                )
+                              }
+                            >
+                              <RefreshCw size={13} /> Retry Voiceover
+                            </button>
+                          )}
+                          {(it.video_status === 'failed' || (it.job_status === 'failed' && ['render', 'retry_video'].includes(it.job_type)) || it.job_status === 'waiting_for_internet') && it.status !== 'canceled' && (
+                            <button
+                              type="button"
+                              className="button secondary sm"
+                              disabled={busy}
+                              title="Rebuild video while reusing any saved voiceover audio"
+                              onClick={() =>
+                                act(
+                                  () =>
+                                    api(`/content/${it.id}/retry-part`, {
+                                      method: 'POST',
+                                      body: JSON.stringify({ part: 'video', reuse_narration: true }),
+                                    }),
+                                  it.has_narration ? 'Video rebuild queued (reusing saved voiceover)' : 'Video rebuild queued',
+                                )
+                              }
+                            >
+                              <RefreshCw size={13} /> Retry Video Build
+                            </button>
+                          )}
+                          {!it.rendered_url && !it.staged_video_url && it.job_status === 'failed' && ['generate', 'retry_script'].includes(it.job_type) && (
+                            <button
+                              type="button"
+                              className="button secondary sm"
+                              disabled={busy}
+                              onClick={() =>
+                                act(
+                                  () =>
+                                    api(`/content/${it.id}/retry-part`, {
+                                      method: 'POST',
+                                      body: JSON.stringify({ part: 'script' }),
+                                    }),
+                                  'Script retry queued',
+                                )
+                              }
+                            >
+                              <RefreshCw size={13} /> Retry Script
+                            </button>
+                          )}
                           {it.subtitle_url && (
                             <button
                               type="button"
@@ -3072,7 +3161,13 @@ function LiveAiManagerPage({
               <div className="checklist-item">
                 <span>AI Voiceover</span>
                 <span className="status-text info">
-                  {settings.tts_provider === 'gemini' ? `Active (${settings.tts_voice || 'Kore'})` : 'Off'}
+                  {settings.tts_provider === 'gemini'
+                    ? `Active (${settings.tts_voice || 'Kore'})`
+                    : settings.tts_provider === 'local'
+                      ? 'Offline OS Voice'
+                      : settings.tts_provider === 'elevenlabs'
+                        ? 'ElevenLabs'
+                        : 'Off'}
                 </span>
               </div>
             </div>
@@ -6851,7 +6946,8 @@ function AccountSettingsPage({
                   )
                 }
               >
-                <option value="gemini">Free Gemini Voiceover (Default)</option>
+                <option value="gemini">Free Gemini Voiceover (Default, offline fallback)</option>
+                <option value="local">Free Offline OS Voice (100% Offline, No API Key)</option>
                 <option value="none">No Voiceover</option>
               </select>
             </div>

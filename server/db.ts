@@ -1016,6 +1016,29 @@ const MIGRATIONS: Migration[] = [
         AND stage = 'agent_scheduled_publish';
     `,
   },
+  {
+    version: 21,
+    name: 'partial_build_checkpoints_and_offline_retry',
+    sql: `
+      ALTER TABLE content_projects ADD COLUMN narration_path TEXT;
+      ALTER TABLE content_projects ADD COLUMN narration_status TEXT NOT NULL DEFAULT 'pending';
+      ALTER TABLE content_projects ADD COLUMN narration_error TEXT;
+      ALTER TABLE content_projects ADD COLUMN narration_provider TEXT NOT NULL DEFAULT '';
+      ALTER TABLE content_projects ADD COLUMN video_status TEXT NOT NULL DEFAULT 'pending';
+      ALTER TABLE content_projects ADD COLUMN video_error TEXT;
+      ALTER TABLE content_projects ADD COLUMN build_parts_json TEXT NOT NULL DEFAULT '{}';
+
+      -- Backfill accurate initial part statuses for existing rows
+      UPDATE content_projects
+      SET video_status = CASE
+        WHEN rendered_path IS NOT NULL OR staged_video_url IS NOT NULL THEN 'ready'
+        WHEN status = 'failed' THEN 'failed'
+        WHEN status = 'rendering' THEN 'rendering'
+        ELSE 'pending'
+      END
+      WHERE video_status = 'pending';
+    `,
+  },
 ];
 
 export function createCloudId(prefix: 'ch' | 'tr' | 'dr' | 'pub'): string {
@@ -1235,6 +1258,17 @@ export function runMigrations(db: Database.Database): void {
     ['content_projects', 'gemini_file_name', 'TEXT'],
     ['content_projects', 'gemini_file_expires_at', 'TEXT'],
     ['content_projects', 'approved_by', 'TEXT'],
+    ['content_projects', 'narration_path', 'TEXT'],
+    ['content_projects', 'narration_status', "TEXT NOT NULL DEFAULT 'pending'"],
+    ['content_projects', 'narration_error', 'TEXT'],
+    ['content_projects', 'narration_provider', "TEXT NOT NULL DEFAULT ''"],
+    ['content_projects', 'video_status', "TEXT NOT NULL DEFAULT 'pending'"],
+    ['content_projects', 'video_error', 'TEXT'],
+    ['content_projects', 'build_parts_json', "TEXT NOT NULL DEFAULT '{}'"],
+    ['publishing_jobs', 'priority', 'INTEGER NOT NULL DEFAULT 100'],
+    ['publishing_jobs', 'checkpoint_stage', "TEXT NOT NULL DEFAULT ''"],
+    ['publishing_jobs', 'checkpoint_json', "TEXT NOT NULL DEFAULT '{}'"],
+    ['publishing_jobs', 'dead_letter_at', 'TEXT'],
   ];
   for (const [table, col, colDef] of requiredColumns) {
     const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;

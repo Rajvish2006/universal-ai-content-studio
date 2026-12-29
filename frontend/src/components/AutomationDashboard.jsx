@@ -2,15 +2,19 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  ArrowUp,
   CalendarClock,
   CheckCircle2,
   Cpu,
+  Film,
   Globe,
+  Mic,
   Pause,
   Play,
   RefreshCw,
   RotateCcw,
   Square,
+  Trash2,
   Wifi,
   WifiOff,
   Workflow,
@@ -56,11 +60,54 @@ function ApiStatusChip({ label, status }) {
   );
 }
 
+function BuildPartBadges({ job }) {
+  const parts = job?.build_parts || {};
+  const entries = [
+    { key: 'script', label: 'Script', status: parts.script?.status },
+    { key: 'voiceover', label: 'Voice', status: job?.narration_status && job.narration_status !== 'pending' ? job.narration_status : parts.voiceover?.status },
+    { key: 'visuals', label: 'Visuals', status: parts.visuals?.status },
+    { key: 'subtitles', label: 'Captions', status: job?.has_subtitles ? 'ready' : parts.subtitles?.status },
+    { key: 'thumbnail', label: 'Thumb', status: job?.has_thumbnail ? 'ready' : parts.thumbnail?.status },
+    { key: 'video', label: 'Video', status: job?.video_status && job.video_status !== 'pending' ? job.video_status : (job?.has_rendered_video ? 'ready' : parts.video?.status) },
+  ].filter((e) => e.status && e.status !== 'pending');
+
+  if (entries.length === 0) return null;
+  return (
+    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 4 }}>
+      {entries.map((e) => {
+        const isOk = e.status === 'ready';
+        const isFail = e.status === 'failed';
+        const isOffline = e.status === 'offline_fallback';
+        const color = isOk ? '#22c55e' : isFail ? '#ef4444' : isOffline ? '#f59e0b' : 'var(--muted, #94a3b8)';
+        const border = isOk ? 'rgba(34,197,94,0.35)' : isFail ? 'rgba(239,68,68,0.45)' : isOffline ? 'rgba(245,158,11,0.4)' : 'rgba(148,163,184,0.25)';
+        const icon = isOk ? '✓' : isFail ? '✗' : isOffline ? '⚡' : '·';
+        return (
+          <span
+            key={e.key}
+            title={`${e.label}: ${e.status}${parts[e.key]?.error ? ` — ${parts[e.key].error}` : ''}`}
+            style={{
+              fontSize: 10,
+              padding: '1px 6px',
+              borderRadius: 999,
+              border: `1px solid ${border}`,
+              color,
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {icon} {e.label}
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
 export default function AutomationDashboard({ showToast, setError, onNavigate }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [busyAction, setBusyAction] = useState('');
-  const [queueTab, setQueueTab] = useState('waiting_for_internet');
+  const [queueTab, setQueueTab] = useState('all');
+  const [expandedLogJobId, setExpandedLogJobId] = useState(null);
   const [editingChannel, setEditingChannel] = useState(null);
   const [scheduleDraft, setScheduleDraft] = useState({
     timezone: 'Asia/Kolkata',
@@ -134,6 +181,16 @@ export default function AutomationDashboard({ showToast, setError, onNavigate })
     if (queueTab === 'production') {
       return jobs.filter((j) => ['pending', 'generating', 'rendering', 'running', 'draft'].includes(j.status));
     }
+    if (queueTab === 'partial') {
+      return jobs.filter(
+        (j) =>
+          j.narration_status === 'failed' ||
+          j.video_status === 'failed' ||
+          j.narration_status === 'offline_fallback' ||
+          j.build_parts?.voiceover?.status === 'failed' ||
+          j.build_parts?.video?.status === 'failed',
+      );
+    }
     if (queueTab === 'scheduled') {
       return jobs.filter((j) => ['scheduled', 'uploading'].includes(j.status));
     }
@@ -145,6 +202,7 @@ export default function AutomationDashboard({ showToast, setError, onNavigate })
 
   const summary = data?.summary || {};
   const conn = data?.connectivity || {};
+  const freeBackend = data?.free_backend_status || {};
   const automationState = data?.automation_state || 'running';
 
   return (
@@ -314,6 +372,22 @@ export default function AutomationDashboard({ showToast, setError, onNavigate })
             </small>
             <small className="muted">Simulation Mode: {data?.simulation_mode ? 'ON (no live posts)' : 'OFF'}</small>
           </div>
+
+          <div className="checklist-item" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 6 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <Mic size={16} />
+              <strong>Free Backend &amp; Offline Voice</strong>
+            </div>
+            <small className={`status-text ${freeBackend.ffmpeg_available ? 'ok' : 'warn'}`}>
+              FFmpeg: {freeBackend.ffmpeg_available ? `Ready (${freeBackend.recommended_encoder || 'libx264'})` : 'Missing'}
+            </small>
+            <small className={`status-text ${freeBackend.local_tts_available ? 'ok' : 'info'}`}>
+              Offline TTS: {freeBackend.local_tts_available ? `Ready (${freeBackend.local_tts_engine})` : 'Not detected'}
+            </small>
+            <small className="muted">
+              Voice Provider: <strong>{freeBackend.tts_provider || 'none'}</strong>
+            </small>
+          </div>
         </div>
       </section>
 
@@ -323,8 +397,9 @@ export default function AutomationDashboard({ showToast, setError, onNavigate })
           { label: 'Connected Channels', value: `${summary.connected_channels ?? 0} / ${summary.total_channels ?? 0}` },
           { label: 'AI Generating', value: summary.ai_generation_active ?? 0 },
           { label: 'Rendering Queue', value: summary.rendering_queue ?? 0 },
-          { label: 'Scheduled Videos', value: summary.scheduled_videos ?? 0 },
+          { label: 'Retry Backoff', value: summary.pending_backoff ?? 0 },
           { label: 'Offline Queue', value: summary.offline_publish_queue ?? 0 },
+          { label: 'Partial Failures', value: (summary.voiceover_failed ?? 0) + (summary.video_failed ?? 0) },
           { label: 'Published', value: summary.published_videos ?? 0 },
           { label: 'Needs Review', value: summary.needs_review_jobs ?? 0 },
           { label: 'Failed Jobs', value: summary.failed_jobs ?? 0 },
@@ -514,25 +589,73 @@ export default function AutomationDashboard({ showToast, setError, onNavigate })
       {/* Persistent Job Queue */}
       <section className="card">
         <div className="card-head" style={{ flexWrap: 'wrap', gap: 10 }}>
-          <h2>Persistent Job Queue</h2>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-            {[
-              { key: 'waiting_for_internet', label: `Offline Queue (${summary.offline_publish_queue ?? 0})` },
-              { key: 'production', label: `AI / Render (${(summary.ai_generation_active ?? 0) + (summary.rendering_queue ?? 0)})` },
-              { key: 'scheduled', label: `Scheduled (${(summary.scheduled_videos ?? 0) + (summary.uploading ?? 0)})` },
-              { key: 'attention', label: `Needs Review / Failed (${(summary.needs_review_jobs ?? 0) + (summary.failed_jobs ?? 0)})` },
-              { key: 'published', label: `Published (${summary.published_videos ?? 0})` },
-              { key: 'all', label: 'All' },
-            ].map((tab) => (
-              <button
-                key={tab.key}
-                className={`subtab ${queueTab === tab.key ? 'active' : ''}`}
-                onClick={() => setQueueTab(tab.key)}
-              >
-                {tab.label}
-              </button>
-            ))}
+          <div>
+            <h2>Persistent Offline &amp; Partial-Retry Queue</h2>
+            <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
+              Retry only the failed part (voiceover or video build) without wasting quota or losing built parts.
+            </p>
           </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            <button
+              className="button secondary sm"
+              disabled={busyAction === 'retry_all_failed'}
+              onClick={() =>
+                runAction(
+                  'retry_all_failed',
+                  () => api('/automation/jobs/retry-failed', { method: 'POST', body: JSON.stringify({ include_needs_review: false }) }),
+                  'Queued all failed jobs for retry.',
+                )
+              }
+            >
+              <RotateCcw size={13} /> Retry All Failed
+            </button>
+            <button
+              className="button secondary sm"
+              disabled={busyAction === 'resume_offline'}
+              onClick={() =>
+                runAction(
+                  'resume_offline',
+                  () => api('/automation/jobs/retry-offline', { method: 'POST', body: JSON.stringify({ force: false }) }),
+                  'Checked connectivity and resumed ready offline jobs.',
+                )
+              }
+            >
+              <Wifi size={13} /> Resume Offline Queue
+            </button>
+            <button
+              className="button secondary sm"
+              disabled={busyAction === 'clear_canceled'}
+              onClick={() =>
+                runAction(
+                  'clear_canceled',
+                  () => api('/automation/jobs/clear-finished', { method: 'POST', body: JSON.stringify({ include_ready: false }) }),
+                  'Cleared canceled jobs.',
+                )
+              }
+            >
+              <Trash2 size={13} /> Clear Canceled
+            </button>
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 12 }}>
+          {[
+            { key: 'all', label: 'All' },
+            { key: 'waiting_for_internet', label: `Offline Queue (${summary.offline_publish_queue ?? 0})` },
+            { key: 'partial', label: `Part Failures (${(summary.voiceover_failed ?? 0) + (summary.video_failed ?? 0)})` },
+            { key: 'production', label: `AI / Render (${(summary.ai_generation_active ?? 0) + (summary.rendering_queue ?? 0)})` },
+            { key: 'scheduled', label: `Scheduled (${(summary.scheduled_videos ?? 0) + (summary.uploading ?? 0)})` },
+            { key: 'attention', label: `Needs Review / Failed (${(summary.needs_review_jobs ?? 0) + (summary.failed_jobs ?? 0)})` },
+            { key: 'published', label: `Published (${summary.published_videos ?? 0})` },
+          ].map((tab) => (
+            <button
+              key={tab.key}
+              className={`subtab ${queueTab === tab.key ? 'active' : ''}`}
+              onClick={() => setQueueTab(tab.key)}
+            >
+              {tab.label}
+            </button>
+          ))}
         </div>
 
         {filteredJobs.length === 0 ? (
@@ -547,84 +670,214 @@ export default function AutomationDashboard({ showToast, setError, onNavigate })
                   <th style={{ padding: '8px 10px' }}>Status</th>
                   <th style={{ padding: '8px 10px' }}>Scheduled</th>
                   <th style={{ padding: '8px 10px' }}>Attempts</th>
-                  <th style={{ padding: '8px 10px' }}>Details</th>
+                  <th style={{ padding: '8px 10px' }}>Details &amp; Parts</th>
                   <th style={{ padding: '8px 10px', textAlign: 'right' }}>Actions</th>
                 </tr>
               </thead>
               <tbody>
                 {filteredJobs.map((job) => {
                   const badge = STATUS_BADGE_MAP[job.status] || { cls: 'info', label: job.status };
-                  const canRetry = ['failed', 'needs_review', 'waiting_for_internet', 'canceled'].includes(job.status);
+                  const canRetry = ['failed', 'needs_review', 'waiting_for_internet', 'canceled', 'pending'].includes(job.status);
+                  const canCancel = ['pending', 'running', 'generating', 'rendering', 'uploading', 'scheduled', 'waiting_for_internet'].includes(job.status);
+                  const isAwaitingWorker = job.stage === 'awaiting_local_worker';
+                  const hasContent = Boolean(job.content_id);
+                  const voiceFailed = job.narration_status === 'failed' || job.narration_status === 'offline_fallback' || job.build_parts?.voiceover?.status === 'failed';
+                  const videoFailed = job.video_status === 'failed' || job.build_parts?.video?.status === 'failed' || (job.status === 'failed' && ['render', 'retry_video'].includes(job.job_type));
                   const postUrl = job.external_post_url || job.platform_url;
+                  const hasLogs = Array.isArray(job.logs) && job.logs.length > 0;
                   return (
-                    <tr key={job.id} style={{ borderBottom: '1px solid var(--line, rgba(255,255,255,0.06))' }}>
-                      <td style={{ padding: '10px' }}>
-                        <strong>#{job.id}</strong> · {job.job_type}
-                        <div className="muted" style={{ fontSize: 11 }}>
-                          {job.content_title || `Content #${job.content_id || '—'}`}
-                        </div>
-                      </td>
-                      <td style={{ padding: '10px' }}>
-                        {job.channel_name || `Ch #${job.channel_id}`}
-                        <div className="muted" style={{ fontSize: 11, textTransform: 'capitalize' }}>
-                          {job.platform || '—'}
-                        </div>
-                      </td>
-                      <td style={{ padding: '10px' }}>
-                        <span className={`status-text ${badge.cls}`}>{badge.label}</span>
-                        {job.is_permanent_error ? (
+                    <React.Fragment key={job.id}>
+                      <tr style={{ borderBottom: '1px solid var(--line, rgba(255,255,255,0.06))' }}>
+                        <td style={{ padding: '10px' }}>
+                          <strong>#{job.id}</strong> · {job.job_type}
                           <div className="muted" style={{ fontSize: 11 }}>
-                            <XCircle size={11} /> Permanent
+                            {job.content_title || `Content #${job.content_id || '—'}`}
                           </div>
-                        ) : null}
-                      </td>
-                      <td style={{ padding: '10px' }}>
-                        {fmtTime(job.original_scheduled_at || job.scheduled_at)}
-                        {job.network_blocked_at && (
-                          <div className="muted" style={{ fontSize: 11 }}>
-                            Offline since {fmtTime(job.network_blocked_at)}
+                        </td>
+                        <td style={{ padding: '10px' }}>
+                          {job.channel_name || `Ch #${job.channel_id}`}
+                          <div className="muted" style={{ fontSize: 11, textTransform: 'capitalize' }}>
+                            {job.platform || '—'}
                           </div>
-                        )}
-                      </td>
-                      <td style={{ padding: '10px' }}>
-                        {job.attempts}/{job.max_attempts}
-                      </td>
-                      <td style={{ padding: '10px', maxWidth: 320 }}>
-                        <div style={{ fontSize: 12 }}>{job.status_reason || job.error || job.stage || '—'}</div>
-                        {postUrl && (
-                          <a href={postUrl} target="_blank" rel="noreferrer" style={{ fontSize: 11 }}>
-                            Open Post
-                          </a>
-                        )}
-                      </td>
-                      <td style={{ padding: '10px', textAlign: 'right', whiteSpace: 'nowrap' }}>
-                        <div style={{ display: 'inline-flex', gap: 6 }}>
-                          {canRetry && (
-                            <button
-                              className="button secondary sm"
-                              disabled={busyAction === `retry_${job.id}`}
-                              onClick={() =>
-                                runAction(
-                                  `retry_${job.id}`,
-                                  () => api(`/automation/jobs/${job.id}/retry`, { method: 'POST' }),
-                                  `Job #${job.id} requeued safely.`,
-                                )
-                              }
-                            >
-                              Retry
-                            </button>
+                        </td>
+                        <td style={{ padding: '10px' }}>
+                          <span className={`status-text ${badge.cls}`}>{badge.label}</span>
+                          {job.is_permanent_error ? (
+                            <div className="muted" style={{ fontSize: 11 }}>
+                              <XCircle size={11} /> Permanent
+                            </div>
+                          ) : null}
+                          {job.next_retry_at && job.status === 'pending' && (
+                            <div className="muted" style={{ fontSize: 10 }}>
+                              Retry: {fmtTime(job.next_retry_at)}
+                            </div>
                           )}
-                          {onNavigate && (
-                            <button
-                              className="button secondary sm"
-                              onClick={() => onNavigate('Video Studio & Upload')}
-                            >
-                              Review
-                            </button>
+                        </td>
+                        <td style={{ padding: '10px' }}>
+                          {fmtTime(job.original_scheduled_at || job.scheduled_at)}
+                          {job.network_blocked_at && (
+                            <div className="muted" style={{ fontSize: 11 }}>
+                              Offline since {fmtTime(job.network_blocked_at)}
+                            </div>
                           )}
-                        </div>
-                      </td>
-                    </tr>
+                        </td>
+                        <td style={{ padding: '10px' }}>
+                          {job.attempts}/{job.max_attempts}
+                        </td>
+                        <td style={{ padding: '10px', maxWidth: 340 }}>
+                          <div style={{ fontSize: 12 }}>{job.status_reason || job.error || job.stage || '—'}</div>
+                          {job.narration_status === 'failed' && job.narration_error && (
+                            <div style={{ fontSize: 11, color: '#f87171', marginTop: 2 }}>
+                              Voice: {job.narration_error.slice(0, 120)}
+                            </div>
+                          )}
+                          <BuildPartBadges job={job} />
+                          <div style={{ display: 'flex', gap: 10, marginTop: 4 }}>
+                            {postUrl && (
+                              <a href={postUrl} target="_blank" rel="noreferrer" style={{ fontSize: 11 }}>
+                                Open Post
+                              </a>
+                            )}
+                            {hasLogs && (
+                              <button
+                                type="button"
+                                onClick={() => setExpandedLogJobId((prev) => (prev === job.id ? null : job.id))}
+                                style={{ background: 'none', border: 'none', color: '#60a5fa', cursor: 'pointer', fontSize: 11, padding: 0 }}
+                              >
+                                {expandedLogJobId === job.id ? 'Hide Logs' : `Logs (${job.logs.length})`}
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                        <td style={{ padding: '10px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                          <div style={{ display: 'inline-flex', gap: 5, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                            {hasContent && voiceFailed && (
+                              <button
+                                className="button secondary sm"
+                                title="Retry voiceover only (attaches audio to existing video without re-rendering scenes)"
+                                disabled={busyAction === `rvo_${job.content_id}`}
+                                onClick={() =>
+                                  runAction(
+                                    `rvo_${job.content_id}`,
+                                    () =>
+                                      api(`/content/${job.content_id}/retry-part`, {
+                                        method: 'POST',
+                                        body: JSON.stringify({ part: 'voiceover', allow_offline_tts: true }),
+                                      }),
+                                    `Queued voiceover retry for content #${job.content_id}.`,
+                                  )
+                                }
+                              >
+                                <Mic size={12} /> Voice
+                              </button>
+                            )}
+                            {hasContent && videoFailed && (
+                              <button
+                                className="button secondary sm"
+                                title="Retry video build (reuses saved voiceover WAV)"
+                                disabled={busyAction === `rv_${job.content_id}`}
+                                onClick={() =>
+                                  runAction(
+                                    `rv_${job.content_id}`,
+                                    () =>
+                                      api(`/content/${job.content_id}/retry-part`, {
+                                        method: 'POST',
+                                        body: JSON.stringify({ part: 'video', reuse_narration: true }),
+                                      }),
+                                    `Queued video build retry for content #${job.content_id}.`,
+                                  )
+                                }
+                              >
+                                <Film size={12} /> Video
+                              </button>
+                            )}
+                            {isAwaitingWorker && (
+                              <button
+                                className="button secondary sm"
+                                title="Switch from offline local worker to server backend"
+                                disabled={busyAction === `fs_${job.id}`}
+                                onClick={() =>
+                                  runAction(
+                                    `fs_${job.id}`,
+                                    () => api(`/automation/jobs/${job.id}/force-server`, { method: 'POST' }),
+                                    `Job #${job.id} switched to server backend.`,
+                                  )
+                                }
+                              >
+                                Run Here
+                              </button>
+                            )}
+                            {canRetry && (
+                              <button
+                                className="button secondary sm"
+                                disabled={busyAction === `retry_${job.id}`}
+                                onClick={() =>
+                                  runAction(
+                                    `retry_${job.id}`,
+                                    () => api(`/automation/jobs/${job.id}/retry`, { method: 'POST' }),
+                                    `Job #${job.id} requeued safely (attempts reset).`,
+                                  )
+                                }
+                              >
+                                {job.status === 'pending' ? 'Retry Now' : 'Retry'}
+                              </button>
+                            )}
+                            {['pending', 'waiting_for_internet'].includes(job.status) && (
+                              <button
+                                className="button secondary sm"
+                                title="Move job to front of queue"
+                                disabled={busyAction === `prio_${job.id}`}
+                                onClick={() =>
+                                  runAction(
+                                    `prio_${job.id}`,
+                                    () =>
+                                      api(`/automation/jobs/${job.id}/priority`, {
+                                        method: 'POST',
+                                        body: JSON.stringify({ priority: 10 }),
+                                      }),
+                                    `Job #${job.id} prioritized.`,
+                                  )
+                                }
+                              >
+                                <ArrowUp size={12} />
+                              </button>
+                            )}
+                            {canCancel && (
+                              <button
+                                className="button danger sm"
+                                disabled={busyAction === `cancel_${job.id}`}
+                                onClick={() =>
+                                  runAction(
+                                    `cancel_${job.id}`,
+                                    () => api(`/jobs/${job.id}/cancel`, { method: 'POST' }),
+                                    `Job #${job.id} canceled.`,
+                                  )
+                                }
+                              >
+                                Cancel
+                              </button>
+                            )}
+                            {onNavigate && (
+                              <button
+                                className="button secondary sm"
+                                onClick={() => onNavigate('Video Studio & Upload')}
+                              >
+                                Review
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                      {expandedLogJobId === job.id && hasLogs && (
+                        <tr style={{ background: 'rgba(15, 23, 42, 0.45)' }}>
+                          <td colSpan={7} style={{ padding: '8px 14px' }}>
+                            <pre style={{ margin: 0, fontSize: 11, whiteSpace: 'pre-wrap', maxHeight: 160, overflowY: 'auto', opacity: 0.9 }}>
+                              {job.logs.join('\n')}
+                            </pre>
+                          </td>
+                        </tr>
+                      )}
+                    </React.Fragment>
                   );
                 })}
               </tbody>

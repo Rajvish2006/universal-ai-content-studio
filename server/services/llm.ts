@@ -1524,23 +1524,40 @@ export async function generateDraftWithProviderFallback(params: {
   const effectiveOllamaUrl = (params.ollamaUrl || config.ollamaUrl || '').trim();
   const effectiveOllamaModel = (params.ollamaModel || config.ollamaModel || 'llama3.2').trim();
 
-  if (resolvedPrimary === 'ollama' && !config.enableLegacyOllama) {
-    throw new ProviderError(
-      'Local Ollama runtime is disabled in this environment. Switch routing mode to Gemini Cloud Only or Intelligent.',
-      503,
-      'LEGACY_OLLAMA_DISABLED',
-      false,
-    );
+  // In free-tier mode, sanitize stale paid/deprecated model overrides to the safe free-tier default
+  // rather than permanently failing automation jobs.
+  let safeModelOverride = params.modelOverride;
+  if (resolvedPrimary === 'gemini' && safeModelOverride) {
+    const cleanOverride = safeModelOverride.trim().replace(/^models\//, '');
+    if (isDeprecatedGeminiModel(cleanOverride) || (freeTierOnly && isPaidOnlyGeminiModel(cleanOverride))) {
+      safeModelOverride = effectiveGeminiModel;
+    }
   }
 
-  const primary = createLlmProvider(resolvedPrimary, {
+  if (resolvedPrimary === 'ollama' && !config.enableLegacyOllama) {
+    if (effectiveRoutingMode === 'ollama_only') {
+      throw new ProviderError(
+        'Local Ollama runtime is disabled in this environment. Switch routing mode to Gemini Cloud Only or Intelligent.',
+        503,
+        'LEGACY_OLLAMA_DISABLED',
+        false,
+      );
+    }
+  }
+
+  const actualPrimary: 'gemini' | 'ollama' =
+    resolvedPrimary === 'ollama' && !config.enableLegacyOllama && config.geminiApiKey
+      ? 'gemini'
+      : resolvedPrimary;
+
+  const primary = createLlmProvider(actualPrimary, {
     geminiModel: effectiveGeminiModel,
     ollamaUrl: effectiveOllamaUrl,
     ollamaModel: effectiveOllamaModel,
   });
 
   try {
-    return await primary.generateDraft(params.input, params.modelOverride, { freeTierOnly });
+    return await primary.generateDraft(params.input, actualPrimary === 'gemini' ? safeModelOverride : params.modelOverride, { freeTierOnly });
   } catch (primaryErr) {
     const classified = primaryErr instanceof ProviderError ? primaryErr : null;
     if (
@@ -1556,7 +1573,7 @@ export async function generateDraftWithProviderFallback(params: {
       throw primaryErr;
     }
 
-    const alternateProvider: 'gemini' | 'ollama' = resolvedPrimary === 'gemini' ? 'ollama' : 'gemini';
+    const alternateProvider: 'gemini' | 'ollama' = actualPrimary === 'gemini' ? 'ollama' : 'gemini';
     const canTryOllama =
       alternateProvider === 'ollama' &&
       config.enableLegacyOllama &&
@@ -1580,7 +1597,7 @@ export async function generateDraftWithProviderFallback(params: {
       const result = await backup.generateDraft(params.input, undefined, { freeTierOnly });
       return {
         ...result,
-        fallback_from: `${resolvedPrimary}:${params.modelOverride || (resolvedPrimary === 'gemini' ? effectiveGeminiModel : effectiveOllamaModel)}`,
+        fallback_from: `${actualPrimary}:${safeModelOverride || (actualPrimary === 'gemini' ? effectiveGeminiModel : effectiveOllamaModel)}`,
       };
     } catch {
       throw primaryErr;

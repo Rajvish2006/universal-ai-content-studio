@@ -1,3 +1,4 @@
+.antigravity/
 .env
 .env.*
 !.env.example

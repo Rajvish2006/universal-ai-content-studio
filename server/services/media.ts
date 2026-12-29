@@ -259,6 +259,212 @@ export function getOwnerExportPath(ownerUid: string, channelId: number, contentI
   return resolveSafePath(EXPORTS_DIR, path.join(dir, `content-${contentId}.mp4`));
 }
 
+export function getOwnerNarrationPath(ownerUid: string, channelId: number, contentId: number): string {
+  const exportPath = getOwnerExportPath(ownerUid, channelId, contentId);
+  return exportPath.replace(/\.mp4$/, '.narration.wav');
+}
+
+export type BuildPartStatus = 'pending' | 'running' | 'ready' | 'failed' | 'skipped' | 'offline_fallback';
+
+export interface BuildPartState {
+  status: BuildPartStatus;
+  error?: string | null;
+  provider?: string;
+  updated_at: string;
+}
+
+export interface BuildPartsMap {
+  script?: BuildPartState;
+  voiceover?: BuildPartState;
+  visuals?: BuildPartState;
+  subtitles?: BuildPartState;
+  thumbnail?: BuildPartState;
+  video?: BuildPartState;
+  publish?: BuildPartState;
+}
+
+export function parseBuildPartsJson(raw: unknown): BuildPartsMap {
+  if (!raw || typeof raw !== 'string') return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as BuildPartsMap) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function mergeBuildParts(
+  existingRaw: unknown,
+  patch: Partial<BuildPartsMap>,
+): BuildPartsMap {
+  const base = parseBuildPartsJson(existingRaw);
+  return { ...base, ...patch };
+}
+
+let cachedLocalTtsInfo: { available: boolean; engine: 'windows_sapi' | 'espeak_ng' | 'espeak' | 'macos_say' | 'none'; checkedAt: number } | null = null;
+
+export async function detectLocalOfflineTts(): Promise<{
+  available: boolean;
+  engine: 'windows_sapi' | 'espeak_ng' | 'espeak' | 'macos_say' | 'none';
+}> {
+  if (cachedLocalTtsInfo && Date.now() - cachedLocalTtsInfo.checkedAt < 60_000) {
+    return { available: cachedLocalTtsInfo.available, engine: cachedLocalTtsInfo.engine };
+  }
+  const probe = async (bin: string, args: string[]) => {
+    try {
+      await execFileAsync(bin, args, { timeout: 4000 });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  let engine: 'windows_sapi' | 'espeak_ng' | 'espeak' | 'macos_say' | 'none' = 'none';
+  if (process.platform === 'win32') {
+    const ok = await probe('powershell.exe', [
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      'Add-Type -AssemblyName System.Speech; [void](New-Object System.Speech.Synthesis.SpeechSynthesizer)',
+    ]);
+    if (ok) engine = 'windows_sapi';
+  } else if (process.platform === 'darwin') {
+    if (await probe('which', ['say'])) engine = 'macos_say';
+  } else {
+    if (await probe('espeak-ng', ['--version'])) engine = 'espeak_ng';
+    else if (await probe('espeak', ['--version'])) engine = 'espeak';
+  }
+  cachedLocalTtsInfo = { available: engine !== 'none', engine, checkedAt: Date.now() };
+  return { available: engine !== 'none', engine };
+}
+
+/**
+ * Generates free offline narration audio using OS-native speech synthesis (Windows SAPI, espeak-ng/espeak, macOS say).
+ * Zero API key and zero internet required.
+ */
+export async function generateLocalOfflineNarration(
+  text: string,
+  outWavPath: string,
+): Promise<{ engine: 'windows_sapi' | 'espeak_ng' | 'espeak' | 'macos_say' }> {
+  const cleanText = String(text || '')
+    .replace(/\r?\n+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 12000);
+  if (!cleanText) {
+    throw new Error('Cannot synthesize offline narration from empty script text.');
+  }
+  const local = await detectLocalOfflineTts();
+  if (!local.available || local.engine === 'none') {
+    throw new Error('No free offline TTS engine detected (install espeak-ng on Linux or run on Windows with System.Speech).');
+  }
+
+  fs.mkdirSync(path.dirname(outWavPath), { recursive: true });
+  const tmpTxtPath = `${outWavPath}.tts-input.txt`;
+  fs.writeFileSync(tmpTxtPath, cleanText, 'utf8');
+
+  try {
+    if (local.engine === 'windows_sapi') {
+      const escapedTxt = tmpTxtPath.replace(/'/g, "''");
+      const escapedWav = outWavPath.replace(/'/g, "''");
+      const psScript = [
+        'Add-Type -AssemblyName System.Speech;',
+        '$s = New-Object System.Speech.Synthesis.SpeechSynthesizer;',
+        '$s.Rate = 0;',
+        `$text = [System.IO.File]::ReadAllText('${escapedTxt}', [System.Text.Encoding]::UTF8);`,
+        `$s.SetOutputToWaveFile('${escapedWav}');`,
+        '$s.Speak($text);',
+        '$s.Dispose();',
+      ].join(' ');
+      await execFileAsync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', psScript],
+        { timeout: 120_000 },
+      );
+    } else if (local.engine === 'macos_say') {
+      const tmpAiff = `${outWavPath}.aiff`;
+      try {
+        await execFileAsync('say', ['-f', tmpTxtPath, '-o', tmpAiff], { timeout: 120_000 });
+        const { bin: ffmpegBin } = resolveFfmpegBinary();
+        await execFileAsync(ffmpegBin, ['-y', '-hide_banner', '-loglevel', 'error', '-i', tmpAiff, '-ar', '24000', '-ac', '1', outWavPath], { timeout: 30_000 });
+      } finally {
+        fs.rmSync(tmpAiff, { force: true });
+      }
+    } else {
+      const bin = local.engine === 'espeak_ng' ? 'espeak-ng' : 'espeak';
+      await execFileAsync(bin, ['-f', tmpTxtPath, '-w', outWavPath, '-s', '165'], { timeout: 120_000 });
+    }
+
+    if (!fs.existsSync(outWavPath) || fs.statSync(outWavPath).size < 200) {
+      throw new Error(`Offline TTS engine (${local.engine}) did not produce a valid audio file.`);
+    }
+    return { engine: local.engine };
+  } finally {
+    fs.rmSync(tmpTxtPath, { force: true });
+  }
+}
+
+/**
+ * Losslessly replaces/attaches the audio track on an existing rendered MP4 without re-rendering video frames.
+ * Used for fast "Retry Voiceover" when video visuals already succeeded.
+ */
+export async function remuxNarrationIntoVideo(params: {
+  videoPath: string;
+  narrationPath: string;
+  ttsEffect?: string;
+}): Promise<{ outputPath: string; durationSeconds: number | null }> {
+  if (!fs.existsSync(params.videoPath)) {
+    throw new Error('Existing rendered MP4 file not found on disk.');
+  }
+  if (!fs.existsSync(params.narrationPath)) {
+    throw new Error('Voiceover audio file not found on disk.');
+  }
+  const { bin: ffmpegBin } = resolveFfmpegBinary();
+  const tmpOut = `${params.videoPath}.remux.tmp.mp4`;
+  const audioDur = await probeMediaDuration(params.narrationPath);
+  const videoDur = await probeMediaDuration(params.videoPath);
+  const targetDur = videoDur && audioDur ? Math.max(videoDur, Math.min(videoDur + 0.25, audioDur + 0.25)) : videoDur || audioDur;
+
+  const args = [
+    '-y',
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-i',
+    params.videoPath,
+    '-i',
+    params.narrationPath,
+    '-map',
+    '0:v:0',
+    '-map',
+    '1:a:0',
+    '-c:v',
+    'copy',
+    '-af',
+    `${buildVoiceoverAudioFilter(params.ttsEffect)},apad`,
+    '-c:a',
+    'aac',
+    '-ar',
+    '48000',
+    '-b:a',
+    '128k',
+    ...(targetDur ? ['-t', String(Math.round(targetDur * 100) / 100)] : ['-shortest']),
+    '-movflags',
+    '+faststart',
+    tmpOut,
+  ];
+  try {
+    await execFileAsync(ffmpegBin, args, { timeout: 120_000 });
+    if (!fs.existsSync(tmpOut) || fs.statSync(tmpOut).size < 1000) {
+      throw new Error('FFmpeg audio remux produced an empty MP4 file.');
+    }
+    fs.renameSync(tmpOut, params.videoPath);
+    return { outputPath: params.videoPath, durationSeconds: targetDur ?? null };
+  } catch (err) {
+    fs.rmSync(tmpOut, { force: true });
+    throw err;
+  }
+}
+
 // Track active child processes so users can safely cancel an in-flight render
 const activeRenderProcesses = new Map<number, { kill: () => void }>();
 
@@ -452,8 +658,13 @@ export async function generateOptionalNarration(
   text: string,
   outAudioPath: string,
   providerOverride?: string,
-  options?: { voiceName?: string; styleTone?: string },
-): Promise<void> {
+  options?: {
+    voiceName?: string;
+    styleTone?: string;
+    allowOfflineFallback?: boolean;
+    maxRetries?: number;
+  },
+): Promise<{ providerUsed: string; offlineFallback: boolean }> {
   const provider = (providerOverride || config.ttsProvider || 'none').toLowerCase();
   if (provider === 'none') {
     throw new Error('Narration provider is disabled (TTS_PROVIDER=none).');
@@ -462,10 +673,30 @@ export async function generateOptionalNarration(
   if (!cleanText) {
     throw new Error('Cannot synthesize narration from empty script text.');
   }
+
+  if (provider === 'local') {
+    const res = await generateLocalOfflineNarration(cleanText, outAudioPath);
+    return { providerUsed: res.engine, offlineFallback: false };
+  }
+
+  const tryOfflineFallback = async (cloudErr: unknown): Promise<{ providerUsed: string; offlineFallback: boolean }> => {
+    if (options?.allowOfflineFallback === false) {
+      throw cloudErr;
+    }
+    const local = await detectLocalOfflineTts();
+    if (!local.available) {
+      throw cloudErr;
+    }
+    const res = await generateLocalOfflineNarration(cleanText, outAudioPath);
+    return { providerUsed: res.engine, offlineFallback: true };
+  };
+
   if (provider === 'gemini') {
     const ttsAi = createTtsClient();
     if (!ttsAi) {
-      throw new Error('Gemini TTS selected, but GEMINI_API_KEY is not configured in server Secrets.');
+      return tryOfflineFallback(
+        new Error('Gemini TTS selected, but GEMINI_API_KEY is not configured in server Secrets.'),
+      );
     }
     const ttsModels = buildGeminiTtsModelChain();
     const chosenVoice = VALID_GEMINI_TTS_VOICES.includes(
@@ -476,123 +707,161 @@ export async function generateOptionalNarration(
 
     const chunks = splitNarrationTextIntoChunks(cleanText, 1900);
     const pcmParts: Buffer[] = [];
+    const reqId = createGeminiRequestId('tts');
 
-    for (const chunkText of chunks) {
-      const modelErrors: string[] = [];
-      let sawRateLimit = false;
-      let sawInvalidKey = false;
-      let chunkRaw: Buffer | null = null;
-      for (const ttsModel of ttsModels) {
-        const supportsSpeechMetadata = ttsModel.includes('gemini-3.8');
-        const invokeGeminiTts = (withStyleMetadata: boolean) => {
-          const textPart: Record<string, unknown> = { text: chunkText };
-          if (withStyleMetadata && options?.styleTone && options.styleTone.trim()) {
-            textPart.speechMetadata = { style: options.styleTone.trim().slice(0, 80) };
-          }
-          return ttsAi.models.generateContent({
-            model: ttsModel,
-            contents: [
-              {
-                role: 'user',
-                parts: [textPart],
-              },
-            ],
-            config: {
-              responseModalities: ['AUDIO'],
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: { voiceName: chosenVoice },
+    try {
+      for (const chunkText of chunks) {
+        const modelErrors: string[] = [];
+        let sawRateLimit = false;
+        let sawInvalidKey = false;
+        let sawNetworkError = false;
+        let chunkRaw: Buffer | null = null;
+        for (const ttsModel of ttsModels) {
+          const supportsSpeechMetadata = ttsModel.includes('gemini-3.8');
+          const invokeGeminiTts = (withStyleMetadata: boolean) => {
+            const textPart: Record<string, unknown> = { text: chunkText };
+            if (withStyleMetadata && options?.styleTone && options.styleTone.trim()) {
+              textPart.speechMetadata = { style: options.styleTone.trim().slice(0, 80) };
+            }
+            return ttsAi.models.generateContent({
+              model: ttsModel,
+              contents: [
+                {
+                  role: 'user',
+                  parts: [textPart],
+                },
+              ],
+              config: {
+                responseModalities: ['AUDIO'],
+                speechConfig: {
+                  voiceConfig: {
+                    prebuiltVoiceConfig: { voiceName: chosenVoice },
+                  },
                 },
               },
-            },
-          });
-        };
+            });
+          };
 
-        const hasStyle = supportsSpeechMetadata && Boolean(options?.styleTone && options.styleTone.trim());
-        try {
-          let response;
+          const hasStyle = supportsSpeechMetadata && Boolean(options?.styleTone && options.styleTone.trim());
           try {
-            response = await invokeGeminiTts(hasStyle);
-          } catch (firstErr) {
-            if (hasStyle) {
-              response = await invokeGeminiTts(false);
-            } else {
-              throw firstErr;
+            const { result: response, latencyMs } = await withGeminiRetry(
+              'tts_generate',
+              async () => {
+                try {
+                  return await invokeGeminiTts(hasStyle);
+                } catch (firstErr) {
+                  if (hasStyle && !/401|403|429|RESOURCE_EXHAUSTED|ENOTFOUND|ECONNREFUSED/i.test(String(firstErr))) {
+                    return await invokeGeminiTts(false);
+                  }
+                  throw firstErr;
+                }
+              },
+              {
+                model: ttsModel,
+                maxRetries: options?.maxRetries ?? 1,
+                timeoutMs: Math.min(90_000, Math.max(25_000, config.geminiTimeoutMs)),
+                baseDelayMs: 600,
+              },
+            );
+            const audioPart = response.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+            const base64Audio = audioPart?.inlineData?.data;
+            if (!base64Audio) {
+              throw new Error(`Gemini TTS model "${ttsModel}" did not return audio data.`);
             }
+            const rawBuf = Buffer.from(base64Audio, 'base64');
+            if (rawBuf.length < 100) {
+              throw new Error(`Gemini TTS model "${ttsModel}" returned truncated audio.`);
+            }
+            recordGeminiUsage({
+              model: ttsModel,
+              operation: 'tts_generate',
+              requestId: reqId,
+              countedRequest: true,
+              latencyMs,
+              status: 'ok',
+            });
+            chunkRaw = rawBuf;
+            break;
+          } catch (err) {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            if (/429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(errMsg)) sawRateLimit = true;
+            if (/401|403|API_KEY_INVALID|invalid api key/i.test(errMsg)) sawInvalidKey = true;
+            if (/enotfound|econnrefused|econnreset|etimedout|fetch failed|network|offline|timeout/i.test(errMsg)) {
+              sawNetworkError = true;
+            }
+            modelErrors.push(`${ttsModel}: ${errMsg.slice(0, 140)}`);
+            if (sawInvalidKey) break;
           }
-          const audioPart = response.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
-          const base64Audio = audioPart?.inlineData?.data;
-          if (!base64Audio) {
-            throw new Error(`Gemini TTS model "${ttsModel}" did not return audio data.`);
-          }
-          const rawBuf = Buffer.from(base64Audio, 'base64');
-          if (rawBuf.length < 100) {
-            throw new Error(`Gemini TTS model "${ttsModel}" returned truncated audio.`);
-          }
-          chunkRaw = rawBuf;
-          break;
-        } catch (err) {
-          const errMsg = err instanceof Error ? err.message : String(err);
-          if (/429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(errMsg)) sawRateLimit = true;
-          if (/401|403|API_KEY_INVALID|invalid api key/i.test(errMsg)) sawInvalidKey = true;
-          modelErrors.push(`${ttsModel}: ${errMsg.slice(0, 140)}`);
-          if (sawInvalidKey) break;
         }
-      }
-      if (!chunkRaw) {
-        if (sawInvalidKey) {
+        if (!chunkRaw) {
+          if (sawInvalidKey) {
+            throw Object.assign(
+              new Error('Gemini API key was rejected for audio generation. Verify GEMINI_API_KEY in server Secrets.'),
+              { status: 403 },
+            );
+          }
+          if (sawNetworkError) {
+            throw Object.assign(
+              new Error('Network unavailable while reaching Gemini TTS. Retry voiceover when online or use free offline TTS.'),
+              { status: 503 },
+            );
+          }
+          if (sawRateLimit) {
+            throw Object.assign(
+              new Error('Gemini TTS daily quota or rate limit exceeded across available voice models (429). Wait a minute or switch to offline TTS in Settings.'),
+              { status: 429 },
+            );
+          }
           throw Object.assign(
-            new Error('Gemini API key was rejected for audio generation. Verify GEMINI_API_KEY in server Secrets.'),
-            { status: 403 },
+            new Error(
+              modelErrors.length > 0
+                ? `All Gemini TTS models failed (${modelErrors.join(' | ')})`
+                : 'All Gemini TTS models failed.',
+            ),
+            { status: 503 },
           );
         }
-        if (sawRateLimit) {
-          throw Object.assign(
-            new Error('Gemini TTS daily quota or rate limit exceeded across available voice models (429). Wait a minute or switch TTS provider in Settings.'),
-            { status: 429 },
-          );
-        }
-        throw Object.assign(
-          new Error(
-            modelErrors.length > 0
-              ? `All Gemini TTS models failed (${modelErrors.join(' | ')})`
-              : 'All Gemini TTS models failed.',
-          ),
-          { status: 503 },
-        );
+        pcmParts.push(chunks.length === 1 ? chunkRaw : stripWavHeaderToPcm(chunkRaw));
       }
-      pcmParts.push(chunks.length === 1 ? chunkRaw : stripWavHeaderToPcm(chunkRaw));
-    }
 
-    const wavBuf =
-      chunks.length === 1
-        ? ensureValidWavBuffer(pcmParts[0], 24000, 1, 16)
-        : ensureValidWavBuffer(Buffer.concat(pcmParts), 24000, 1, 16);
-    fs.writeFileSync(outAudioPath, wavBuf);
-    return;
+      const wavBuf =
+        chunks.length === 1
+          ? ensureValidWavBuffer(pcmParts[0], 24000, 1, 16)
+          : ensureValidWavBuffer(Buffer.concat(pcmParts), 24000, 1, 16);
+      fs.writeFileSync(outAudioPath, wavBuf);
+      return { providerUsed: 'gemini', offlineFallback: false };
+    } catch (cloudErr) {
+      return tryOfflineFallback(cloudErr);
+    }
   }
   if (provider === 'elevenlabs') {
     if (!config.elevenLabsApiKey || !config.elevenLabsVoiceId) {
-      throw new Error('ElevenLabs TTS selected, but ELEVENLABS_API_KEY or ELEVENLABS_VOICE_ID is missing.');
+      return tryOfflineFallback(
+        new Error('ElevenLabs TTS selected, but ELEVENLABS_API_KEY or ELEVENLABS_VOICE_ID is missing.'),
+      );
     }
-    const res = await fetch(
-      `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(config.elevenLabsVoiceId)}`,
-      {
-        method: 'POST',
-        headers: {
-          'xi-api-key': config.elevenLabsApiKey,
-          'Content-Type': 'application/json',
-          Accept: 'audio/mpeg',
+    try {
+      const res = await fetch(
+        `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(config.elevenLabsVoiceId)}`,
+        {
+          method: 'POST',
+          headers: {
+            'xi-api-key': config.elevenLabsApiKey,
+            'Content-Type': 'application/json',
+            Accept: 'audio/mpeg',
+          },
+          body: JSON.stringify({ text: cleanText.slice(0, 4800) }),
         },
-        body: JSON.stringify({ text: cleanText.slice(0, 4800) }),
-      },
-    );
-    if (!res.ok) {
-      throw new Error(`ElevenLabs TTS failed with HTTP ${res.status}`);
+      );
+      if (!res.ok) {
+        throw new Error(`ElevenLabs TTS failed with HTTP ${res.status}`);
+      }
+      const buf = Buffer.from(await res.arrayBuffer());
+      fs.writeFileSync(outAudioPath, buf);
+      return { providerUsed: 'elevenlabs', offlineFallback: false };
+    } catch (cloudErr) {
+      return tryOfflineFallback(cloudErr);
     }
-    const buf = Buffer.from(await res.arrayBuffer());
-    fs.writeFileSync(outAudioPath, buf);
-    return;
   }
   throw new Error(`Narration provider "${provider}" is not configured with a valid voice model.`);
 }
@@ -1506,11 +1775,29 @@ export async function runPersistentRenderJob(
     suggestedScenes?: SuggestedRenderScene[];
     fetchFn?: typeof fetch;
     enableExternalPhotoSearch?: boolean;
+    reuseExistingNarration?: boolean;
+    allowOfflineTtsFallback?: boolean;
+    onPartUpdate?: (update: {
+      narrationPath?: string | null;
+      narrationStatus?: BuildPartStatus;
+      narrationError?: string | null;
+      narrationProvider?: string;
+      subtitlePath?: string | null;
+      thumbnailPath?: string | null;
+      buildParts?: Partial<BuildPartsMap>;
+    }) => void;
   },
 ): Promise<{
   outputPath: string;
   subtitlePath: string;
   thumbnailPath: string;
+  narrationPath: string | null;
+  narrationStatus: BuildPartStatus;
+  narrationError: string | null;
+  narrationProvider: string;
+  subtitlesReady: boolean;
+  thumbnailReady: boolean;
+  buildParts: BuildPartsMap;
   aspectRatio: '9:16' | '16:9';
   encoder: string;
   mode: 'user_footage' | 'ai_synthesized';
@@ -1548,6 +1835,8 @@ export async function runPersistentRenderJob(
   const maxRenderSeconds = formatMode === 'long_form' || formatMode === 'storyteller' ? 2400 : 180;
 
   const outputPath = getOwnerExportPath(params.ownerUid, params.channelId, params.contentId);
+  const tempOutputPath = outputPath.replace(/\.mp4$/, `.tmp-${params.jobId}.mp4`);
+  const persistentNarrationPath = getOwnerNarrationPath(params.ownerUid, params.channelId, params.contentId);
   const subtitlePath = outputPath.replace(/\.mp4$/, '.srt');
   const thumbnailPath = outputPath.replace(/\.mp4$/, '.thumb.png');
   const assPath = outputPath.replace(/\.mp4$/, '.ass');
@@ -1587,15 +1876,38 @@ export async function runPersistentRenderJob(
   };
 
   let narrationPath: string | null = null;
+  let narrationStatus: BuildPartStatus = params.includeNarration ? 'pending' : 'skipped';
+  let narrationError: string | null = null;
+  let narrationProviderUsed = '';
   let audioDuration: number | null = null;
+  const buildParts: BuildPartsMap = {};
   const requestedTts = (params.ttsProvider || config.ttsProvider || 'none').toLowerCase();
   const activeTtsProvider =
-    params.includeNarration && requestedTts === 'none' && config.geminiApiKey ? 'gemini' : requestedTts;
+    params.includeNarration && requestedTts === 'none' && config.geminiApiKey
+      ? 'gemini'
+      : requestedTts;
 
-  if (params.includeNarration && params.pregeneratedNarrationPath && fs.existsSync(params.pregeneratedNarrationPath)) {
-    narrationPath = params.pregeneratedNarrationPath;
+  const existingCandidateAudio =
+    params.pregeneratedNarrationPath && fs.existsSync(params.pregeneratedNarrationPath)
+      ? params.pregeneratedNarrationPath
+      : params.reuseExistingNarration !== false && fs.existsSync(persistentNarrationPath) && fs.statSync(persistentNarrationPath).size > 200
+        ? persistentNarrationPath
+        : null;
+
+  if (params.includeNarration && existingCandidateAudio) {
+    narrationPath = existingCandidateAudio;
+    narrationStatus = 'ready';
+    narrationProviderUsed = 'reused';
     audioDuration = await probeMediaDuration(narrationPath);
-    appendJobLog(`Using existing voiceover audio (${audioDuration ? `${audioDuration}s` : 'ready'}).`, 22);
+    buildParts.voiceover = { status: 'ready', provider: 'reused', updated_at: nowIso() };
+    appendJobLog(`Reusing saved voiceover audio (${audioDuration ? `${audioDuration}s` : 'ready'}) — zero extra TTS quota used.`, 22);
+    params.onPartUpdate?.({
+      narrationPath,
+      narrationStatus,
+      narrationError: null,
+      narrationProvider: narrationProviderUsed,
+      buildParts: { voiceover: buildParts.voiceover },
+    });
   } else if (params.includeNarration && (params.scriptText || params.suggestedScenes?.length)) {
     const spokenText = buildSpokenNarrationScript({
       hook: params.hook,
@@ -1605,7 +1917,6 @@ export async function runPersistentRenderJob(
     if (activeTtsProvider !== 'none' && spokenText) {
       try {
         appendJobLog(`Generating voiceover (${activeTtsProvider}, voice=${params.ttsVoice || config.geminiTtsVoice})...`, 12);
-        const candidateAudioPath = outputPath.replace(/\.mp4$/, activeTtsProvider === 'gemini' ? '.wav' : '.mp3');
         const prelimSegments = extractCaptionSegments({
           duration: baseDuration,
           title: params.title,
@@ -1616,32 +1927,71 @@ export async function runPersistentRenderJob(
         const leadSeg = prelimSegments[0];
         const unifiedStyleTone = resolveTtsStyleTone(leadSeg?.emotion, leadSeg?.voiceStyle, params.tone);
 
-        // Synthesize full voiceover in a single batched pass (chunked only above 1900 chars) so each
-        // render uses 1 TTS quota call instead of 6-24 separate per-scene API calls, then lock all
-        // scene visuals & SRT/ASS captions directly to the probed spoken audio duration.
-        await generateOptionalNarration(spokenText, candidateAudioPath, activeTtsProvider, {
+        const synthRes = await generateOptionalNarration(spokenText, persistentNarrationPath, activeTtsProvider, {
           voiceName: params.ttsVoice,
           styleTone: unifiedStyleTone,
+          allowOfflineFallback: params.allowOfflineTtsFallback !== false,
         });
-        narrationPath = candidateAudioPath;
-        audioDuration = await probeMediaDuration(candidateAudioPath);
+        narrationPath = persistentNarrationPath;
+        narrationProviderUsed = synthRes.providerUsed;
+        narrationStatus = synthRes.offlineFallback ? 'offline_fallback' : 'ready';
+        narrationError = synthRes.offlineFallback
+          ? `Cloud TTS unavailable; used free offline voice (${synthRes.providerUsed}). Retry Voiceover when online for studio voice.`
+          : null;
+        audioDuration = await probeMediaDuration(persistentNarrationPath);
+        buildParts.voiceover = {
+          status: narrationStatus,
+          provider: narrationProviderUsed,
+          error: narrationError,
+          updated_at: nowIso(),
+        };
+        params.onPartUpdate?.({
+          narrationPath,
+          narrationStatus,
+          narrationError,
+          narrationProvider: narrationProviderUsed,
+          buildParts: { voiceover: buildParts.voiceover },
+        });
 
         appendJobLog(
-          `Voiceover ready (${audioDuration ? `${audioDuration}s` : 'duration probed'}) via ${activeTtsProvider}.`,
+          synthRes.offlineFallback
+            ? `Voiceover ready via offline fallback (${synthRes.providerUsed}, ${audioDuration ? `${audioDuration}s` : 'probed'}).`
+            : `Voiceover ready (${audioDuration ? `${audioDuration}s` : 'duration probed'}) via ${synthRes.providerUsed}.`,
           22,
         );
       } catch (ttsErr) {
         const errMsg = redactSecrets(ttsErr);
         narrationPath = null;
         audioDuration = null;
-        appendJobLog(`Voiceover unavailable (${activeTtsProvider}): ${errMsg}. Continuing render with synced visuals & burned captions.`, 20);
+        narrationStatus = 'failed';
+        narrationError = errMsg.slice(0, 600);
+        narrationProviderUsed = activeTtsProvider;
+        buildParts.voiceover = {
+          status: 'failed',
+          provider: activeTtsProvider,
+          error: narrationError,
+          updated_at: nowIso(),
+        };
+        params.onPartUpdate?.({
+          narrationPath: null,
+          narrationStatus: 'failed',
+          narrationError,
+          narrationProvider: activeTtsProvider,
+          buildParts: { voiceover: buildParts.voiceover },
+        });
+        appendJobLog(`Voiceover failed (${activeTtsProvider}): ${errMsg}. Continuing video build so you can retry voiceover later without rebuilding scenes.`, 20);
         if (isDbOpen() && !('dialect' in db)) {
-          addOwnerLog(db, params.ownerUid, 'media', `Voiceover fallback for content #${params.contentId} (${activeTtsProvider}): ${errMsg.slice(0, 220)}`, params.channelId, 'WARN');
+          addOwnerLog(db, params.ownerUid, 'media', `Voiceover failed for content #${params.contentId} (${activeTtsProvider}): ${errMsg.slice(0, 220)}`, params.channelId, 'WARN');
         }
       }
     } else if (activeTtsProvider === 'none') {
-      appendJobLog('Voiceover skipped: no TTS provider key configured (configure GEMINI_API_KEY for Free Gemini TTS).', 15);
+      narrationStatus = 'skipped';
+      buildParts.voiceover = { status: 'skipped', provider: 'none', updated_at: nowIso() };
+      appendJobLog('Voiceover skipped: no TTS provider key configured (configure GEMINI_API_KEY for Free Gemini TTS or select Local Offline TTS).', 15);
     }
+  } else {
+    narrationStatus = 'skipped';
+    buildParts.voiceover = { status: 'skipped', provider: 'none', updated_at: nowIso() };
   }
 
   // Ensure video covers full spoken narration so speech is never truncated
@@ -1669,6 +2019,7 @@ export async function runPersistentRenderJob(
   const motionPreset = resolveCampaignMotionPreset(params.campaignStyle);
 
   // Render crisp branded custom PNG thumbnail (for YouTube thumbnails/set)
+  let thumbnailReady = false;
   try {
     generateVideoThumbnailPng({
       outputPath: thumbnailPath,
@@ -1678,8 +2029,22 @@ export async function runPersistentRenderJob(
       design: params.characterDesign,
       aspectRatio,
     });
-  } catch {
-    // Non-fatal thumbnail error should never block MP4 render
+    thumbnailReady = fs.existsSync(thumbnailPath);
+    buildParts.thumbnail = {
+      status: thumbnailReady ? 'ready' : 'failed',
+      updated_at: nowIso(),
+    };
+    params.onPartUpdate?.({
+      thumbnailPath: thumbnailReady ? thumbnailPath : null,
+      buildParts: { thumbnail: buildParts.thumbnail },
+    });
+  } catch (thumbErr) {
+    buildParts.thumbnail = {
+      status: 'failed',
+      error: redactSecrets(thumbErr).slice(0, 300),
+      updated_at: nowIso(),
+    };
+    params.onPartUpdate?.({ buildParts: { thumbnail: buildParts.thumbnail } });
   }
 
   let sceneVisuals: RenderedSceneVisual[] = [];
@@ -1866,7 +2231,7 @@ export async function runPersistentRenderJob(
           '128k',
           '-movflags',
           '+faststart',
-          outputPath,
+          tempOutputPath,
         ];
       }
 
@@ -2027,9 +2392,10 @@ export async function runPersistentRenderJob(
   const runFfmpeg = async (encoder: 'h264_nvenc' | 'libx264'): Promise<void> => {
     if (resolvedInput || sceneVisuals.length <= 8) {
       await runSinglePassFfmpeg(encoder, undefined, [35, 99]);
-      if (!fs.existsSync(outputPath)) {
-        throw new Error('FFmpeg completed without writing the final MP4 output.');
+      if (!fs.existsSync(tempOutputPath) || fs.statSync(tempOutputPath).size < 1000) {
+        throw new Error('FFmpeg completed without writing a valid final MP4 output.');
       }
+      fs.renameSync(tempOutputPath, outputPath);
       return;
     }
 
@@ -2141,39 +2507,65 @@ export async function runPersistentRenderJob(
       '128k',
       '-movflags',
       '+faststart',
-      outputPath,
+      tempOutputPath,
     );
     await runSinglePassFfmpeg(encoder, finalArgs, [76, 99]);
-    if (!fs.existsSync(outputPath)) {
-      throw new Error('FFmpeg completed without writing the final MP4 output.');
+    if (!fs.existsSync(tempOutputPath) || fs.statSync(tempOutputPath).size < 1000) {
+      throw new Error('FFmpeg completed without writing a valid final MP4 output.');
     }
+    fs.renameSync(tempOutputPath, outputPath);
   };
 
   let usedEncoder: 'h264_nvenc' | 'libx264' = toolchain.nvencAvailable ? 'h264_nvenc' : 'libx264';
+  const subtitlesReady = fs.existsSync(subtitlePath);
+  buildParts.visuals = { status: 'ready', updated_at: nowIso() };
+  buildParts.subtitles = { status: subtitlesReady ? 'ready' : 'failed', updated_at: nowIso() };
+  params.onPartUpdate?.({
+    subtitlePath: subtitlesReady ? subtitlePath : null,
+    buildParts: { visuals: buildParts.visuals, subtitles: buildParts.subtitles },
+  });
+
   appendJobLog(
-    `Encoding ${outWidth}x${outHeight} ${aspectRatio} video (${renderMode}, ${sceneVisuals.length || 1} visual(s), voice=${narrationPath ? 'ON' : 'OFF'}, ${usedEncoder})...`,
+    `Encoding ${outWidth}x${outHeight} ${aspectRatio} video (${renderMode}, ${sceneVisuals.length || 1} visual(s), voice=${narrationPath ? narrationStatus : 'OFF'}, ${usedEncoder})...`,
     35,
   );
 
   try {
     await runFfmpeg(usedEncoder);
+    buildParts.video = { status: 'ready', provider: usedEncoder, updated_at: nowIso() };
   } catch (err) {
     const jobRow = await client.get<{ status: string }>(
       'SELECT status FROM publishing_jobs WHERE id = ?',
       [params.jobId],
     );
-    if (jobRow?.status === 'canceled') throw err;
+    if (jobRow?.status === 'canceled') {
+      fs.rmSync(tempOutputPath, { force: true });
+      throw err;
+    }
 
     if (usedEncoder === 'h264_nvenc') {
       appendJobLog('NVENC failed; falling back to CPU libx264 encoder.', 40);
       usedEncoder = 'libx264';
-      await runFfmpeg('libx264');
+      try {
+        await runFfmpeg('libx264');
+        buildParts.video = { status: 'ready', provider: usedEncoder, updated_at: nowIso() };
+      } catch (cpuErr) {
+        fs.rmSync(tempOutputPath, { force: true });
+        buildParts.video = { status: 'failed', provider: usedEncoder, error: redactSecrets(cpuErr).slice(0, 500), updated_at: nowIso() };
+        params.onPartUpdate?.({ buildParts: { video: buildParts.video } });
+        throw cpuErr;
+      }
     } else {
+      fs.rmSync(tempOutputPath, { force: true });
+      buildParts.video = { status: 'failed', provider: usedEncoder, error: redactSecrets(err).slice(0, 500), updated_at: nowIso() };
+      params.onPartUpdate?.({ buildParts: { video: buildParts.video } });
       throw err;
     }
   } finally {
-    if (narrationPath && fs.existsSync(narrationPath)) {
-      fs.rmSync(narrationPath, { force: true });
+    // IMPORTANT: Keep persistent narrationPath on disk so Retry Video Build reuses it without wasting TTS quota,
+    // and clean up only transient render scratch files.
+    if (fs.existsSync(tempOutputPath)) {
+      fs.rmSync(tempOutputPath, { force: true });
     }
     if (fs.existsSync(assPath)) {
       fs.rmSync(assPath, { force: true });
@@ -2184,7 +2576,7 @@ export async function runPersistentRenderJob(
   }
 
   appendJobLog(
-    `Render complete (${renderMode}, ${aspectRatio}, ${sceneVisuals.length || 1} synced scene(s), voice=${Boolean(narrationPath)}, ${usedEncoder}).`,
+    `Render complete (${renderMode}, ${aspectRatio}, ${sceneVisuals.length || 1} synced scene(s), voice=${narrationStatus}, ${usedEncoder}).`,
     100,
     true,
   );
@@ -2194,7 +2586,7 @@ export async function runPersistentRenderJob(
       db,
       params.ownerUid,
       'renderer',
-      `Rendered content #${params.contentId} (${renderMode}, ${aspectRatio}, ${sceneVisuals.length || 1} scene visuals, voice=${Boolean(narrationPath)}, ${usedEncoder}).`,
+      `Rendered content #${params.contentId} (${renderMode}, ${aspectRatio}, ${sceneVisuals.length || 1} scene visuals, voice=${narrationStatus}, ${usedEncoder}).`,
       params.channelId,
     );
   }
@@ -2202,6 +2594,13 @@ export async function runPersistentRenderJob(
     outputPath,
     subtitlePath,
     thumbnailPath,
+    narrationPath,
+    narrationStatus,
+    narrationError,
+    narrationProvider: narrationProviderUsed,
+    subtitlesReady,
+    thumbnailReady,
+    buildParts,
     aspectRatio,
     encoder: usedEncoder,
     mode: renderMode,

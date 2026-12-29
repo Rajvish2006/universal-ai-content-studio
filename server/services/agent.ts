@@ -1116,7 +1116,7 @@ function createAgentToolset(
             .get(cid, channel.id, ownerUid) as { id: number; status: string } | undefined;
           if (!exists) continue;
           const hasPendingRender = db
-            .prepare("SELECT id FROM publishing_jobs WHERE content_id = ? AND job_type = 'render' AND status IN ('pending', 'running') LIMIT 1")
+            .prepare("SELECT id FROM publishing_jobs WHERE content_id = ? AND job_type IN ('render', 'retry_video') AND status IN ('pending', 'running', 'rendering', 'generating') LIMIT 1")
             .get(cid);
           if (hasPendingRender) continue;
 
@@ -1849,7 +1849,7 @@ export async function runChannelAutomationAgent(
            WHERE cp.owner_uid = ? AND cp.channel_id = ? AND cp.status IN ('draft', 'ready') AND cp.rendered_path IS NULL AND cp.staged_video_url IS NULL AND cp.approval_status != 'rejected'
              AND NOT EXISTS (
                SELECT 1 FROM publishing_jobs pj
-               WHERE pj.content_id = cp.id AND pj.job_type = 'render' AND pj.status IN ('pending', 'running')
+               WHERE pj.content_id = cp.id AND pj.job_type IN ('render', 'retry_video') AND pj.status IN ('pending', 'running', 'rendering', 'generating')
              )
            ORDER BY cp.created_at DESC LIMIT ?`,
         )
@@ -2516,7 +2516,7 @@ export async function runDueChannelAgents(db: Database.Database): Promise<number
              WHERE cp.channel_id = ? AND cp.owner_uid = ? AND cp.status IN ('draft', 'ready') AND cp.rendered_path IS NULL AND cp.staged_video_url IS NULL AND cp.approval_status != 'rejected'
                AND NOT EXISTS (
                  SELECT 1 FROM publishing_jobs pj
-                 WHERE pj.content_id = cp.id AND pj.job_type = 'render' AND pj.status IN ('pending', 'running')
+                 WHERE pj.content_id = cp.id AND pj.job_type IN ('render', 'retry_video') AND pj.status IN ('pending', 'running', 'rendering', 'generating')
                )`,
           )
           .get(ch.id, ch.owner_uid) as { c: number }
