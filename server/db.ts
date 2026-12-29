@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import Database from 'better-sqlite3';
 import { DB_PATH, config } from './config.ts';
+import { asDbClient, type DbClient } from './db/client.ts';
 
 export const DEFAULT_NICHES = [
   'Gaming', 'Technology', 'Artificial Intelligence', 'Business', 'Finance', 'Education',
@@ -1061,6 +1062,58 @@ export function ensureDefaultTenantForUser(
     db.prepare("UPDATE ai_training_profiles SET tenant_id = ? WHERE owner_uid = ? AND (tenant_id IS NULL OR tenant_id = '')").run(tenantId, uid);
   });
   tx();
+  return tenantId;
+}
+
+export async function ensureDefaultTenantForUserAsync(
+  dbOrClient: Database.Database | DbClient,
+  uid: string,
+  email = '',
+  displayName = '',
+  defaultRole: 'Super Admin' | 'Tenant Admin' | 'Channel Manager' | 'Editor' | 'Creator' | 'Viewer' | 'Worker' = 'Tenant Admin',
+): Promise<string> {
+  const client = asDbClient(dbOrClient);
+  const existingMember = await client.get<{ tenant_id: string }>(
+    'SELECT tenant_id FROM tenant_members WHERE uid = ? AND active = 1 ORDER BY id ASC LIMIT 1',
+    [uid],
+  );
+  if (existingMember?.tenant_id) {
+    return existingMember.tenant_id;
+  }
+
+  const cleanUid = uid.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'user';
+  const tenantId = `ten_${cleanUid}`;
+  const slugBase = cleanUid.toLowerCase();
+  const ts = nowIso();
+  const label = displayName ? `${displayName} Workspace` : email ? `${email.split('@')[0]} Studio` : 'Studio Workspace';
+
+  await client.transaction(async (tx) => {
+    const insertTenantSql =
+      tx.dialect === 'postgres'
+        ? `INSERT INTO tenants (id, name, slug, owner_uid, plan, daily_publish_limit, emergency_stop, report_email, report_timezone, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'free_autonomous', 10, 0, ?, ?, ?, ?)
+           ON CONFLICT DO NOTHING`
+        : `INSERT OR IGNORE INTO tenants (id, name, slug, owner_uid, plan, daily_publish_limit, emergency_stop, report_email, report_timezone, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'free_autonomous', 10, 0, ?, ?, ?, ?)`;
+    await tx.run(insertTenantSql, [tenantId, label.slice(0, 120), slugBase, uid, email, config.timezone || 'Asia/Kolkata', ts, ts]);
+
+    const insertMemberSql =
+      tx.dialect === 'postgres'
+        ? `INSERT INTO tenant_members (tenant_id, uid, email, role, active, invited_by, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 1, ?, ?, ?)
+           ON CONFLICT (tenant_id, uid) DO NOTHING`
+        : `INSERT OR IGNORE INTO tenant_members (tenant_id, uid, email, role, active, invited_by, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 1, ?, ?, ?)`;
+    await tx.run(insertMemberSql, [tenantId, uid, email, defaultRole, uid, ts, ts]);
+
+    await tx.run("UPDATE channels SET tenant_id = ? WHERE owner_uid = ? AND (tenant_id IS NULL OR tenant_id = '')", [tenantId, uid]);
+    await tx.run("UPDATE content_projects SET tenant_id = ? WHERE owner_uid = ? AND (tenant_id IS NULL OR tenant_id = '')", [tenantId, uid]);
+    await tx.run("UPDATE publishing_jobs SET tenant_id = ? WHERE owner_uid = ? AND (tenant_id IS NULL OR tenant_id = '')", [tenantId, uid]);
+    await tx.run("UPDATE media_assets SET tenant_id = ? WHERE owner_uid = ? AND (tenant_id IS NULL OR tenant_id = '')", [tenantId, uid]);
+    await tx.run("UPDATE platform_accounts SET tenant_id = ? WHERE owner_uid = ? AND (tenant_id IS NULL OR tenant_id = '')", [tenantId, uid]);
+    await tx.run("UPDATE published_posts SET tenant_id = ? WHERE owner_uid = ? AND (tenant_id IS NULL OR tenant_id = '')", [tenantId, uid]);
+    await tx.run("UPDATE ai_training_profiles SET tenant_id = ? WHERE owner_uid = ? AND (tenant_id IS NULL OR tenant_id = '')", [tenantId, uid]);
+  });
   return tenantId;
 }
 

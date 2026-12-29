@@ -1,18 +1,21 @@
 import type Database from 'better-sqlite3';
 import { config, redactSecrets } from '../config.ts';
 import { nowIso } from '../db.ts';
+import { asDbClient, type DbClient } from '../db/client.ts';
 import { ensureValidAccessToken } from './oauth.ts';
 
 export async function fetchChannelAnalytics(
-  db: Database.Database,
+  db: Database.Database | DbClient,
   ownerUid: string,
   channelId: number,
   days = 28,
   fetchFn: typeof fetch = fetch,
 ) {
-  const channel = db
-    .prepare('SELECT id, name, platform FROM channels WHERE id = ? AND owner_uid = ?')
-    .get(channelId, ownerUid) as { id: number; name: string; platform: 'youtube' | 'instagram' } | undefined;
+  const client = asDbClient(db);
+  const channel = await client.get<{ id: number; name: string; platform: 'youtube' | 'instagram' }>(
+    'SELECT id, name, platform FROM channels WHERE id = ? AND owner_uid = ?',
+    [channelId, ownerUid],
+  );
 
   if (!channel) {
     throw Object.assign(new Error('Channel not found.'), { status: 404 });
@@ -31,6 +34,9 @@ export async function fetchChannelAnalytics(
   let graphHost: 'graph.instagram.com' | 'graph.facebook.com' = 'graph.instagram.com';
 
   try {
+    if ('dialect' in db) {
+      throw Object.assign(new Error('OAuth token lookup requires SQLite adapter until oauth.ts async migration completes.'), { status: 501 });
+    }
     const authInfo = await ensureValidAccessToken(db, ownerUid, channelId);
     accessToken = authInfo.accessToken;
     accountId = authInfo.accountId;
@@ -107,10 +113,11 @@ export async function fetchChannelAnalytics(
           'YouTube Analytics period metrics require the yt-analytics.readonly scope. Reconnect OAuth to grant it; showing channel totals only.';
       }
 
-      db.prepare(
+      await client.run(
         `INSERT INTO analytics_snapshots (owner_uid, channel_id, platform, metric_source, time_range, metrics_json, error, fetched_at)
          VALUES (?, ?, 'youtube', 'YouTube Data API v3 / Analytics API v2', ?, ?, ?, ?)`,
-      ).run(ownerUid, channelId, timeRange, JSON.stringify(metrics), analyticsNote, fetchedAt);
+        [ownerUid, channelId, timeRange, JSON.stringify(metrics), analyticsNote, fetchedAt],
+      );
 
       return {
         channel_id: channelId,
@@ -188,10 +195,11 @@ export async function fetchChannelAnalytics(
         'Account insights require approved instagram_business_manage_insights / instagram_manage_insights permission. Showing basic professional profile counts only.';
     }
 
-    db.prepare(
+    await client.run(
       `INSERT INTO analytics_snapshots (owner_uid, channel_id, platform, metric_source, time_range, metrics_json, error, fetched_at)
        VALUES (?, ?, 'instagram', 'Meta Instagram Graph API', ?, ?, ?, ?)`,
-    ).run(ownerUid, channelId, timeRange, JSON.stringify(metrics), insightsNote, fetchedAt);
+      [ownerUid, channelId, timeRange, JSON.stringify(metrics), insightsNote, fetchedAt],
+    );
 
     return {
       channel_id: channelId,

@@ -286,7 +286,7 @@ export default function AdminConnectedAccounts({ showToast, setError }) {
             style={{
               marginTop: 12,
               padding: '10px 12px',
-              borderRadius: 8,
+              borderRadius: 'var(--radius-control)',
               border: '1px solid rgba(239, 68, 68, 0.35)',
               background: 'rgba(239, 68, 68, 0.08)',
               display: 'flex',
@@ -332,7 +332,7 @@ export default function AdminConnectedAccounts({ showToast, setError }) {
                 key={kpi.label}
                 style={{
                   padding: '10px 12px',
-                  borderRadius: 8,
+                  borderRadius: 'var(--radius-control)',
                   border: '1px solid rgba(148, 163, 184, 0.2)',
                   background: 'rgba(148, 163, 184, 0.05)',
                 }}
@@ -728,7 +728,7 @@ export default function AdminConnectedAccounts({ showToast, setError }) {
               style={{
                 marginTop: 16,
                 padding: 12,
-                borderRadius: 8,
+                borderRadius: 'var(--radius-control)',
                 border: '1px solid rgba(148, 163, 184, 0.25)',
                 background: 'rgba(148, 163, 184, 0.05)',
                 fontSize: 13,

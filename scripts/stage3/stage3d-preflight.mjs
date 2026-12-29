@@ -169,7 +169,7 @@ let syncCallCount = 0;
 const syncCallFiles = [];
 for (const file of serverFilesToScan) {
   const txt = fs.readFileSync(file, 'utf8');
-  const matches = txt.match(/\bdb\.(?:prepare|exec|transaction)\(/g);
+  const matches = txt.match(/\b(?:db|database)\s*\.\s*(?:prepare|exec|transaction)\s*\(/g);
   if (matches && matches.length > 0) {
     syncCallCount += matches.length;
     syncCallFiles.push({ file: path.relative(ROOT, file), count: matches.length });

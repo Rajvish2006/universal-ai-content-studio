@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { config, validateOllamaUrl } from '../config.ts';
 import { nowIso, recordUsageEntry } from '../db.ts';
+import { asDbClient, type DbClient } from '../db/client.ts';
 import {
   assertGeminiQuotaAvailable,
   classifyGeminiApiError,
@@ -204,7 +205,7 @@ export async function generateEmbeddingVector(
 }
 
 export async function ingestKnowledgeDocument(
-  db: Database.Database,
+  db: Database.Database | DbClient,
   params: {
     tenantId: string;
     ownerUid: string;
@@ -219,6 +220,7 @@ export async function ingestKnowledgeDocument(
     fetchFn?: typeof fetch;
   },
 ): Promise<{ insertedChunks: number; embeddingModel: string }> {
+  const client = asDbClient(db);
   const chunks = chunkDocumentText(params.text, 650, 90);
   if (chunks.length === 0) return { insertedChunks: 0, embeddingModel: 'none' };
 
@@ -233,7 +235,7 @@ export async function ingestKnowledgeDocument(
       ollamaUrl: params.ollamaUrl,
       ollamaEmbedModel: params.ollamaEmbedModel,
       requestId: reqId,
-      db,
+      db: 'dialect' in db ? undefined : db,
       fetchFn: params.fetchFn,
     });
     lastModel = emb.model;
@@ -248,36 +250,39 @@ export async function ingestKnowledgeDocument(
       embedding_status: emb.provider === 'lexical' ? 'lexical_fallback' : 'ok',
     };
 
-    db.prepare(
+    await client.run(
       `INSERT INTO knowledge_chunks (
          tenant_id, owner_uid, channel_id, source_type, source_id, title,
          chunk_text, chunk_index, embedding_json, embedding_model, metadata_json, created_at
        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      params.tenantId,
-      params.ownerUid,
-      params.channelId ?? null,
-      params.sourceType,
-      params.sourceId ?? null,
-      params.title.slice(0, 180),
-      chunkText,
-      i,
-      JSON.stringify(emb.vector),
-      emb.model,
-      JSON.stringify(mergedMeta),
-      ts,
+      [
+        params.tenantId,
+        params.ownerUid,
+        params.channelId ?? null,
+        params.sourceType,
+        params.sourceId ?? null,
+        params.title.slice(0, 180),
+        chunkText,
+        i,
+        JSON.stringify(emb.vector),
+        emb.model,
+        JSON.stringify(mergedMeta),
+        ts,
+      ],
     );
   }
 
-  recordUsageEntry(db, {
-    tenantId: params.tenantId,
-    ownerUid: params.ownerUid,
-    provider: lastProvider,
-    model: lastModel,
-    operation: 'rag_ingest',
-    units: chunks.length,
-    metadata: { request_id: reqId, counted_request: 0 },
-  });
+  if (!('dialect' in db)) {
+    recordUsageEntry(db, {
+      tenantId: params.tenantId,
+      ownerUid: params.ownerUid,
+      provider: lastProvider,
+      model: lastModel,
+      operation: 'rag_ingest',
+      units: chunks.length,
+      metadata: { request_id: reqId, counted_request: 0 },
+    });
+  }
 
   return { insertedChunks: chunks.length, embeddingModel: lastModel };
 }
@@ -293,7 +298,7 @@ export interface RagRetrievalMatch {
 }
 
 export async function retrieveChannelRagContext(
-  db: Database.Database,
+  db: Database.Database | DbClient,
   params: {
     tenantId: string;
     ownerUid: string;
@@ -305,24 +310,23 @@ export async function retrieveChannelRagContext(
     fetchFn?: typeof fetch;
   },
 ): Promise<{ matches: RagRetrievalMatch[]; formattedContext: string }> {
+  const client = asDbClient(db);
   const limit = Math.min(12, Math.max(1, params.limit || 5));
   const rows = params.channelId
-    ? (db
-        .prepare(
-          `SELECT id, title, source_type, chunk_text, embedding_json, embedding_model, metadata_json
-           FROM knowledge_chunks
-           WHERE tenant_id = ? AND owner_uid = ? AND (channel_id = ? OR channel_id IS NULL)
-           ORDER BY created_at DESC LIMIT 250`,
-        )
-        .all(params.tenantId, params.ownerUid, params.channelId) as Array<Record<string, unknown>>)
-    : (db
-        .prepare(
-          `SELECT id, title, source_type, chunk_text, embedding_json, embedding_model, metadata_json
-           FROM knowledge_chunks
-           WHERE tenant_id = ? AND owner_uid = ?
-           ORDER BY created_at DESC LIMIT 250`,
-        )
-        .all(params.tenantId, params.ownerUid) as Array<Record<string, unknown>>);
+    ? await client.all<Record<string, unknown>>(
+        `SELECT id, title, source_type, chunk_text, embedding_json, embedding_model, metadata_json
+         FROM knowledge_chunks
+         WHERE tenant_id = ? AND owner_uid = ? AND (channel_id = ? OR channel_id IS NULL)
+         ORDER BY created_at DESC LIMIT 250`,
+        [params.tenantId, params.ownerUid, params.channelId],
+      )
+    : await client.all<Record<string, unknown>>(
+        `SELECT id, title, source_type, chunk_text, embedding_json, embedding_model, metadata_json
+         FROM knowledge_chunks
+         WHERE tenant_id = ? AND owner_uid = ?
+         ORDER BY created_at DESC LIMIT 250`,
+        [params.tenantId, params.ownerUid],
+      );
 
   if (rows.length === 0) {
     return { matches: [], formattedContext: '' };
@@ -353,7 +357,7 @@ export async function retrieveChannelRagContext(
         ollamaUrl: params.ollamaUrl,
         ollamaEmbedModel: targetModel,
         preferProvider: key === 'gemini' ? 'gemini' : 'ollama',
-        db,
+        db: 'dialect' in db ? undefined : db,
         fetchFn: params.fetchFn,
       });
       vec = emb.vector;

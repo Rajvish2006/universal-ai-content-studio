@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import type Database from 'better-sqlite3';
 import { EXPORTS_DIR } from '../config.ts';
 import { createNotification, nowIso } from '../db.ts';
+import { asDbClient, type DbClient } from '../db/client.ts';
 import { resolveSafePath } from '../security.ts';
 
 const execFileAsync = promisify(execFile);
@@ -66,24 +67,25 @@ async function probeVideoMetadata(filePath: string): Promise<{
 }
 
 export async function runContentQualityGate(
-  db: Database.Database,
+  db: Database.Database | DbClient,
   ownerUid: string,
   contentId: number,
   options?: { persist?: boolean; notifyOnFail?: boolean },
 ): Promise<QualityGateResult> {
-  const project = db
-    .prepare('SELECT * FROM content_projects WHERE id = ? AND owner_uid = ?')
-    .get(contentId, ownerUid) as Record<string, unknown> | undefined;
+  const client = asDbClient(db);
+  const project = await client.get<Record<string, unknown>>(
+    'SELECT * FROM content_projects WHERE id = ? AND owner_uid = ?',
+    [contentId, ownerUid],
+  );
 
   if (!project) {
     throw Object.assign(new Error('Content project not found for quality check.'), { status: 404 });
   }
 
-  const channel = db
-    .prepare('SELECT id, platform, niche_id, name FROM channels WHERE id = ? AND owner_uid = ?')
-    .get(Number(project.channel_id), ownerUid) as
-    | { id: number; platform: 'youtube' | 'instagram'; niche_id: number; name: string }
-    | undefined;
+  const channel = await client.get<{ id: number; platform: 'youtube' | 'instagram'; niche_id: number; name: string }>(
+    'SELECT id, platform, niche_id, name FROM channels WHERE id = ? AND owner_uid = ?',
+    [Number(project.channel_id), ownerUid],
+  );
 
   const issues: QualityCheckIssue[] = [];
   let fileSizeBytes = 0;
@@ -215,15 +217,14 @@ export async function runContentQualityGate(
   }
 
   // Duplicate check
-  const recentDup = db
-    .prepare(
-      `SELECT pp.id FROM published_posts pp
-       JOIN content_projects cp ON cp.id = pp.content_id
-       WHERE pp.owner_uid = ? AND pp.channel_id = ?
-         AND (pp.content_id = ? OR LOWER(TRIM(cp.title)) = LOWER(TRIM(?)))
-       LIMIT 1`,
-    )
-    .get(ownerUid, Number(project.channel_id), contentId, title) as { id: number } | undefined;
+  const recentDup = await client.get<{ id: number }>(
+    `SELECT pp.id FROM published_posts pp
+     JOIN content_projects cp ON cp.id = pp.content_id
+     WHERE pp.owner_uid = ? AND pp.channel_id = ?
+       AND (pp.content_id = ? OR LOWER(TRIM(cp.title)) = LOWER(TRIM(?)))
+     LIMIT 1`,
+    [ownerUid, Number(project.channel_id), contentId, title],
+  );
   if (recentDup) {
     issues.push({
       code: 'DUPLICATE_PUBLISH',
@@ -233,14 +234,13 @@ export async function runContentQualityGate(
   }
 
   // Asset rights verification: verify local assets on channel are authorized uploads (not external unlicensed rips)
-  const unauthorizedAsset = db
-    .prepare(
-      `SELECT id, path, rights FROM media_assets
-       WHERE owner_uid = ? AND channel_id = ?
-         AND LOWER(TRIM(COALESCE(rights, ''))) IN ('unverified', 'unknown', 'restricted', 'copyrighted')
-       LIMIT 1`,
-    )
-    .get(ownerUid, Number(project.channel_id)) as { id: number; path: string; rights: string } | undefined;
+  const unauthorizedAsset = await client.get<{ id: number; path: string; rights: string }>(
+    `SELECT id, path, rights FROM media_assets
+     WHERE owner_uid = ? AND channel_id = ?
+       AND LOWER(TRIM(COALESCE(rights, ''))) IN ('unverified', 'unknown', 'restricted', 'copyrighted')
+     LIMIT 1`,
+    [ownerUid, Number(project.channel_id)],
+  );
   if (unauthorizedAsset) {
     issues.push({
       code: 'UNVERIFIED_ASSET_RIGHTS',
@@ -256,14 +256,15 @@ export async function runContentQualityGate(
   const checkedAt = nowIso();
 
   if (options?.persist !== false) {
-    db.prepare(
+    await client.run(
       `UPDATE content_projects
        SET quality_checked = ?, quality_issues_json = ?, updated_at = ?
        WHERE id = ? AND owner_uid = ?`,
-    ).run(passed ? 1 : 0, JSON.stringify(issues), checkedAt, contentId, ownerUid);
+      [passed ? 1 : 0, JSON.stringify(issues), checkedAt, contentId, ownerUid],
+    );
   }
 
-  if (!passed && options?.notifyOnFail !== false) {
+  if (!passed && options?.notifyOnFail !== false && !('dialect' in db)) {
     const firstErr = issues.find((i) => i.severity === 'error')?.message || 'Quality check failed.';
     createNotification(db, {
       ownerUid,

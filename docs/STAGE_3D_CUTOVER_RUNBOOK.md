@@ -39,17 +39,20 @@ It never prints secret values, never connects to remote clouds, and never writes
 
 ## 3. Code Prerequisite Before Setting `DATA_BACKEND=postgres`
 
-Even after Neon and R2 credentials are set, **do not flip `DATA_BACKEND=postgres`** until the remaining synchronous `better-sqlite3` calls (`db.prepare` / `db.exec` / `db.transaction`) across legacy services are converted to the async `DbClient` interface (`server/db/client.ts`):
+Even after Neon and R2 credentials are set, **do not flip `DATA_BACKEND=postgres`** until the remaining `679` synchronous `better-sqlite3` calls (including multiline `db\n.prepare` / `.exec` / `.transaction`) across `21` files are converted to the async `DbClient` interface (`server/db/client.ts`):
 
-- `server/app.ts` (~180 calls)
-- `server/services/scheduler.ts` (~33 calls)
-- `server/db.ts` (~28 calls)
-- `server/services/publishing.ts` (~23 calls)
-- `server/services/oauth.ts` (~23 calls)
-- `server/services/agent.ts` (~21 calls)
-- `server/services/workerQueue.ts` (~18 calls)
-- `server/services/autopilot.ts` (~15 calls)
-- Remaining smaller services (`dataDeletion`, `reports`, `jobQueue`, `connectivity`, `tenant`, `backup`, `research`, `media`, `analytics`, `auth`, `resourceGuard`, `rag`, `qualityGate`, `publishApproval`, `cronAuth`, `sqliteRepository`)
+- **Fully converted to dual `Database | DbClient` (0 sync calls):** `server/services/analytics.ts`, `server/services/rag.ts`, `server/services/qualityGate.ts`, `server/services/research.ts`, `server/services/media.ts`
+- **Partially converted (async paths converted; sync helpers remain for SQLite callers):** `server/services/connectivity.ts` (`checkConnectivity` converted; `4` sync calls left), `server/services/reports.ts` (`dispatchDailyReportForOwner` & `dispatchDueMorningReportsIST` converted; `7` sync calls left)
+- **Remaining largest files:**
+  - `server/app.ts` (320 calls)
+  - `server/services/agent.ts` (63 calls)
+  - `server/services/scheduler.ts` (61 calls)
+  - `server/services/publishing.ts` (40 calls)
+  - `server/services/oauth.ts` (34 calls)
+  - `server/db.ts` (32 calls)
+  - `server/services/workerQueue.ts` (30 calls)
+  - `server/services/autopilot.ts` (23 calls)
+  - Remaining smaller files (13 files, 76 calls total)
 
 Run `node scripts/stage3/stage3d-preflight.mjs` to track `async_db_adapter_cutover` down to `0`.
 

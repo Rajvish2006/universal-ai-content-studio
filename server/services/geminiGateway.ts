@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
 import type Database from 'better-sqlite3';
 import { config, redactSecrets } from '../config.ts';
+import { asDbClient, type DbClient } from '../db/client.ts';
 import { nowIso, recordUsageEntry } from '../db.ts';
 
 export const FREE_TIER_GEMINI_MODELS = [
@@ -305,6 +306,35 @@ export function getNextUtcDayResetIso(now: Date = new Date()): string {
   return next.toISOString();
 }
 
+export function buildGeminiUsageCountSql(dialect: 'sqlite' | 'postgres'): string {
+  const countedPredicate =
+    dialect === 'postgres'
+      ? `COALESCE(metadata_json::jsonb ->> 'counted_request', '1') IN ('1', 'true')`
+      : `COALESCE(CAST(json_extract(metadata_json, '$.counted_request') AS INTEGER), 1) = 1`;
+  return `SELECT COUNT(*) AS cnt
+         FROM usage_ledger
+         WHERE provider = 'gemini'
+           AND created_at >= ?
+           AND status IN ('ok', 'rate_limited')
+           AND ${countedPredicate}`;
+}
+
+export function buildGeminiRequestIdExistsSql(dialect: 'sqlite' | 'postgres'): string {
+  const requestIdExpr =
+    dialect === 'postgres'
+      ? `metadata_json::jsonb ->> 'request_id'`
+      : `json_extract(metadata_json, '$.request_id')`;
+  const countedPredicate =
+    dialect === 'postgres'
+      ? `COALESCE(metadata_json::jsonb ->> 'counted_request', '1') IN ('1', 'true')`
+      : `COALESCE(CAST(json_extract(metadata_json, '$.counted_request') AS INTEGER), 1) = 1`;
+  return `SELECT 1 AS hit FROM usage_ledger
+         WHERE provider = 'gemini'
+           AND ${requestIdExpr} = ?
+           AND ${countedPredicate}
+         LIMIT 1`;
+}
+
 export function countGeminiRequestsToday(
   db: Database.Database | null = getBoundGeminiUsageDatabase(),
   now: Date = new Date(),
@@ -313,14 +343,7 @@ export function countGeminiRequestsToday(
   try {
     const startIso = getStartOfUtcDayIso(now);
     const row = db
-      .prepare(
-        `SELECT COUNT(*) AS cnt
-         FROM usage_ledger
-         WHERE provider = 'gemini'
-           AND created_at >= ?
-           AND status IN ('ok', 'rate_limited')
-           AND COALESCE(CAST(json_extract(metadata_json, '$.counted_request') AS INTEGER), 1) = 1`,
-      )
+      .prepare(buildGeminiUsageCountSql('sqlite'))
       .get(startIso) as { cnt?: number } | undefined;
     return Math.max(0, Number(row?.cnt || 0));
   } catch {
@@ -328,12 +351,27 @@ export function countGeminiRequestsToday(
   }
 }
 
-export function getGeminiQuotaStatus(
-  db: Database.Database | null = getBoundGeminiUsageDatabase(),
+export async function countGeminiRequestsTodayAsync(
+  dbOrClient: Database.Database | DbClient | null = getBoundGeminiUsageDatabase(),
   now: Date = new Date(),
-): GeminiQuotaStatus {
+): Promise<number> {
+  if (!dbOrClient) return 0;
+  if (!('dialect' in dbOrClient) && !dbOrClient.open) return 0;
+  const client = asDbClient(dbOrClient);
+  try {
+    const startIso = getStartOfUtcDayIso(now);
+    const row = await client.get<{ cnt?: number | string }>(
+      buildGeminiUsageCountSql(client.dialect),
+      [startIso],
+    );
+    return Math.max(0, Number(row?.cnt || 0));
+  } catch {
+    return 0;
+  }
+}
+
+function buildGeminiQuotaStatus(usedToday: number, now: Date): GeminiQuotaStatus {
   const limit = getEffectiveGeminiDailyLimit();
-  const usedToday = countGeminiRequestsToday(db, now);
   const enabled = limit > 0;
   const remaining = enabled ? Math.max(0, limit - usedToday) : null;
   const exhausted = enabled && usedToday >= limit;
@@ -357,11 +395,40 @@ export function getGeminiQuotaStatus(
   };
 }
 
+export function getGeminiQuotaStatus(
+  db: Database.Database | null = getBoundGeminiUsageDatabase(),
+  now: Date = new Date(),
+): GeminiQuotaStatus {
+  return buildGeminiQuotaStatus(countGeminiRequestsToday(db, now), now);
+}
+
+export async function getGeminiQuotaStatusAsync(
+  dbOrClient: Database.Database | DbClient | null = getBoundGeminiUsageDatabase(),
+  now: Date = new Date(),
+): Promise<GeminiQuotaStatus> {
+  return buildGeminiQuotaStatus(await countGeminiRequestsTodayAsync(dbOrClient, now), now);
+}
+
 export function assertGeminiQuotaAvailable(
   db: Database.Database | null = getBoundGeminiUsageDatabase(),
   options?: { now?: Date },
 ): void {
   const status = getGeminiQuotaStatus(db, options?.now);
+  if (status.exhausted) {
+    throw new GeminiGatewayError(
+      `Daily Gemini API request quota exhausted (${status.used_today}/${status.limit}). Resets at ${status.resets_at}.`,
+      429,
+      'DAILY_QUOTA_EXCEEDED',
+      false,
+    );
+  }
+}
+
+export async function assertGeminiQuotaAvailableAsync(
+  dbOrClient: Database.Database | DbClient | null = getBoundGeminiUsageDatabase(),
+  options?: { now?: Date },
+): Promise<void> {
+  const status = await getGeminiQuotaStatusAsync(dbOrClient, options?.now);
   if (status.exhausted) {
     throw new GeminiGatewayError(
       `Daily Gemini API request quota exhausted (${status.used_today}/${status.limit}). Resets at ${status.resets_at}.`,
@@ -386,14 +453,25 @@ function rememberRequestId(requestId: string): boolean {
 function isRequestIdAlreadyRecorded(db: Database.Database, requestId: string): boolean {
   try {
     const row = db
-      .prepare(
-        `SELECT 1 AS hit FROM usage_ledger
-         WHERE provider = 'gemini'
-           AND json_extract(metadata_json, '$.request_id') = ?
-           AND COALESCE(CAST(json_extract(metadata_json, '$.counted_request') AS INTEGER), 1) = 1
-         LIMIT 1`,
-      )
+      .prepare(buildGeminiRequestIdExistsSql('sqlite'))
       .get(requestId) as { hit?: number } | undefined;
+    return Boolean(row?.hit);
+  } catch {
+    return false;
+  }
+}
+
+export async function isRequestIdAlreadyRecordedAsync(
+  dbOrClient: Database.Database | DbClient,
+  requestId: string,
+): Promise<boolean> {
+  if (!('dialect' in dbOrClient) && !dbOrClient.open) return false;
+  const client = asDbClient(dbOrClient);
+  try {
+    const row = await client.get<{ hit?: number | string }>(
+      buildGeminiRequestIdExistsSql(client.dialect),
+      [requestId],
+    );
     return Boolean(row?.hit);
   } catch {
     return false;

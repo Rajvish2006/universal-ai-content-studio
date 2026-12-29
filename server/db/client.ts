@@ -119,6 +119,8 @@ export function translatePlaceholdersToPg(sql: string): string {
   return out;
 }
 
+const sqliteTxQueues = new WeakMap<Database.Database, Promise<void>>();
+
 /**
  * Async wrapper around synchronous better-sqlite3 so Stage 3C services can
  * migrate incrementally and run full regression tests before switching to Neon.
@@ -160,19 +162,30 @@ export class SqliteAsyncAdapter implements DbClient {
     if (this.inTransaction) {
       return fn(this);
     }
-    this.db.exec('BEGIN IMMEDIATE');
-    const txAdapter = new SqliteAsyncAdapter(this.db, true);
+    const previous = sqliteTxQueues.get(this.db) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    sqliteTxQueues.set(this.db, next);
+    await previous;
     try {
-      const result = await fn(txAdapter);
-      this.db.exec('COMMIT');
-      return result;
-    } catch (err) {
+      this.db.exec('BEGIN IMMEDIATE');
+      const txAdapter = new SqliteAsyncAdapter(this.db, true);
       try {
-        this.db.exec('ROLLBACK');
-      } catch {
-        // ignore rollback error when original error takes precedence
+        const result = await fn(txAdapter);
+        this.db.exec('COMMIT');
+        return result;
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK');
+        } catch {
+          // ignore rollback error when original error takes precedence
+        }
+        throw err;
       }
-      throw err;
+    } finally {
+      release();
     }
   }
 }
@@ -255,4 +268,8 @@ export class PostgresAdapter implements DbClient {
       client.release();
     }
   }
+}
+
+export function asDbClient(dbOrClient: Database.Database | DbClient): DbClient {
+  return 'dialect' in dbOrClient ? dbOrClient : new SqliteAsyncAdapter(dbOrClient);
 }

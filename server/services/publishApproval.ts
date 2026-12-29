@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
+import { asDbClient, type DbClient } from '../db/client.ts';
 
 export type PublishPlatform = 'youtube' | 'instagram';
 export type ApprovalDecision = 'approved' | 'rejected' | 'revoked';
@@ -226,6 +227,140 @@ export function assertHumanPublishApproval(
 
   return {
     approvalId: latest.id,
+    approverUid: latest.approver_uid,
+    approvedAt: latest.approved_at,
+  };
+}
+
+export async function recordHumanPublishApprovalAsync(
+  dbOrClient: Database.Database | DbClient,
+  params: {
+    tenantId?: string;
+    ownerUid: string;
+    channelId: number;
+    contentId: number;
+    platform: PublishPlatform;
+    contentSha256: string;
+    approverUid: string;
+    approverRole: string;
+    actorType?: 'human' | 'agent' | 'worker' | 'system';
+    decision: ApprovalDecision;
+    note?: string;
+    ttlSeconds?: number;
+  },
+): Promise<{ id: number; approvedAt: string; expiresAt: string | null }> {
+  if (!('dialect' in dbOrClient)) {
+    ensurePublishApprovalsTableSync(dbOrClient);
+  }
+  assertHumanActor(params.approverUid, params.approverRole, params.actorType || 'human');
+
+  if (!/^[a-f0-9]{64}$/.test(params.contentSha256)) {
+    throw new PublishApprovalError('INVALID_CONTENT_HASH', 'A valid SHA-256 content hash is required.', 422);
+  }
+
+  const client = asDbClient(dbOrClient);
+  const now = new Date();
+  const approvedAt = now.toISOString();
+  const expiresAt =
+    typeof params.ttlSeconds === 'number' && params.ttlSeconds > 0
+      ? new Date(now.getTime() + params.ttlSeconds * 1000).toISOString()
+      : null;
+
+  const insertSql =
+    client.dialect === 'postgres'
+      ? `INSERT INTO publish_approvals
+          (tenant_id, owner_uid, channel_id, content_id, platform, content_sha256,
+           approver_uid, approver_role, decision, note, approved_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         RETURNING id`
+      : `INSERT INTO publish_approvals
+          (tenant_id, owner_uid, channel_id, content_id, platform, content_sha256,
+           approver_uid, approver_role, decision, note, approved_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+
+  const info = await client.run(insertSql, [
+    String(params.tenantId || ''),
+    params.ownerUid,
+    params.channelId,
+    params.contentId,
+    params.platform,
+    params.contentSha256,
+    params.approverUid,
+    params.approverRole,
+    params.decision,
+    String(params.note || '').slice(0, 500),
+    approvedAt,
+    expiresAt,
+  ]);
+
+  if (info.lastInsertRowid === null || info.lastInsertRowid === undefined) {
+    throw new PublishApprovalError('APPROVAL_WRITE_FAILED', 'Failed to persist publish approval record.', 500);
+  }
+  return { id: Number(info.lastInsertRowid), approvedAt, expiresAt };
+}
+
+export async function assertHumanPublishApprovalAsync(
+  dbOrClient: Database.Database | DbClient,
+  params: {
+    ownerUid: string;
+    channelId: number;
+    contentId: number;
+    platform: PublishPlatform;
+    contentSha256: string;
+  },
+): Promise<{ approvalId: number; approverUid: string; approvedAt: string }> {
+  if (!('dialect' in dbOrClient)) {
+    ensurePublishApprovalsTableSync(dbOrClient);
+  }
+  const client = asDbClient(dbOrClient);
+
+  const latest = await client.get<{
+    id: number | string;
+    approver_uid: string;
+    approver_role: string;
+    decision: ApprovalDecision;
+    content_sha256: string;
+    approved_at: string;
+    expires_at: string | null;
+  }>(
+    `SELECT id, approver_uid, approver_role, decision, content_sha256, approved_at, expires_at
+     FROM publish_approvals
+     WHERE owner_uid = ? AND channel_id = ? AND content_id = ? AND platform = ?
+     ORDER BY id DESC
+     LIMIT 1`,
+    [params.ownerUid, params.channelId, params.contentId, params.platform],
+  );
+
+  if (!latest) {
+    throw new PublishApprovalError(
+      'APPROVAL_REQUIRED',
+      'Review Mode requires an explicit human approval record before publishing.',
+    );
+  }
+  assertHumanActor(latest.approver_uid, latest.approver_role, 'human');
+
+  if (latest.decision !== 'approved') {
+    throw new PublishApprovalError(
+      'APPROVAL_NOT_GRANTED',
+      `Latest review decision is "${latest.decision}". Explicit re-approval is required before publishing.`,
+    );
+  }
+  if (latest.content_sha256 !== params.contentSha256) {
+    throw new PublishApprovalError(
+      'APPROVAL_STALE_HASH',
+      'Video or metadata changed after approval. Re-approve the updated version before publishing.',
+      409,
+    );
+  }
+  if (latest.expires_at && Date.parse(latest.expires_at) <= Date.now()) {
+    throw new PublishApprovalError(
+      'APPROVAL_EXPIRED',
+      'Human publish approval has expired. Approve again before publishing.',
+    );
+  }
+
+  return {
+    approvalId: Number(latest.id),
     approverUid: latest.approver_uid,
     approvedAt: latest.approved_at,
   };

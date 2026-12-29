@@ -1,0 +1,70 @@
+{
+  "backupId": "stage3a-2026-12-26T08-29-00-670Z",
+  "createdAt": "2026-12-26T08:29:00.817Z",
+  "stage": "3A_local_backup_only",
+  "dbFile": "backups/stage3a-2026-12-26T08-29-00-670Z/studio.db",
+  "dbSizeBytes": 1216512,
+  "dbSha256": "b3ada1c6655053130e8722c52818d63b76216e527b927fccd043a892e2a47969",
+  "walCheckpointMode": "wal_checkpoint_truncate",
+  "walCheckpointResult": [
+    {
+      "busy": 0,
+      "log": 0,
+      "checkpointed": 0
+    }
+  ],
+  "walBytesBefore": 4120032,
+  "walBytesAfter": 0,
+  "integrityOk": true,
+  "integrityResult": [
+    {
+      "integrity_check": "ok"
+    }
+  ],
+  "foreignKeyViolations": 0,
+  "tableCount": 33,
+  "totalRows": 713,
+  "migrationsCount": 20,
+  "tableCounts": {
+    "admin_credentials": 0,
+    "agent_messages": 0,
+    "agent_runs": 19,
+    "ai_training_profiles": 0,
+    "analytics_snapshots": 0,
+    "audit_logs": 0,
+    "channels": 2,
+    "content_projects": 56,
+    "daily_reports": 1,
+    "data_deletion_requests": 0,
+    "knowledge_chunks": 0,
+    "media_assets": 0,
+    "model_providers_config": 0,
+    "niches": 28,
+    "notifications": 1,
+    "oauth_nonces": 0,
+    "platform_accounts": 2,
+    "published_posts": 10,
+    "publishing_jobs": 22,
+    "schema_migrations": 20,
+    "system_logs": 48,
+    "system_runtime_state": 1,
+    "tenant_members": 1,
+    "tenants": 1,
+    "training_examples": 0,
+    "trends": 458,
+    "usage_ledger": 38,
+    "user_settings": 1,
+    "users": 1,
+    "video_episodes": 0,
+    "video_templates": 3,
+    "voice_profiles": 0,
+    "worker_devices": 0
+  },
+  "mediaFileCount": 68,
+  "mediaTotalBytes": 107387386,
+  "exportsManifestFile": "backups/stage3a-2026-12-26T08-29-00-670Z/exports-manifest.json",
+  "exportsManifestSha256": "2118d88b34c93d29e5e1d3dd8bae12e4957279eea1a0ab588101669be5524992",
+  "appSecretPresentInEnv": false,
+  "appSecretLocalFileExists": true,
+  "externalNetworkCalls": 0
+}

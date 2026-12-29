@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import Database from 'better-sqlite3';
 import { S3Client, PutObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
 import { ROOT_DIR, config, redactSecrets } from '../config.ts';
+import { asDbClient, type DbClient } from '../db/client.ts';
 import { nowIso } from '../db.ts';
 import { getMediaStorageStatus, isObjectStorageConfigured, uploadBufferToObjectStorage } from './storage.ts';
 
@@ -614,6 +615,230 @@ export function reconcileOrphanedQueuedVideos(
     runPass();
   } else {
     db.transaction(runPass)();
+  }
+
+  return {
+    dryRun,
+    totalInspected: items.length,
+    movedToManualReview,
+    enqueuedRenderJobs,
+    items,
+  };
+}
+
+export async function getWorkerAndQueueHealthAsync(dbOrClient: Database.Database | DbClient) {
+  const client = asDbClient(dbOrClient);
+  const jobCountsRaw = await client.all<{ status: string; c: number | string }>(
+    'SELECT status, COUNT(*) as c FROM publishing_jobs GROUP BY status',
+  );
+  const jobsByStatus: Record<string, number> = {};
+  for (const row of jobCountsRaw) jobsByStatus[row.status] = Number(row.c || 0);
+
+  const orphanedRow = await client.get<{ c: number | string }>(
+    `SELECT COUNT(*) as c FROM content_projects p
+     WHERE p.status = 'queued'
+       AND NOT EXISTS (
+         SELECT 1 FROM publishing_jobs j
+         WHERE j.content_id = p.id
+           AND j.status IN ('pending', 'scheduled', 'running')
+       )`,
+  );
+  const orphanedQueuedCount = Number(orphanedRow?.c || 0);
+
+  const expiredRow = await client.get<{ c: number | string }>(
+    `SELECT COUNT(*) as c FROM publishing_jobs
+     WHERE execution_target = 'local_worker'
+       AND status = 'running'
+       AND lease_expires_at IS NOT NULL
+       AND lease_expires_at < ?`,
+    [nowIso()],
+  );
+  const expiredLeasesCount = Number(expiredRow?.c || 0);
+
+  const workers = await client.all<{ status: string; last_heartbeat_at: string | null }>(
+    "SELECT status, last_heartbeat_at FROM worker_devices WHERE status != 'revoked'",
+  );
+  const nowMs = Date.now();
+  const onlineWorkers = workers.filter(
+    (w) => w.last_heartbeat_at && nowMs - Date.parse(w.last_heartbeat_at) <= config.workerLeaseSeconds * 2 * 1000,
+  ).length;
+
+  const mediaStatus = getMediaStorageStatus();
+  const persistenceSummary = {
+    totalOperationalTables: OPERATIONAL_TABLE_INVENTORY.length,
+    firestoreSyncedTables: OPERATIONAL_TABLE_INVENTORY.filter((t) => t.syncedToFirestore).length,
+    sqliteOnlyTables: OPERATIONAL_TABLE_INVENTORY.filter((t) => !t.syncedToFirestore).length,
+    appSecretSource: config.appSecretSource,
+    appSecretWarning: config.appSecretWarning || null,
+    appSecretEphemeral: config.appSecretEphemeral,
+    mediaStorageProvider: mediaStatus.provider,
+    mediaStorageConfigured: mediaStatus.ready,
+    durableCloudDbVerified: false,
+    durableCloudMediaVerified: false,
+    note: 'SQLite runs on local disk until DATABASE_PATH points to durable storage or Cloud SQL migration is approved; S3/GCS cloud verification requires deployed bucket credentials.',
+  };
+
+  return {
+    checkedAt: nowIso(),
+    jobsByStatus,
+    orphanedQueuedCount,
+    expiredLeasesCount,
+    totalWorkers: workers.length,
+    onlineWorkers,
+    persistence: persistenceSummary,
+  };
+}
+
+export async function reconcileOrphanedQueuedVideosAsync(
+  dbOrClient: Database.Database | DbClient,
+  options?: { dryRun?: boolean; ownerUid?: string },
+): Promise<{
+  dryRun: boolean;
+  totalInspected: number;
+  movedToManualReview: number;
+  enqueuedRenderJobs: number;
+  items: OrphanReconciliationItem[];
+}> {
+  const client = asDbClient(dbOrClient);
+  const dryRun = options?.dryRun !== false;
+  const now = nowIso();
+  const nowMs = Date.now();
+  const params: unknown[] = [];
+  let ownerClause = '';
+  if (options?.ownerUid) {
+    ownerClause = 'AND p.owner_uid = ?';
+    params.push(options.ownerUid);
+  }
+
+  const rows = await client.all<{
+    id: number | string;
+    owner_uid: string;
+    channel_id: number | string;
+    channel_name: string | null;
+    platform: string | null;
+    scheduled_publish_at: string | null;
+    script_len: number | string;
+    rendered_path: string;
+    staged_url: string;
+    connected: number | string;
+  }>(
+    `SELECT p.id, p.owner_uid, p.channel_id, c.name as channel_name, c.platform,
+            p.scheduled_publish_at, LENGTH(COALESCE(p.script, '')) as script_len,
+            COALESCE(p.rendered_path, '') as rendered_path,
+            COALESCE(p.staged_video_url, '') as staged_url,
+            COALESCE(pa.connected, 0) as connected
+     FROM content_projects p
+     LEFT JOIN channels c ON c.id = p.channel_id
+     LEFT JOIN platform_accounts pa ON pa.channel_id = p.channel_id AND pa.owner_uid = p.owner_uid
+     WHERE p.status = 'queued'
+       ${ownerClause}
+       AND NOT EXISTS (
+         SELECT 1 FROM publishing_jobs j
+         WHERE j.content_id = p.id
+           AND j.status IN ('pending', 'scheduled', 'running', 'published')
+       )
+     ORDER BY p.channel_id, p.scheduled_publish_at, p.id`,
+    params,
+  );
+
+  const items: OrphanReconciliationItem[] = [];
+  let movedToManualReview = 0;
+  let enqueuedRenderJobs = 0;
+
+  const execute = async (tx: DbClient) => {
+    for (const r of rows) {
+      const contentId = Number(r.id);
+      const channelId = Number(r.channel_id);
+      const scriptLen = Number(r.script_len || 0);
+      const hasScript = scriptLen > 0;
+      const hasVideo = Boolean(r.rendered_path && r.rendered_path.trim());
+      const hasStaged = Boolean(r.staged_url && r.staged_url.trim());
+      const isPastDue = r.scheduled_publish_at ? Date.parse(r.scheduled_publish_at) < nowMs : false;
+      const channelConnected = Number(r.connected || 0) === 1;
+
+      let classification: OrphanReconciliationItem['classification'];
+      let actionTaken: string;
+
+      if (!hasScript) {
+        classification = isPastDue ? 'manual_review_past_due' : 'manual_review_empty_script';
+        actionTaken = dryRun
+          ? 'Would move to draft/pending_review with auto_publish=0 (missing script & asset; never auto-publish)'
+          : 'Moved to draft/pending_review with auto_publish=0 (preserved scheduled_publish_at)';
+        if (!dryRun) {
+          await tx.run(
+            `UPDATE content_projects
+             SET status = 'draft', approval_status = 'pending_review', auto_publish = 0, updated_at = ?
+             WHERE id = ? AND status = 'queued'`,
+            [now, contentId],
+          );
+          movedToManualReview += 1;
+        }
+      } else if (hasVideo || hasStaged) {
+        classification = 'ready_unconnected_channel';
+        actionTaken = dryRun
+          ? 'Would mark ready with auto_publish=0 for manual review'
+          : 'Marked ready with auto_publish=0 for manual review';
+        if (!dryRun) {
+          await tx.run(
+            `UPDATE content_projects
+             SET status = 'ready', auto_publish = 0, updated_at = ?
+             WHERE id = ? AND status = 'queued'`,
+            [now, contentId],
+          );
+          movedToManualReview += 1;
+        }
+      } else {
+        classification = 'recoverable_render_job';
+        actionTaken = dryRun
+          ? 'Would enqueue deterministic render job (no auto-publish)'
+          : 'Enqueued deterministic render job (no auto-publish)';
+        if (!dryRun) {
+          const hash = crypto
+            .createHash('sha256')
+            .update(`${r.owner_uid}|${channelId}|${contentId}|${r.platform || 'any'}|render|reconcile`)
+            .digest('hex')
+            .slice(0, 24);
+          const idempotencyKey = `idk_render_${channelId}_${contentId}_${hash}`;
+          const insertJobSql =
+            tx.dialect === 'postgres'
+              ? `INSERT INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, scheduled_at, idempotency_key, created_at, updated_at)
+                 VALUES (?, ?, ?, 'render', 'pending', 'reconciled_render', 0, ?, ?, ?, ?)
+                 ON CONFLICT DO NOTHING`
+              : `INSERT OR IGNORE INTO publishing_jobs (owner_uid, channel_id, content_id, job_type, status, stage, progress, scheduled_at, idempotency_key, created_at, updated_at)
+                 VALUES (?, ?, ?, 'render', 'pending', 'reconciled_render', 0, ?, ?, ?, ?)`;
+          const ins = await tx.run(insertJobSql, [
+            r.owner_uid,
+            channelId,
+            contentId,
+            r.scheduled_publish_at || null,
+            idempotencyKey,
+            now,
+            now,
+          ]);
+          if (ins.changes > 0) enqueuedRenderJobs += 1;
+        }
+      }
+
+      items.push({
+        contentId,
+        channelId,
+        channelName: r.channel_name || `channel-${channelId}`,
+        platform: r.platform || 'unknown',
+        scheduledPublishAt: r.scheduled_publish_at,
+        scriptLength: scriptLen,
+        hasRenderedVideo: hasVideo,
+        hasStagedUrl: hasStaged,
+        channelConnected,
+        classification,
+        actionTaken,
+      });
+    }
+  };
+
+  if (dryRun) {
+    await execute(client);
+  } else {
+    await client.transaction(execute);
   }
 
   return {

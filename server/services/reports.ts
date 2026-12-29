@@ -3,6 +3,7 @@ import tls from 'node:tls';
 import type Database from 'better-sqlite3';
 import { config, redactSecrets } from '../config.ts';
 import { createNotification, nowIso } from '../db.ts';
+import { asDbClient, type DbClient } from '../db/client.ts';
 import { normalizeTimezone } from './timezone.ts';
 
 export const DAILY_REPORT_TIMEZONE = 'Asia/Kolkata';
@@ -527,7 +528,7 @@ export async function deliverReportEmail(params: {
 }
 
 export async function dispatchDailyReportForOwner(
-  db: Database.Database,
+  db: Database.Database | DbClient,
   params: {
     ownerUid: string;
     tenantId?: string;
@@ -548,14 +549,20 @@ export async function dispatchDailyReportForOwner(
   digest: DailyReportDigest;
   error?: string;
 }> {
-  const settingsRow = db
-    .prepare('SELECT timezone, report_email FROM user_settings WHERE owner_uid = ?')
-    .get(params.ownerUid) as { timezone?: string; report_email?: string } | undefined;
+  if ('dialect' in db) {
+    throw Object.assign(new Error('Daily report digest builder requires SQLite adapter until buildDailyReportDigest async migration completes.'), { status: 501 });
+  }
+  const client = asDbClient(db);
+  const settingsRow = await client.get<{ timezone?: string; report_email?: string }>(
+    'SELECT timezone, report_email FROM user_settings WHERE owner_uid = ?',
+    [params.ownerUid],
+  );
   const timezone = normalizeTimezone(params.timezone || settingsRow?.timezone, 'Asia/Kolkata');
   const reportDate = params.reportDate || getDateStringInTimeZone(new Date(), timezone);
-  const userRow = db
-    .prepare('SELECT email FROM users WHERE uid = ?')
-    .get(params.ownerUid) as { email?: string } | undefined;
+  const userRow = await client.get<{ email?: string }>(
+    'SELECT email FROM users WHERE uid = ?',
+    [params.ownerUid],
+  );
   const deliveryMode = getConfiguredReportDeliveryMode();
   const recipientEmail = (
     params.recipientEmail ||
@@ -591,40 +598,22 @@ export async function dispatchDailyReportForOwner(
   const ts = nowIso();
   const staleLockIso = new Date(Date.now() - 5 * 60_000).toISOString();
 
-  // Atomic DB claim prevents concurrent duplicate dispatches for the same (owner_uid, report_date).
-  const claim = db.transaction((): 'claimed' | 'already_done' | 'locked' => {
-    const existing = db
-      .prepare(
-        'SELECT id, delivery_status, locked_at, attempts FROM daily_reports WHERE owner_uid = ? AND report_date = ? LIMIT 1',
-      )
-      .get(params.ownerUid, reportDate) as
-      | { id: number; delivery_status: string; locked_at: string | null; attempts: number }
-      | undefined;
+  // Atomic DB claim prevents concurrent duplicate dispatches for the same (owner_uid, report_date),
+  // including first-time inserts under PostgreSQL READ COMMITTED isolation.
+  const claim = await client.transaction(async (tx): Promise<'claimed' | 'already_done' | 'locked'> => {
+    const insertSql =
+      tx.dialect === 'postgres'
+        ? `INSERT INTO daily_reports (
+             tenant_id, owner_uid, report_date, timezone, recipient_email, subject,
+             summary_json, delivery_status, delivery_provider, attempts, locked_at, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', '', 1, ?, ?, ?)
+           ON CONFLICT (owner_uid, report_date) DO NOTHING`
+        : `INSERT OR IGNORE INTO daily_reports (
+             tenant_id, owner_uid, report_date, timezone, recipient_email, subject,
+             summary_json, delivery_status, delivery_provider, attempts, locked_at, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', '', 1, ?, ?, ?)`;
 
-    if (existing) {
-      if (['sent', 'delivered', 'stored_in_app'].includes(existing.delivery_status) && !params.force) {
-        return 'already_done';
-      }
-      if (existing.delivery_status === 'pending' && existing.locked_at && existing.locked_at >= staleLockIso && !params.force) {
-        return 'locked';
-      }
-      db.prepare(
-        `UPDATE daily_reports
-         SET delivery_status = 'pending',
-             locked_at = ?,
-             attempts = attempts + 1,
-             updated_at = ?
-         WHERE id = ?`,
-      ).run(ts, ts, existing.id);
-      return 'claimed';
-    }
-
-    db.prepare(
-      `INSERT INTO daily_reports (
-         tenant_id, owner_uid, report_date, timezone, recipient_email, subject,
-         summary_json, delivery_status, delivery_provider, attempts, locked_at, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', '', 1, ?, ?, ?)`,
-    ).run(
+    const inserted = await tx.run(insertSql, [
       params.tenantId || digest.tenantId,
       params.ownerUid,
       reportDate,
@@ -635,9 +624,40 @@ export async function dispatchDailyReportForOwner(
       ts,
       ts,
       ts,
+    ]);
+    if (inserted.changes > 0) {
+      return 'claimed';
+    }
+
+    const selectSql =
+      tx.dialect === 'postgres'
+        ? 'SELECT id, delivery_status, locked_at, attempts FROM daily_reports WHERE owner_uid = ? AND report_date = ? LIMIT 1 FOR UPDATE'
+        : 'SELECT id, delivery_status, locked_at, attempts FROM daily_reports WHERE owner_uid = ? AND report_date = ? LIMIT 1';
+    const existing = await tx.get<{ id: number; delivery_status: string; locked_at: string | null; attempts: number }>(
+      selectSql,
+      [params.ownerUid, reportDate],
+    );
+    if (!existing) {
+      return 'locked';
+    }
+
+    if (['sent', 'delivered', 'stored_in_app'].includes(existing.delivery_status) && !params.force) {
+      return 'already_done';
+    }
+    if (existing.delivery_status === 'pending' && existing.locked_at && existing.locked_at >= staleLockIso && !params.force) {
+      return 'locked';
+    }
+    await tx.run(
+      `UPDATE daily_reports
+       SET delivery_status = 'pending',
+           locked_at = ?,
+           attempts = attempts + 1,
+           updated_at = ?
+       WHERE id = ?`,
+      [ts, ts, existing.id],
     );
     return 'claimed';
-  })();
+  });
 
   if (claim === 'already_done') {
     return {
@@ -668,7 +688,7 @@ export async function dispatchDailyReportForOwner(
     const finalStatus: 'sent' | 'stored_in_app' = delivered.provider === 'in_app' ? 'stored_in_app' : 'sent';
     const doneTs = nowIso();
 
-    db.prepare(
+    await client.run(
       `UPDATE daily_reports
        SET tenant_id = ?,
            timezone = ?,
@@ -682,30 +702,31 @@ export async function dispatchDailyReportForOwner(
            sent_at = ?,
            updated_at = ?
        WHERE owner_uid = ? AND report_date = ?`,
-    ).run(
-      params.tenantId || digest.tenantId,
-      timezone,
-      effectiveRecipient,
-      digest.subject,
-      JSON.stringify({
-        publishedCount: digest.publishedCount,
-        draftsCount: digest.draftsCount,
-        readyCount: digest.readyCount,
-        failedJobsCount: digest.failedJobsCount,
-        qualityBlockedCount: digest.qualityBlockedCount,
-        usageUnits: digest.usageUnits,
-        onlineWorkers: digest.onlineWorkers,
-        totalWorkers: digest.totalWorkers,
-        publishedItems: digest.publishedItems.slice(0, 15),
-        failedItems: digest.failedItems.slice(0, 15),
-        textBody: digest.textBody.slice(0, 8000),
-      }),
-      finalStatus,
-      delivered.provider,
-      finalStatus === 'sent' ? doneTs : null,
-      doneTs,
-      params.ownerUid,
-      reportDate,
+      [
+        params.tenantId || digest.tenantId,
+        timezone,
+        effectiveRecipient,
+        digest.subject,
+        JSON.stringify({
+          publishedCount: digest.publishedCount,
+          draftsCount: digest.draftsCount,
+          readyCount: digest.readyCount,
+          failedJobsCount: digest.failedJobsCount,
+          qualityBlockedCount: digest.qualityBlockedCount,
+          usageUnits: digest.usageUnits,
+          onlineWorkers: digest.onlineWorkers,
+          totalWorkers: digest.totalWorkers,
+          publishedItems: digest.publishedItems.slice(0, 15),
+          failedItems: digest.failedItems.slice(0, 15),
+          textBody: digest.textBody.slice(0, 8000),
+        }),
+        finalStatus,
+        delivered.provider,
+        finalStatus === 'sent' ? doneTs : null,
+        doneTs,
+        params.ownerUid,
+        reportDate,
+      ],
     );
 
     createNotification(db, {
@@ -734,7 +755,7 @@ export async function dispatchDailyReportForOwner(
     };
   } catch (err) {
     const msg = redactSecrets(err);
-    db.prepare(
+    await client.run(
       `UPDATE daily_reports
        SET delivery_status = 'failed',
            error_message = ?,
@@ -742,17 +763,18 @@ export async function dispatchDailyReportForOwner(
            locked_at = NULL,
            updated_at = ?
        WHERE owner_uid = ? AND report_date = ?`,
-    ).run(
-      msg.slice(0, 500),
-      JSON.stringify({
-        publishedCount: digest.publishedCount,
-        readyCount: digest.readyCount,
-        draftsCount: digest.draftsCount,
-        failedJobsCount: digest.failedJobsCount,
-      }),
-      nowIso(),
-      params.ownerUid,
-      reportDate,
+      [
+        msg.slice(0, 500),
+        JSON.stringify({
+          publishedCount: digest.publishedCount,
+          readyCount: digest.readyCount,
+          draftsCount: digest.draftsCount,
+          failedJobsCount: digest.failedJobsCount,
+        }),
+        nowIso(),
+        params.ownerUid,
+        reportDate,
+      ],
     );
     return {
       status: 'failed',
@@ -767,26 +789,25 @@ export async function dispatchDailyReportForOwner(
 }
 
 export async function dispatchDueMorningReportsIST(
-  db: Database.Database,
+  db: Database.Database | DbClient,
   nowDate: Date = new Date(),
   options?: { maxRetries?: number },
 ): Promise<number> {
-  if (!db.open || reportDispatchInFlight) return 0;
+  if (('dialect' in db ? false : !db.open) || reportDispatchInFlight) return 0;
   reportDispatchInFlight = true;
   const maxRetries = Math.max(1, Math.min(5, options?.maxRetries ?? 3));
+  const client = asDbClient(db);
 
   try {
-    const owners = db
-      .prepare(
-        `SELECT u.uid,
-                COALESCE(NULLIF(TRIM(us.timezone), ''), 'Asia/Kolkata') AS timezone,
-                COALESCE(NULLIF(TRIM(us.report_email), ''), NULLIF(TRIM(u.email), ''), 'in-app-cloud-digest') AS target_email
-         FROM users u
-         LEFT JOIN user_settings us ON us.owner_uid = u.uid
-         WHERE COALESCE(us.daily_report_enabled, 1) = 1
-         LIMIT 50`,
-      )
-      .all() as Array<{ uid: string; timezone: string; target_email: string }>;
+    const owners = await client.all<{ uid: string; timezone: string; target_email: string }>(
+      `SELECT u.uid,
+              COALESCE(NULLIF(TRIM(us.timezone), ''), 'Asia/Kolkata') AS timezone,
+              COALESCE(NULLIF(TRIM(us.report_email), ''), NULLIF(TRIM(u.email), ''), 'in-app-cloud-digest') AS target_email
+       FROM users u
+       LEFT JOIN user_settings us ON us.owner_uid = u.uid
+       WHERE COALESCE(us.daily_report_enabled, 1) = 1
+       LIMIT 50`,
+    );
 
     let sentCount = 0;
     for (const owner of owners) {
@@ -795,9 +816,10 @@ export async function dispatchDueMorningReportsIST(
       if (hour < DAILY_REPORT_HOUR) continue;
 
       const reportDate = getDateStringInTimeZone(nowDate, tz);
-      const existing = db
-        .prepare('SELECT delivery_status, attempts FROM daily_reports WHERE owner_uid = ? AND report_date = ? LIMIT 1')
-        .get(owner.uid, reportDate) as { delivery_status: string; attempts: number } | undefined;
+      const existing = await client.get<{ delivery_status: string; attempts: number }>(
+        'SELECT delivery_status, attempts FROM daily_reports WHERE owner_uid = ? AND report_date = ? LIMIT 1',
+        [owner.uid, reportDate],
+      );
 
       if (existing) {
         if (['sent', 'delivered', 'stored_in_app', 'pending', 'skipped'].includes(existing.delivery_status)) {

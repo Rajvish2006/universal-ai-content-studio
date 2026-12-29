@@ -1,7 +1,6 @@
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
-import type { DbClient } from '../db/client.ts';
-import { SqliteAsyncAdapter } from '../db/client.ts';
+import { asDbClient, type DbClient } from '../db/client.ts';
 
 export interface ClaimedQueueJob {
   id: number;
@@ -28,9 +27,6 @@ export interface ClaimOptions {
   now?: Date;
 }
 
-function asDbClient(dbOrClient: Database.Database | DbClient): DbClient {
-  return 'dialect' in dbOrClient ? dbOrClient : new SqliteAsyncAdapter(dbOrClient);
-}
 
 function ensureQueueColumnsSqlite(db: Database.Database): void {
   const cols = new Set(

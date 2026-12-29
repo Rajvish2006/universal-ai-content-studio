@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 import { config, redactSecrets, validateOllamaUrl } from '../config.ts';
 import { nowIso } from '../db.ts';
+import { asDbClient, type DbClient } from '../db/client.ts';
 import { type DnsLookupFn, validateExternalUrlWithDns } from '../urlValidation.ts';
 
 export { validateOllamaUrl };
@@ -234,9 +235,10 @@ export async function probeOllamaModels(
  * 4) Local Ollama daemon + installed model catalog
  */
 export async function checkConnectivity(
-  db: Database.Database,
+  db: Database.Database | DbClient,
   options: ConnectivityProbeOptions = {},
 ): Promise<ConnectivitySnapshot> {
+  const client = asDbClient(db);
   const nowMs = Date.now();
   if (!options.force && lastCachedSnapshot && nowMs - lastCachedAtMs < DEFAULT_CACHE_TTL_MS) {
     return lastCachedSnapshot;
@@ -244,7 +246,22 @@ export async function checkConnectivity(
 
   const fetchFn = options.fetchFn || fetch;
   const timeoutMs = Math.max(1000, Math.min(10000, Number(options.timeoutMs) || 3500));
-  const prevState = getRuntimeState(db);
+  const prevState = 'dialect' in db
+    ? ((await client.get<RuntimeStateRow>('SELECT * FROM system_runtime_state WHERE id = 1')) || {
+        id: 1,
+        internet_online: 1,
+        youtube_api_status: 'unknown',
+        instagram_api_status: 'unknown',
+        ollama_online: 0,
+        ollama_url: '',
+        ollama_models_json: '[]',
+        automation_state: 'running' as AutomationState,
+        last_connectivity_check_at: null,
+        last_internet_recovery_at: null,
+        last_error: null,
+        updated_at: nowIso(),
+      })
+    : getRuntimeState(db);
   const wasOffline = prevState.internet_online === 0;
   const rawOllamaTarget =
     options.ollamaUrl ||
@@ -292,32 +309,47 @@ export async function checkConnectivity(
     recovered_from_offline: recoveredFromOffline,
   };
 
-  if (db.open) {
-    db.prepare(
+  if ('dialect' in db || db.open) {
+    const seedSql =
+      client.dialect === 'postgres'
+        ? `INSERT INTO system_runtime_state (
+             id, automation_state, internet_online, youtube_api_status, instagram_api_status,
+             ollama_online, ollama_url, ollama_models_json, updated_at
+           ) VALUES (1, 'running', 0, 'unknown', 'unknown', 0, ?, '[]'::jsonb, ?)
+           ON CONFLICT (id) DO NOTHING`
+        : `INSERT OR IGNORE INTO system_runtime_state (
+             id, automation_state, internet_online, youtube_api_status, instagram_api_status,
+             ollama_online, ollama_url, ollama_models_json, updated_at
+           ) VALUES (1, 'running', 0, 'unknown', 'unknown', 0, ?, '[]', ?)`;
+    await client.run(seedSql, [config.ollamaUrl || '', checkedAt]);
+
+    const modelsExpr = client.dialect === 'postgres' ? '?::jsonb' : '?';
+    await client.run(
       `UPDATE system_runtime_state
        SET internet_online = ?,
            youtube_api_status = ?,
            instagram_api_status = ?,
            ollama_online = ?,
            ollama_url = ?,
-           ollama_models_json = ?,
+           ollama_models_json = ${modelsExpr},
            last_connectivity_check_at = ?,
            last_internet_recovery_at = CASE WHEN ? = 1 THEN ? ELSE last_internet_recovery_at END,
            last_error = ?,
            updated_at = ?
        WHERE id = 1`,
-    ).run(
-      snapshot.internet_online ? 1 : 0,
-      snapshot.youtube_api_status,
-      snapshot.instagram_api_status,
-      snapshot.ollama_online ? 1 : 0,
-      snapshot.ollama_url,
-      JSON.stringify(snapshot.ollama_models),
-      checkedAt,
-      recoveredFromOffline ? 1 : 0,
-      checkedAt,
-      ollamaInfo.online ? null : ollamaInfo.error,
-      checkedAt,
+      [
+        snapshot.internet_online ? 1 : 0,
+        snapshot.youtube_api_status,
+        snapshot.instagram_api_status,
+        snapshot.ollama_online ? 1 : 0,
+        snapshot.ollama_url,
+        JSON.stringify(snapshot.ollama_models),
+        checkedAt,
+        recoveredFromOffline ? 1 : 0,
+        checkedAt,
+        ollamaInfo.online ? null : ollamaInfo.error,
+        checkedAt,
+      ],
     );
   }
 

@@ -25,6 +25,10 @@
   --err-text: #b91c1c;
   --err-bg: #fef2f2;
   --err-border: #fecaca;
+  --radius-sm: 6px;
+  --radius-control: 8px;
+  --radius-card: 12px;
+  --radius-pill: 999px;
   font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   color: var(--text-primary);
   background: var(--bg-canvas);
@@ -96,7 +100,7 @@ button {
 .brand-mark {
   width: 36px;
   height: 36px;
-  border-radius: 10px;
+  border-radius: var(--radius-control);
   background: var(--accent);
   color: #ffffff;
   display: grid;
@@ -134,7 +138,7 @@ button {
   margin: 0 2px 18px;
   background: var(--bg-subtle);
   border: 1px solid var(--border-subtle);
-  border-radius: 10px;
+  border-radius: var(--radius-control);
   display: flex;
   align-items: center;
   gap: 10px;
@@ -146,7 +150,7 @@ button {
 .top-avatar {
   width: 34px;
   height: 34px;
-  border-radius: 9px;
+  border-radius: var(--radius-control);
   display: grid;
   place-items: center;
   background: var(--accent-soft);
@@ -201,7 +205,7 @@ button {
   min-height: 40px;
   border: 1px solid transparent;
   background: transparent;
-  border-radius: 8px;
+  border-radius: var(--radius-control);
   display: flex;
   align-items: center;
   gap: 10px;
@@ -249,7 +253,7 @@ button {
 .safety-card {
   background: var(--bg-subtle);
   border: 1px solid var(--border-subtle);
-  border-radius: 10px;
+  border-radius: var(--radius-control);
   padding: 11px 12px;
 }
 
@@ -278,19 +282,22 @@ button {
 }
 
 .logout-btn {
-  border: 1px solid var(--border-subtle);
+  min-height: 32px;
+  border: 1px solid var(--border-strong);
   background: var(--bg-surface);
-  color: var(--text-secondary);
-  border-radius: 7px;
-  padding: 5px 9px;
-  font-size: 12px;
-  font-weight: 500;
+  color: var(--text-primary);
+  border-radius: var(--radius-control);
+  padding: 0 11px;
+  font-size: 12.5px;
+  font-weight: 600;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  justify-content: center;
+  gap: 6px;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
-.logout-btn:hover {
+.logout-btn:hover:not(:disabled) {
   background: var(--err-bg);
   border-color: var(--err-border);
   color: var(--err-text);
@@ -375,7 +382,7 @@ button {
 /* Buttons */
 .button {
   min-height: 38px;
-  border-radius: 8px;
+  border-radius: var(--radius-control);
   padding: 0 14px;
   display: inline-flex;
   align-items: center;
@@ -434,6 +441,17 @@ button {
   background: #fee2e2;
 }
 
+.button.danger {
+  background: var(--err-text);
+  color: #ffffff;
+  border-color: var(--err-text);
+}
+
+.button.danger:hover:not(:disabled) {
+  background: #991b1b;
+  border-color: #991b1b;
+}
+
 .button.sm {
   min-height: 32px;
   padding: 0 11px;
@@ -444,48 +462,64 @@ button {
   width: 100%;
 }
 
-.text-button {
+.text-button,
+.delete-link {
+  min-height: 32px;
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  background: none;
+  background: transparent;
   border: 0;
-  color: var(--accent);
+  border-radius: var(--radius-control);
   font-size: 13px;
   font-weight: 600;
-  padding: 4px 2px;
+  padding: 4px 6px;
 }
 
-.text-button:hover {
-  text-decoration: underline;
+.text-button {
+  color: var(--accent);
 }
 
 .delete-link {
   color: var(--err-text);
-  background: transparent;
-  border: 0;
-  font-size: 13px;
-  font-weight: 500;
-  padding: 4px 6px;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
 }
 
+.text-button:hover:not(:disabled),
 .delete-link:hover:not(:disabled) {
   text-decoration: underline;
 }
 
+.text-button:disabled,
 .delete-link:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+
+.button:focus-visible,
+.text-button:focus-visible,
+.delete-link:focus-visible,
+.nav-item:focus-visible,
+.subtab:focus-visible,
+.auth-tab:focus-visible,
+.logout-btn:focus-visible,
+.google-btn:focus-visible,
+.mic-btn:focus-visible,
+.preset-btn:focus-visible,
+.quick-prompt-btn:focus-visible,
+.danger-btn:focus-visible,
+.stop-gen-btn:focus-visible,
+.studio-scene-pill:focus-visible,
+.mobile-close:focus-visible,
+.mobile-menu:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 /* Flat Editorial Cards & Panels */
 .panel {
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
-  border-radius: 12px;
+  border-radius: var(--radius-card);
   padding: 20px;
 }
 
@@ -513,7 +547,7 @@ button {
 .hero-strip {
   padding: 18px 20px;
   border: 1px solid var(--border-subtle);
-  border-radius: 12px;
+  border-radius: var(--radius-card);
   background: var(--bg-surface);
   display: flex;
   justify-content: space-between;
@@ -532,7 +566,7 @@ button {
 .hero-icon {
   width: 42px;
   height: 42px;
-  border-radius: 10px;
+  border-radius: var(--radius-control);
   background: var(--accent-soft);
   color: var(--accent);
   display: grid;
@@ -570,7 +604,7 @@ button {
 .stat-card {
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
-  border-radius: 12px;
+  border-radius: var(--radius-card);
   padding: 16px 18px;
 }
 
@@ -606,7 +640,7 @@ button {
   padding: 4px;
   background: var(--bg-muted);
   border: 1px solid var(--border-subtle);
-  border-radius: 10px;
+  border-radius: var(--radius-control);
   margin-bottom: 18px;
   flex-wrap: wrap;
 }
@@ -615,7 +649,7 @@ button {
   min-height: 34px;
   padding: 0 14px;
   border: 0;
-  border-radius: 7px;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text-secondary);
   font-size: 13px;
@@ -636,7 +670,7 @@ button {
   font-size: 12.5px;
   font-weight: 600;
   padding: 3px 9px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
   background: var(--bg-subtle);
   color: var(--text-secondary);
@@ -677,7 +711,7 @@ button {
 .error-banner {
   background: var(--err-bg);
   border: 1px solid var(--err-border);
-  border-radius: 9px;
+  border-radius: var(--radius-control);
   color: var(--err-text);
   padding: 11px 14px;
   font-size: 13.5px;
@@ -693,7 +727,7 @@ button {
   gap: 10px;
   background: var(--warn-bg);
   border: 1px solid var(--warn-border);
-  border-radius: 9px;
+  border-radius: var(--radius-control);
   padding: 11px 14px;
   color: var(--warn-text);
   font-size: 13px;
@@ -714,7 +748,7 @@ button {
   border: 1px solid var(--ok-border);
   color: var(--ok-text);
   padding: 11px 16px;
-  border-radius: 9px;
+  border-radius: var(--radius-control);
   display: flex;
   align-items: center;
   gap: 8px;
@@ -761,7 +795,7 @@ button {
   line-height: 1.5;
   background: var(--bg-subtle);
   border: 1px solid var(--border-subtle);
-  border-radius: 8px;
+  border-radius: var(--radius-control);
   padding: 9px 12px;
   margin-bottom: 12px;
 }
@@ -788,7 +822,7 @@ textarea {
   min-height: 38px;
   border: 1px solid var(--border-strong);
   background: var(--bg-surface);
-  border-radius: 8px;
+  border-radius: var(--radius-control);
   color: var(--text-primary);
   padding: 7px 11px;
   outline: none;
@@ -853,7 +887,7 @@ textarea {
 .channel-card {
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
-  border-radius: 12px;
+  border-radius: var(--radius-card);
   padding: 18px;
   display: grid;
   gap: 12px;
@@ -869,7 +903,7 @@ textarea {
 .channel-logo {
   width: 36px;
   height: 36px;
-  border-radius: 9px;
+  border-radius: var(--radius-control);
   display: grid;
   place-items: center;
   font-size: 15px;
@@ -928,7 +962,7 @@ textarea {
 .empty-icon {
   width: 40px;
   height: 40px;
-  border-radius: 10px;
+  border-radius: var(--radius-control);
   background: var(--bg-muted);
   color: var(--accent);
   display: grid;
@@ -999,9 +1033,9 @@ textarea {
   .mobile-menu {
     display: inline-grid;
     place-items: center;
-    background: transparent;
-    border: 1px solid var(--border-subtle);
-    border-radius: 7px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-control);
     width: 34px;
     height: 34px;
     color: var(--text-primary);
@@ -1082,7 +1116,7 @@ textarea {
   background: #fef2f2;
   border: 1px solid #f87171;
   color: #991b1b;
-  border-radius: 10px;
+  border-radius: var(--radius-control);
   padding: 12px 16px;
   margin-bottom: 16px;
   display: flex;
@@ -1106,7 +1140,7 @@ textarea {
   overflow-y: auto;
   background: var(--bg-surface);
   border: 1px solid var(--border-strong);
-  border-radius: 12px;
+  border-radius: var(--radius-card);
   box-shadow: 0 14px 36px rgba(15, 23, 42, 0.14);
   z-index: 60;
   padding: 12px;
@@ -1116,7 +1150,7 @@ textarea {
 
 .notif-item {
   border: 1px solid var(--border-subtle);
-  border-radius: 8px;
+  border-radius: var(--radius-control);
   padding: 9px 11px;
   background: var(--bg-subtle);
   display: grid;
@@ -1138,7 +1172,7 @@ textarea {
 .worker-card {
   background: var(--bg-subtle);
   border: 1px solid var(--border-subtle);
-  border-radius: 10px;
+  border-radius: var(--radius-control);
   padding: 14px;
   display: grid;
   gap: 10px;
@@ -1170,7 +1204,7 @@ textarea {
   line-height: 1.5;
   background: #0f172a;
   color: #e2e8f0;
-  border-radius: 8px;
+  border-radius: var(--radius-control);
   padding: 12px;
   overflow-x: auto;
   white-space: pre-wrap;
@@ -1179,7 +1213,7 @@ textarea {
 
 .quality-box {
   border: 1px solid var(--border-subtle);
-  border-radius: 8px;
+  border-radius: var(--radius-control);
   padding: 10px 12px;
   background: var(--bg-subtle);
   display: grid;
@@ -1189,7 +1223,7 @@ textarea {
 .thumb-preview {
   width: 240px;
   max-width: 100%;
-  border-radius: 8px;
+  border-radius: var(--radius-control);
   border: 1px solid var(--border-subtle);
   display: block;
 }

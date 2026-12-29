@@ -1,6 +1,5 @@
 import type Database from 'better-sqlite3';
-import type { DbClient } from '../db/client.ts';
-import { SqliteAsyncAdapter } from '../db/client.ts';
+import { asDbClient, type DbClient } from '../db/client.ts';
 
 export type ResourceKey =
   | 'neon_db_bytes'
@@ -137,10 +136,6 @@ export function ensureResourceUsageTableSync(db: Database.Database): void {
   `);
 }
 
-function asDbClient(dbOrClient: Database.Database | DbClient): DbClient {
-  if ('dialect' in dbOrClient) return dbOrClient;
-  return new SqliteAsyncAdapter(dbOrClient);
-}
 
 function buildStatus(
   periodYm: string,
@@ -231,23 +226,36 @@ export async function recordResourceUsage(
   let finalStatus!: ResourceUsageStatus;
 
   await client.transaction(async (tx) => {
+    const internalLimit = Number(spec.internalLimit);
+    const providerLimit = Number(spec.providerLimit);
+
+    const seedSql =
+      tx.dialect === 'postgres'
+        ? `INSERT INTO resource_usage_monthly
+            (period_ym, resource_key, used_value, internal_limit, provider_limit, alert_80_sent, limit_paused, updated_at)
+           VALUES (?, ?, 0, ?, ?, 0, 0, ?)
+           ON CONFLICT (period_ym, resource_key) DO NOTHING`
+        : `INSERT OR IGNORE INTO resource_usage_monthly
+            (period_ym, resource_key, used_value, internal_limit, provider_limit, alert_80_sent, limit_paused, updated_at)
+           VALUES (?, ?, 0, ?, ?, 0, 0, ?)`;
+    await tx.run(seedSql, [periodYm, key, internalLimit, providerLimit, now]);
+
+    const selectSql =
+      tx.dialect === 'postgres'
+        ? 'SELECT used_value, internal_limit, provider_limit, alert_80_sent, limit_paused FROM resource_usage_monthly WHERE period_ym = ? AND resource_key = ? FOR UPDATE'
+        : 'SELECT used_value, internal_limit, provider_limit, alert_80_sent, limit_paused FROM resource_usage_monthly WHERE period_ym = ? AND resource_key = ?';
     const existing = await tx.get<{
       used_value: number;
       internal_limit: number;
       provider_limit: number;
       alert_80_sent: number;
       limit_paused: number;
-    }>(
-      'SELECT used_value, internal_limit, provider_limit, alert_80_sent, limit_paused FROM resource_usage_monthly WHERE period_ym = ? AND resource_key = ?',
-      [periodYm, key],
-    );
+    }>(selectSql, [periodYm, key]);
 
     const prevUsed = Number(existing?.used_value || 0);
     const prevAlert = Number(existing?.alert_80_sent || 0) === 1;
     const prevPaused = Number(existing?.limit_paused || 0) === 1;
     const nextUsed = prevUsed + safeDelta;
-    const internalLimit = Number(spec.internalLimit);
-    const providerLimit = Number(spec.providerLimit);
 
     const hitWarning = nextUsed >= internalLimit * 0.8;
     const hitLimit = nextUsed >= internalLimit;
@@ -258,21 +266,12 @@ export async function recordResourceUsage(
     const nextAlert = prevAlert || hitWarning ? 1 : 0;
     const nextPaused = prevPaused || hitLimit ? 1 : 0;
 
-    if (existing) {
-      await tx.run(
-        `UPDATE resource_usage_monthly
-         SET used_value = ?, internal_limit = ?, provider_limit = ?, alert_80_sent = ?, limit_paused = ?, updated_at = ?
-         WHERE period_ym = ? AND resource_key = ?`,
-        [nextUsed, internalLimit, providerLimit, nextAlert, nextPaused, now, periodYm, key],
-      );
-    } else {
-      await tx.run(
-        `INSERT INTO resource_usage_monthly
-          (period_ym, resource_key, used_value, internal_limit, provider_limit, alert_80_sent, limit_paused, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [periodYm, key, nextUsed, internalLimit, providerLimit, nextAlert, nextPaused, now],
-      );
-    }
+    await tx.run(
+      `UPDATE resource_usage_monthly
+       SET used_value = ?, internal_limit = ?, provider_limit = ?, alert_80_sent = ?, limit_paused = ?, updated_at = ?
+       WHERE period_ym = ? AND resource_key = ?`,
+      [nextUsed, internalLimit, providerLimit, nextAlert, nextPaused, now, periodYm, key],
+    );
 
     finalStatus = buildStatus(periodYm, spec, {
       used_value: nextUsed,

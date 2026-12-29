@@ -7,6 +7,7 @@ import { GoogleGenAI } from '@google/genai';
 import type Database from 'better-sqlite3';
 import { ASSETS_DIR, EXPORTS_DIR, config, redactSecrets } from '../config.ts';
 import { addOwnerLog, nowIso } from '../db.ts';
+import { asDbClient, type DbClient } from '../db/client.ts';
 import { resolveConfinedStudioFile, resolveSafePath } from '../security.ts';
 import {
   generateSynchronizedSceneVisuals,
@@ -1401,8 +1402,83 @@ function buildSceneZoompanFilter(sceneIndex: number, zoomStep: number, width = 1
   return `zoompan=z='min(1.12,1.04+0.015*it)':d=1:x='(iw-iw/zoom)*min(0.9,max(0.1,0.85-0.14*it))':y='(ih-ih/zoom)*0.42':s=${size}:fps=24,fps=24,format=yuv420p,setsar=1,settb=1/24`;
 }
 
+export interface RenderDbWriteFlushResult {
+  totalEnqueued: number;
+  criticalErrors: string[];
+  nonCriticalErrors: string[];
+}
+
+export interface RenderDbWriteTracker {
+  enqueue(promise: Promise<unknown>, label: string, critical?: boolean): void;
+  recordSyncFailure(label: string, error: unknown): void;
+  getSnapshot(): RenderDbWriteFlushResult & { inFlight: number };
+  flushAndAssert(): Promise<RenderDbWriteFlushResult>;
+}
+
+/**
+ * Tracks every asynchronous DB write during a render job without discarding
+ * in-flight promises or swallowing rejections before completion checks run.
+ */
+export function createRenderDbWriteTracker(): RenderDbWriteTracker {
+  const inFlight = new Set<Promise<void>>();
+  const criticalErrors: string[] = [];
+  const nonCriticalErrors: string[] = [];
+  let totalEnqueued = 0;
+
+  const formatErr = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+  return {
+    enqueue(promise: Promise<unknown>, label: string, critical = false) {
+      totalEnqueued += 1;
+      const tracked = promise.then(
+        () => undefined,
+        (err: unknown) => {
+          const entry = `${label}: ${formatErr(err)}`;
+          if (critical) {
+            criticalErrors.push(entry);
+          } else {
+            nonCriticalErrors.push(entry);
+          }
+        },
+      );
+      inFlight.add(tracked);
+      void tracked.finally(() => {
+        inFlight.delete(tracked);
+      });
+    },
+    recordSyncFailure(label: string, error: unknown) {
+      totalEnqueued += 1;
+      criticalErrors.push(`${label}: ${formatErr(error)}`);
+    },
+    getSnapshot() {
+      return {
+        totalEnqueued,
+        inFlight: inFlight.size,
+        criticalErrors: [...criticalErrors],
+        nonCriticalErrors: [...nonCriticalErrors],
+      };
+    },
+    async flushAndAssert(): Promise<RenderDbWriteFlushResult> {
+      while (inFlight.size > 0) {
+        await Promise.allSettled(Array.from(inFlight));
+      }
+      const result: RenderDbWriteFlushResult = {
+        totalEnqueued,
+        criticalErrors: [...criticalErrors],
+        nonCriticalErrors: [...nonCriticalErrors],
+      };
+      if (criticalErrors.length > 0) {
+        throw new Error(
+          `Critical render database write failure(s) detected: ${criticalErrors.join(' | ')}`,
+        );
+      }
+      return result;
+    },
+  };
+}
+
 export async function runPersistentRenderJob(
-  db: Database.Database,
+  db: Database.Database | DbClient,
   params: {
     jobId: number;
     ownerUid: string;
@@ -1479,19 +1555,34 @@ export async function runPersistentRenderJob(
   const baseDuration = Math.min(maxRenderSeconds, Math.max(5, Number(params.durationSeconds) || 35));
   const burnSubtitles = (params.subtitleStyle || 'Bold').trim().toLowerCase() !== 'none';
 
-  const appendJobLog = (line: string, progress?: number) => {
+  const client = asDbClient(db);
+  const isDbOpen = () => ('dialect' in db ? true : db.open);
+  const dbWriteTracker = createRenderDbWriteTracker();
+
+  let logChain: Promise<void> = Promise.resolve();
+  const appendJobLog = (line: string, progress?: number, critical = false) => {
     try {
-      if (!db.open) return;
-      const job = db
-        .prepare('SELECT logs_json FROM publishing_jobs WHERE id = ? AND owner_uid = ?')
-        .get(params.jobId, params.ownerUid) as { logs_json: string } | undefined;
-      const logs = job ? (JSON.parse(job.logs_json || '[]') as string[]) : [];
-      logs.push(`[${nowIso()}] ${redactSecrets(line)}`);
-      db.prepare(
-        `UPDATE publishing_jobs SET logs_json = ?, progress = COALESCE(?, progress), updated_at = ? WHERE id = ? AND owner_uid = ?`,
-      ).run(JSON.stringify(logs.slice(-40)), progress ?? null, nowIso(), params.jobId, params.ownerUid);
-    } catch {
-      // ignore transient logging errors
+      if (!isDbOpen()) return;
+      const runLogWrite = logChain.then(async () => {
+        if (!isDbOpen()) return;
+        const job = await client.get<{ logs_json: string }>(
+          'SELECT logs_json FROM publishing_jobs WHERE id = ? AND owner_uid = ?',
+          [params.jobId, params.ownerUid],
+        );
+        const logs = job ? (JSON.parse(job.logs_json || '[]') as string[]) : [];
+        logs.push(`[${nowIso()}] ${redactSecrets(line)}`);
+        await client.run(
+          `UPDATE publishing_jobs SET logs_json = ?, progress = COALESCE(?, progress), updated_at = ? WHERE id = ? AND owner_uid = ?`,
+          [JSON.stringify(logs.slice(-40)), progress ?? null, nowIso(), params.jobId, params.ownerUid],
+        );
+      });
+      // Keep the log chain advancing even if one write fails; failure is recorded by dbWriteTracker.
+      logChain = runLogWrite.catch(() => undefined);
+      dbWriteTracker.enqueue(runLogWrite, critical ? 'final_job_log_progress' : 'job_log', critical);
+    } catch (err) {
+      if (critical) {
+        dbWriteTracker.recordSyncFailure('final_job_log_progress', err);
+      }
     }
   };
 
@@ -1544,7 +1635,7 @@ export async function runPersistentRenderJob(
         narrationPath = null;
         audioDuration = null;
         appendJobLog(`Voiceover unavailable (${activeTtsProvider}): ${errMsg}. Continuing render with synced visuals & burned captions.`, 20);
-        if (db.open) {
+        if (isDbOpen() && !('dialect' in db)) {
           addOwnerLog(db, params.ownerUid, 'media', `Voiceover fallback for content #${params.contentId} (${activeTtsProvider}): ${errMsg.slice(0, 220)}`, params.channelId, 'WARN');
         }
       }
@@ -1824,15 +1915,25 @@ export async function runPersistentRenderJob(
         lastReportedProgress = clamped;
         lastProgressWriteAt = nowMs;
         try {
-          if (db.open) {
-            db.prepare(
-              `UPDATE publishing_jobs
-               SET progress = MAX(COALESCE(progress, 0), ?), updated_at = ?
-               WHERE id = ? AND owner_uid = ?`,
-            ).run(clamped, nowIso(), params.jobId, params.ownerUid);
+          if (isDbOpen()) {
+            const progressSql =
+              client.dialect === 'postgres'
+                ? `UPDATE publishing_jobs
+                   SET progress = GREATEST(COALESCE(progress, 0), ?), updated_at = ?
+                   WHERE id = ? AND owner_uid = ?`
+                : `UPDATE publishing_jobs
+                   SET progress = MAX(COALESCE(progress, 0), ?), updated_at = ?
+                   WHERE id = ? AND owner_uid = ?`;
+            dbWriteTracker.enqueue(
+              client.run(progressSql, [clamped, nowIso(), params.jobId, params.ownerUid]),
+              `render_progress_${clamped}`,
+              force && clamped >= 100,
+            );
           }
-        } catch {
-          // ignore transient/teardown DB errors during async progress updates
+        } catch (err) {
+          if (force && clamped >= 100) {
+            dbWriteTracker.recordSyncFailure(`render_progress_${clamped}`, err);
+          }
         }
       };
 
@@ -2057,9 +2158,10 @@ export async function runPersistentRenderJob(
   try {
     await runFfmpeg(usedEncoder);
   } catch (err) {
-    const jobRow = db
-      .prepare('SELECT status FROM publishing_jobs WHERE id = ?')
-      .get(params.jobId) as { status: string } | undefined;
+    const jobRow = await client.get<{ status: string }>(
+      'SELECT status FROM publishing_jobs WHERE id = ?',
+      [params.jobId],
+    );
     if (jobRow?.status === 'canceled') throw err;
 
     if (usedEncoder === 'h264_nvenc') {
@@ -2084,14 +2186,18 @@ export async function runPersistentRenderJob(
   appendJobLog(
     `Render complete (${renderMode}, ${aspectRatio}, ${sceneVisuals.length || 1} synced scene(s), voice=${Boolean(narrationPath)}, ${usedEncoder}).`,
     100,
+    true,
   );
-  addOwnerLog(
-    db,
-    params.ownerUid,
-    'renderer',
-    `Rendered content #${params.contentId} (${renderMode}, ${aspectRatio}, ${sceneVisuals.length || 1} scene visuals, voice=${Boolean(narrationPath)}, ${usedEncoder}).`,
-    params.channelId,
-  );
+  await dbWriteTracker.flushAndAssert();
+  if (!('dialect' in db)) {
+    addOwnerLog(
+      db,
+      params.ownerUid,
+      'renderer',
+      `Rendered content #${params.contentId} (${renderMode}, ${aspectRatio}, ${sceneVisuals.length || 1} scene visuals, voice=${Boolean(narrationPath)}, ${usedEncoder}).`,
+      params.channelId,
+    );
+  }
   return {
     outputPath,
     subtitlePath,

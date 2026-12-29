@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 import { assertSafeExternalHttpUrl, safeFetchExternalUrl } from '../security.ts';
 import { nowIso } from '../db.ts';
+import { asDbClient, type DbClient } from '../db/client.ts';
 
 export const STARTER_FEEDS: Record<string, Array<{ url: string; publisher: string }>> = {
   technology: [
@@ -145,16 +146,18 @@ export function parseFeedXml(
 }
 
 export async function discoverNicheTrends(
-  db: Database.Database,
+  db: Database.Database | DbClient,
   ownerUid: string,
   nicheId: number,
   channelId: number | null = null,
   customFeedUrl?: string,
   topicQuery?: string,
 ) {
-  const niche = db
-    .prepare('SELECT * FROM niches WHERE id = ? AND (owner_uid IS NULL OR owner_uid = ?)')
-    .get(nicheId, ownerUid) as { id: number; name: string } | undefined;
+  const client = asDbClient(db);
+  const niche = await client.get<{ id: number; name: string }>(
+    'SELECT * FROM niches WHERE id = ? AND (owner_uid IS NULL OR owner_uid = ?)',
+    [nicheId, ownerUid],
+  );
 
   if (!niche) {
     throw Object.assign(new Error('Niche not found'), { status: 404 });
@@ -207,17 +210,23 @@ export async function discoverNicheTrends(
   let discovered = 0;
   let duplicatesSkipped = 0;
 
-  const insertStmt = db.prepare(`
-    INSERT OR IGNORE INTO trends (
-      owner_uid, niche_id, channel_id, topic, source_title, source_url, publisher,
-      published_at, fetched_at, verified, verification_note, review_status,
-      keywords_json, relevance, trend_score, reliability, summary
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '[]', ?, ?, ?, ?)
-  `);
+  const insertTrendSql =
+    client.dialect === 'postgres'
+      ? `INSERT INTO trends (
+          owner_uid, niche_id, channel_id, topic, source_title, source_url, publisher,
+          published_at, fetched_at, verified, verification_note, review_status,
+          keywords_json, relevance, trend_score, reliability, summary
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '[]', ?, ?, ?, ?)
+        ON CONFLICT DO NOTHING`
+      : `INSERT OR IGNORE INTO trends (
+          owner_uid, niche_id, channel_id, topic, source_title, source_url, publisher,
+          published_at, fetched_at, verified, verification_note, review_status,
+          keywords_json, relevance, trend_score, reliability, summary
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '[]', ?, ?, ?, ?)`;
 
-  const tx = db.transaction(() => {
+  await client.transaction(async (tx) => {
     for (const item of discoveredItems) {
-      const info = insertStmt.run(
+      const info = await tx.run(insertTrendSql, [
         ownerUid,
         nicheId,
         channelId,
@@ -233,12 +242,11 @@ export async function discoverNicheTrends(
         item.trend_score,
         item.reliability,
         item.summary,
-      );
+      ]);
       if (info.changes > 0) discovered++;
       else duplicatesSkipped++;
     }
   });
-  tx();
 
   return {
     discovered,
