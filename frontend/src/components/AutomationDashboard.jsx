@@ -2,19 +2,22 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
-  ArrowUp,
   CalendarClock,
   CheckCircle2,
   Cpu,
+  Eye,
   Film,
   Globe,
-  Mic,
   Pause,
   Play,
   RefreshCw,
   RotateCcw,
+  Send,
+  Server,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
   Square,
-  Trash2,
   Wifi,
   WifiOff,
   Workflow,
@@ -50,8 +53,17 @@ function fmtTime(value) {
   });
 }
 
+function fmtUptime(seconds) {
+  const s = Math.max(0, Number(seconds || 0));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m`;
+}
+
 function ApiStatusChip({ label, status }) {
-  const cls = status === 'available' ? 'ok' : status === 'degraded' ? 'warn' : status === 'unavailable' ? 'warn' : 'info';
+  const cls = status === 'available' ? 'ok' : status === 'degraded' || status === 'unavailable' ? 'warn' : 'info';
   return (
     <span className={`status-text ${cls}`} style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
       {status === 'available' ? <CheckCircle2 size={14} /> : status === 'unavailable' ? <WifiOff size={14} /> : <AlertTriangle size={14} />}
@@ -60,55 +72,15 @@ function ApiStatusChip({ label, status }) {
   );
 }
 
-function BuildPartBadges({ job }) {
-  const parts = job?.build_parts || {};
-  const entries = [
-    { key: 'script', label: 'Script', status: parts.script?.status },
-    { key: 'voiceover', label: 'Voice', status: job?.narration_status && job.narration_status !== 'pending' ? job.narration_status : parts.voiceover?.status },
-    { key: 'visuals', label: 'Visuals', status: parts.visuals?.status },
-    { key: 'subtitles', label: 'Captions', status: job?.has_subtitles ? 'ready' : parts.subtitles?.status },
-    { key: 'thumbnail', label: 'Thumb', status: job?.has_thumbnail ? 'ready' : parts.thumbnail?.status },
-    { key: 'video', label: 'Video', status: job?.video_status && job.video_status !== 'pending' ? job.video_status : (job?.has_rendered_video ? 'ready' : parts.video?.status) },
-  ].filter((e) => e.status && e.status !== 'pending');
-
-  if (entries.length === 0) return null;
-  return (
-    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 4 }}>
-      {entries.map((e) => {
-        const isOk = e.status === 'ready';
-        const isFail = e.status === 'failed';
-        const isOffline = e.status === 'offline_fallback';
-        const color = isOk ? '#22c55e' : isFail ? '#ef4444' : isOffline ? '#f59e0b' : 'var(--muted, #94a3b8)';
-        const border = isOk ? 'rgba(34,197,94,0.35)' : isFail ? 'rgba(239,68,68,0.45)' : isOffline ? 'rgba(245,158,11,0.4)' : 'rgba(148,163,184,0.25)';
-        const icon = isOk ? '✓' : isFail ? '✗' : isOffline ? '⚡' : '·';
-        return (
-          <span
-            key={e.key}
-            title={`${e.label}: ${e.status}${parts[e.key]?.error ? ` — ${parts[e.key].error}` : ''}`}
-            style={{
-              fontSize: 10,
-              padding: '1px 6px',
-              borderRadius: 999,
-              border: `1px solid ${border}`,
-              color,
-              whiteSpace: 'nowrap',
-            }}
-          >
-            {icon} {e.label}
-          </span>
-        );
-      })}
-    </div>
-  );
-}
-
 export default function AutomationDashboard({ showToast, setError, onNavigate }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [busyAction, setBusyAction] = useState('');
-  const [queueTab, setQueueTab] = useState('all');
-  const [expandedLogJobId, setExpandedLogJobId] = useState(null);
+  const [queueTab, setQueueTab] = useState('production');
+  const [autoRefresh, setAutoRefresh] = useState(true);
   const [editingChannel, setEditingChannel] = useState(null);
+  const [optInChannel, setOptInChannel] = useState(null);
+  const [optInConfirmed, setOptInConfirmed] = useState(false);
   const [scheduleDraft, setScheduleDraft] = useState({
     timezone: 'Asia/Kolkata',
     publish_window_start: '09:00',
@@ -126,7 +98,7 @@ export default function AutomationDashboard({ showToast, setError, onNavigate })
       const res = await api('/automation/dashboard');
       setData(res);
     } catch (err) {
-      const msg = err?.message || 'Failed to load automation dashboard.';
+      const msg = err?.message || 'Failed to load production dashboard.';
       setLocalError(msg);
       if (setError) setError(msg);
     } finally {
@@ -136,11 +108,12 @@ export default function AutomationDashboard({ showToast, setError, onNavigate })
 
   useEffect(() => {
     void loadDashboard();
+    if (!autoRefresh) return undefined;
     const id = setInterval(() => {
       void loadDashboard();
-    }, 30000);
+    }, 15000);
     return () => clearInterval(id);
-  }, [loadDashboard]);
+  }, [loadDashboard, autoRefresh]);
 
   const runAction = useCallback(
     async (key, fn, okMsg) => {
@@ -164,6 +137,8 @@ export default function AutomationDashboard({ showToast, setError, onNavigate })
   );
 
   const openScheduleEditor = (ch) => {
+    setOptInChannel(null);
+    setOptInConfirmed(false);
     setEditingChannel(ch);
     setScheduleDraft({
       timezone: ch.timezone || 'Asia/Kolkata',
@@ -175,21 +150,17 @@ export default function AutomationDashboard({ showToast, setError, onNavigate })
     });
   };
 
+  const openOptInPanel = (ch) => {
+    setEditingChannel(null);
+    setOptInConfirmed(false);
+    setOptInChannel(ch);
+  };
+
   const filteredJobs = useMemo(() => {
     const jobs = Array.isArray(data?.jobs) ? data.jobs : [];
     if (queueTab === 'all') return jobs;
     if (queueTab === 'production') {
-      return jobs.filter((j) => ['pending', 'generating', 'rendering', 'running', 'draft'].includes(j.status));
-    }
-    if (queueTab === 'partial') {
-      return jobs.filter(
-        (j) =>
-          j.narration_status === 'failed' ||
-          j.video_status === 'failed' ||
-          j.narration_status === 'offline_fallback' ||
-          j.build_parts?.voiceover?.status === 'failed' ||
-          j.build_parts?.video?.status === 'failed',
-      );
+      return jobs.filter((j) => ['pending', 'generating', 'rendering', 'running', 'draft', 'ready'].includes(j.status));
     }
     if (queueTab === 'scheduled') {
       return jobs.filter((j) => ['scheduled', 'uploading'].includes(j.status));
@@ -202,8 +173,59 @@ export default function AutomationDashboard({ showToast, setError, onNavigate })
 
   const summary = data?.summary || {};
   const conn = data?.connectivity || {};
-  const freeBackend = data?.free_backend_status || {};
+  const serverStatus = data?.server_status || {};
   const automationState = data?.automation_state || 'running';
+  const reviewItems = Array.isArray(data?.review_items) ? data.review_items : [];
+  const recentFailures = Array.isArray(data?.recent_failures) ? data.recent_failures : [];
+  const attentionCount = (summary.needs_review_jobs ?? 0) + (summary.failed_jobs ?? 0);
+
+  const pipelineStages = [
+    {
+      key: 'generating',
+      label: 'Generating',
+      count: summary.generating ?? summary.ai_generation_active ?? 0,
+      sub: 'Active AI script drafts',
+      icon: Sparkles,
+      tab: 'production',
+      tone: 'info',
+    },
+    {
+      key: 'rendering',
+      label: 'Rendering',
+      count: (summary.rendering ?? 0) + (summary.pending_jobs ?? 0),
+      sub: `${summary.rendering ?? 0} encoding · ${summary.pending_jobs ?? 0} queued`,
+      icon: Film,
+      tab: 'production',
+      tone: 'info',
+    },
+    {
+      key: 'review',
+      label: 'Human Review',
+      count: summary.pending_review ?? reviewItems.length,
+      sub: `${summary.ready_media_files ?? 0} MP4 file(s) ready`,
+      icon: Eye,
+      tab: 'attention',
+      tone: (summary.pending_review ?? 0) > 0 ? 'warn' : 'ok',
+    },
+    {
+      key: 'scheduled',
+      label: 'Scheduled Publishing',
+      count: (summary.scheduled_videos ?? 0) + (summary.uploading ?? 0) + (summary.offline_publish_queue ?? 0),
+      sub: `${summary.offline_publish_queue ?? 0} waiting for internet`,
+      icon: Send,
+      tab: 'scheduled',
+      tone: (summary.offline_publish_queue ?? 0) > 0 ? 'warn' : 'info',
+    },
+    {
+      key: 'published',
+      label: 'Published',
+      count: summary.published_videos ?? 0,
+      sub: data?.last_successful_publication ? `Last ${fmtTime(data.last_successful_publication.published_at)}` : 'No posts yet',
+      icon: CheckCircle2,
+      tab: 'published',
+      tone: 'ok',
+    },
+  ];
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
@@ -220,14 +242,39 @@ export default function AutomationDashboard({ showToast, setError, onNavigate })
         </div>
       )}
 
-      {/* Control Strip */}
+      {/* Safety / Test Mode Banner */}
+      <div
+        className="card"
+        style={{
+          padding: '12px 16px',
+          borderColor: data?.simulation_mode ? 'rgba(59, 130, 246, 0.45)' : 'rgba(245, 158, 11, 0.45)',
+          background: data?.simulation_mode ? 'rgba(59, 130, 246, 0.08)' : 'rgba(245, 158, 11, 0.08)',
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+          <span className={`status-text ${data?.simulation_mode ? 'info' : 'warn'}`} style={{ gap: 8 }}>
+            {data?.simulation_mode ? <ShieldCheck size={16} /> : <ShieldAlert size={16} />}
+            <strong>{data?.simulation_mode ? 'Test Mode (Simulation ON)' : 'Human Review Safeguard Active'}</strong>
+            <span className="muted" style={{ fontWeight: 400 }}>
+              {data?.simulation_mode
+                ? 'Live uploads are simulated — no external posts will be published.'
+                : 'All channels default to Review Mode. Automatic publishing requires an explicit per-channel opt-in after validation.'}
+            </span>
+          </span>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
+            <input type="checkbox" checked={autoRefresh} onChange={(e) => setAutoRefresh(e.target.checked)} />
+            Auto-refresh (15s)
+          </label>
+        </div>
+      </div>
+
+      {/* Control Strip & Live Server Status */}
       <section className="card">
         <div className="card-head" style={{ flexWrap: 'wrap', gap: 12 }}>
           <div>
-            <h2>Offline-First Automation Control</h2>
+            <h2>Production &amp; Automation Dashboard</h2>
             <p className="muted" style={{ margin: '4px 0 0' }}>
-              Local Ollama generation and FFmpeg rendering continue offline. External publishing queues safely in{' '}
-              <code>waiting_for_internet</code> until internet and official APIs recover.
+              Live status for AI generation, rendering, human review, scheduled publishing, and recovery queues.
             </p>
           </div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
@@ -276,7 +323,7 @@ export default function AutomationDashboard({ showToast, setError, onNavigate })
                 runAction(
                   'connectivity',
                   () => api('/automation/connectivity/check', { method: 'POST' }),
-                  'Connectivity & Ollama health refreshed.',
+                  'Connectivity & API health refreshed.',
                 )
               }
             >
@@ -298,26 +345,32 @@ export default function AutomationDashboard({ showToast, setError, onNavigate })
           </div>
         </div>
 
-        {/* Connectivity Status Strip */}
-        <div className="form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', marginTop: 14 }}>
+        {/* Live Server / Connectivity Status Strip */}
+        <div className="form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', marginTop: 14 }}>
           <div className="checklist-item" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 6 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              {conn.internet_online ? <Wifi size={16} /> : <WifiOff size={16} />}
-              <strong>Internet Reachability</strong>
+              <Server size={16} />
+              <strong>Server &amp; Queue</strong>
             </div>
-            <span className={`status-text ${conn.internet_online ? 'ok' : 'warn'}`}>
-              {conn.internet_online ? 'Online' : 'Offline — Local mode active'}
+            <span className={`status-text ${serverStatus.status === 'online' ? 'ok' : 'warn'}`}>
+              {serverStatus.status === 'online' ? 'Online' : 'Checking...'} · Worker: {serverStatus.worker_mode || 'embedded'}
             </span>
-            <small className="muted">Last checked: {fmtTime(conn.last_connectivity_check_at)}</small>
+            <small className="muted">
+              Uptime: {fmtUptime(serverStatus.uptime_seconds)} · Backend: {(serverStatus.data_backend || 'sqlite').toUpperCase()}
+            </small>
+            <small className="muted">Updated: {fmtTime(serverStatus.last_heartbeat_at)}</small>
           </div>
 
           <div className="checklist-item" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 6 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <Globe size={16} />
-              <strong>Platform API Availability</strong>
+              {conn.internet_online ? <Wifi size={16} /> : <WifiOff size={16} />}
+              <strong>Internet &amp; Platform APIs</strong>
             </div>
-            <ApiStatusChip label="YouTube API" status={conn.youtube_api_status} />
-            <ApiStatusChip label="Instagram Graph" status={conn.instagram_api_status} />
+            <span className={`status-text ${conn.internet_online ? 'ok' : 'warn'}`}>
+              {conn.internet_online ? 'Online' : 'Offline — Queueing locally'}
+            </span>
+            <ApiStatusChip label="YouTube" status={conn.youtube_api_status} />
+            <ApiStatusChip label="Instagram" status={conn.instagram_api_status} />
           </div>
 
           <div className="checklist-item" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 6 }}>
@@ -327,29 +380,22 @@ export default function AutomationDashboard({ showToast, setError, onNavigate })
             </div>
             {data?.gemini_status && (
               <span className={`status-text ${data.gemini_status.api_key_configured && !data.gemini_status.exhausted ? 'ok' : 'warn'}`}>
-                Gemini Cloud:{' '}
+                Gemini:{' '}
                 {!data.gemini_status.api_key_configured
                   ? 'API Key Not Configured'
                   : data.gemini_status.exhausted
-                    ? `Daily Quota Exhausted (${data.gemini_status.used_today}/${data.gemini_status.limit})`
-                    : data.gemini_status.enabled
-                      ? `Ready (${data.gemini_status.used_today}/${data.gemini_status.limit} today)`
-                      : 'Ready'}
+                    ? `Quota Exhausted (${data.gemini_status.used_today}/${data.gemini_status.limit})`
+                    : `Ready (${data.gemini_status.used_today}/${data.gemini_status.limit} today)`}
               </span>
             )}
             <small className="muted">
               Routing: <strong>{data?.routing_mode || 'intelligent'}</strong>
-              {data?.gemini_status?.default_model ? ` · Cloud: ${data.gemini_status.default_model}` : ''}
               {data?.gemini_status?.free_tier_only ? ' · Free-tier guard ON' : ''}
             </small>
             {(data?.gemini_status?.legacy_ollama_enabled || conn.ollama_online) && (
               <small className={`status-text ${conn.ollama_online ? 'ok' : 'muted'}`}>
-                Legacy Ollama: {conn.ollama_online ? `Online (${(conn.ollama_models || []).length} models)` : 'Offline / Unreachable'}
-                {data?.ollama_selected_model ? ` · ${data.ollama_selected_model}` : ''}
+                Ollama: {conn.ollama_online ? `Online (${(conn.ollama_models || []).length} models)` : 'Offline'}
               </small>
-            )}
-            {Array.isArray(conn.ollama_models) && conn.ollama_models.length > 0 && (
-              <small className="muted">Models: {conn.ollama_models.slice(0, 4).join(', ')}</small>
             )}
           </div>
 
@@ -370,54 +416,240 @@ export default function AutomationDashboard({ showToast, setError, onNavigate })
                 ? `${data.next_scheduled_publication.channel_name || data.next_scheduled_publication.platform} · ${fmtTime(data.next_scheduled_publication.original_scheduled_at || data.next_scheduled_publication.scheduled_at)}`
                 : 'None queued'}
             </small>
-            <small className="muted">Simulation Mode: {data?.simulation_mode ? 'ON (no live posts)' : 'OFF'}</small>
-          </div>
-
-          <div className="checklist-item" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 6 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <Mic size={16} />
-              <strong>Free Backend &amp; Offline Voice</strong>
-            </div>
-            <small className={`status-text ${freeBackend.ffmpeg_available ? 'ok' : 'warn'}`}>
-              FFmpeg: {freeBackend.ffmpeg_available ? `Ready (${freeBackend.recommended_encoder || 'libx264'})` : 'Missing'}
-            </small>
-            <small className={`status-text ${freeBackend.local_tts_available ? 'ok' : 'info'}`}>
-              Offline TTS: {freeBackend.local_tts_available ? `Ready (${freeBackend.local_tts_engine})` : 'Not detected'}
-            </small>
-            <small className="muted">
-              Voice Provider: <strong>{freeBackend.tts_provider || 'none'}</strong>
-            </small>
+            <small className="muted">Daily workflow: {fmtTime(conn.last_daily_workflow_at)}</small>
           </div>
         </div>
       </section>
 
-      {/* KPI Metrics */}
-      <section className="form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))' }}>
-        {[
-          { label: 'Connected Channels', value: `${summary.connected_channels ?? 0} / ${summary.total_channels ?? 0}` },
-          { label: 'AI Generating', value: summary.ai_generation_active ?? 0 },
-          { label: 'Rendering Queue', value: summary.rendering_queue ?? 0 },
-          { label: 'Retry Backoff', value: summary.pending_backoff ?? 0 },
-          { label: 'Offline Queue', value: summary.offline_publish_queue ?? 0 },
-          { label: 'Partial Failures', value: (summary.voiceover_failed ?? 0) + (summary.video_failed ?? 0) },
-          { label: 'Published', value: summary.published_videos ?? 0 },
-          { label: 'Needs Review', value: summary.needs_review_jobs ?? 0 },
-          { label: 'Failed Jobs', value: summary.failed_jobs ?? 0 },
-        ].map((kpi) => (
-          <div key={kpi.label} className="card" style={{ padding: '14px 16px' }}>
-            <small className="muted">{kpi.label}</small>
-            <div style={{ fontSize: 22, fontWeight: 700, marginTop: 4 }}>{kpi.value}</div>
-          </div>
-        ))}
+      {/* 5-Stage Production Pipeline Strip */}
+      <section className="form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))' }}>
+        {pipelineStages.map((stage) => {
+          const Icon = stage.icon;
+          return (
+            <button
+              key={stage.key}
+              type="button"
+              className="card"
+              onClick={() => setQueueTab(stage.tab)}
+              style={{
+                padding: '14px 16px',
+                textAlign: 'left',
+                cursor: 'pointer',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 4,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%' }}>
+                <small className="muted" style={{ fontWeight: 600 }}>
+                  {stage.label}
+                </small>
+                <Icon size={15} />
+              </div>
+              <div style={{ fontSize: 24, fontWeight: 700, marginTop: 2 }}>{stage.count}</div>
+              <small className={`status-text ${stage.tone === 'warn' ? 'warn' : 'muted'}`}>{stage.sub}</small>
+            </button>
+          );
+        })}
       </section>
 
-      {/* Multi-Channel Automation Table */}
+      {/* Actionable Failures Panel */}
+      {recentFailures.length > 0 && (
+        <section className="card" style={{ borderColor: 'rgba(239, 68, 68, 0.4)' }}>
+          <div className="card-head" style={{ flexWrap: 'wrap', gap: 10 }}>
+            <div>
+              <h2 style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                <AlertTriangle size={18} /> Actionable Failures &amp; Blocked Jobs ({attentionCount})
+              </h2>
+              <p className="muted" style={{ margin: '4px 0 0' }}>
+                Fix the listed blocker before retrying — permanent errors are paused automatically to prevent loops.
+              </p>
+            </div>
+            <button className="button secondary sm" onClick={() => setQueueTab('attention')}>
+              View All in Queue
+            </button>
+          </div>
+          <div style={{ overflowX: 'auto' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+              <thead>
+                <tr style={{ textAlign: 'left', borderBottom: '1px solid var(--line, rgba(255,255,255,0.1))' }}>
+                  <th style={{ padding: '8px 10px' }}>Job</th>
+                  <th style={{ padding: '8px 10px' }}>Channel</th>
+                  <th style={{ padding: '8px 10px' }}>Issue</th>
+                  <th style={{ padding: '8px 10px' }}>Recommended Action</th>
+                  <th style={{ padding: '8px 10px', textAlign: 'right' }}>Fix</th>
+                </tr>
+              </thead>
+              <tbody>
+                {recentFailures.slice(0, 10).map((job) => (
+                  <tr key={job.id} style={{ borderBottom: '1px solid var(--line, rgba(255,255,255,0.06))' }}>
+                    <td style={{ padding: '10px' }}>
+                      <strong>#{job.id}</strong> · {job.job_type}
+                      <div className="muted" style={{ fontSize: 11 }}>
+                        {job.content_title || `Content #${job.content_id || '—'}`}
+                      </div>
+                    </td>
+                    <td style={{ padding: '10px' }}>{job.channel_name || `Ch #${job.channel_id}`}</td>
+                    <td style={{ padding: '10px', maxWidth: 260 }}>
+                      <span className="status-text warn">
+                        {job.last_error_code || job.status}
+                      </span>
+                      <div className="muted" style={{ fontSize: 11 }}>
+                        {job.error || job.status_reason || job.stage}
+                      </div>
+                    </td>
+                    <td style={{ padding: '10px', maxWidth: 280, fontSize: 12 }}>{job.recommended_action}</td>
+                    <td style={{ padding: '10px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                      <div style={{ display: 'inline-flex', gap: 6 }}>
+                        {job.action_target === 'channels' && onNavigate && (
+                          <button
+                            className="button primary sm"
+                            onClick={() => onNavigate('Channels & Insights')}
+                          >
+                            Open Channels
+                          </button>
+                        )}
+                        {job.action_target === 'studio' && onNavigate && (
+                          <button
+                            className="button secondary sm"
+                            onClick={() => onNavigate('Video Studio & Upload')}
+                          >
+                            Open Studio
+                          </button>
+                        )}
+                        <button
+                          className="button secondary sm"
+                          disabled={busyAction === `retry_${job.id}`}
+                          onClick={() =>
+                            runAction(
+                              `retry_${job.id}`,
+                              () => api(`/automation/jobs/${job.id}/retry`, { method: 'POST' }),
+                              `Job #${job.id} requeued safely.`,
+                            )
+                          }
+                        >
+                          Retry
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {/* Human Review Queue */}
+      <section className="card">
+        <div className="card-head" style={{ flexWrap: 'wrap', gap: 10 }}>
+          <div>
+            <h2>Human Review Queue ({reviewItems.length})</h2>
+            <p className="muted" style={{ margin: '4px 0 0' }}>
+              Human review is enabled by default. Approve drafts here after reviewing them, or open Video Studio to inspect script and visuals.
+            </p>
+          </div>
+          {onNavigate && (
+            <button className="button secondary sm" onClick={() => onNavigate('Video Studio & Upload')}>
+              Open Video Studio
+            </button>
+          )}
+        </div>
+        {reviewItems.length === 0 ? (
+          <p className="muted">No drafts are currently waiting for human review.</p>
+        ) : (
+          <div style={{ overflowX: 'auto' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+              <thead>
+                <tr style={{ textAlign: 'left', borderBottom: '1px solid var(--line, rgba(255,255,255,0.1))' }}>
+                  <th style={{ padding: '8px 10px' }}>Draft</th>
+                  <th style={{ padding: '8px 10px' }}>Channel</th>
+                  <th style={{ padding: '8px 10px' }}>Stage</th>
+                  <th style={{ padding: '8px 10px' }}>Media</th>
+                  <th style={{ padding: '8px 10px' }}>Updated</th>
+                  <th style={{ padding: '8px 10px', textAlign: 'right' }}>Review Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {reviewItems.slice(0, 12).map((item) => (
+                  <tr key={item.id} style={{ borderBottom: '1px solid var(--line, rgba(255,255,255,0.06))' }}>
+                    <td style={{ padding: '10px', maxWidth: 280 }}>
+                      <strong>#{item.id}</strong> · {item.title}
+                    </td>
+                    <td style={{ padding: '10px' }}>
+                      {item.channel_name}
+                      <div className="muted" style={{ fontSize: 11, textTransform: 'capitalize' }}>
+                        {item.platform}
+                      </div>
+                    </td>
+                    <td style={{ padding: '10px', textTransform: 'capitalize' }}>{item.status}</td>
+                    <td style={{ padding: '10px' }}>
+                      <span className={`status-text ${item.has_rendered_file ? 'ok' : 'warn'}`}>
+                        {item.has_rendered_file ? 'MP4 Ready' : 'Needs Render'}
+                      </span>
+                    </td>
+                    <td style={{ padding: '10px' }}>{fmtTime(item.updated_at)}</td>
+                    <td style={{ padding: '10px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                      <div style={{ display: 'inline-flex', gap: 6 }}>
+                        <button
+                          className="button primary sm"
+                          disabled={busyAction === `approve_${item.id}`}
+                          onClick={() =>
+                            runAction(
+                              `approve_${item.id}`,
+                              () =>
+                                api(`/content/${item.id}/approve`, {
+                                  method: 'POST',
+                                  body: JSON.stringify({ approval_status: 'approved' }),
+                                }),
+                              `Draft #${item.id} approved for publishing.`,
+                            )
+                          }
+                        >
+                          Approve
+                        </button>
+                        <button
+                          className="button secondary sm"
+                          disabled={busyAction === `reject_${item.id}`}
+                          onClick={() =>
+                            runAction(
+                              `reject_${item.id}`,
+                              () =>
+                                api(`/content/${item.id}/approve`, {
+                                  method: 'POST',
+                                  body: JSON.stringify({ approval_status: 'rejected' }),
+                                }),
+                              `Draft #${item.id} rejected.`,
+                            )
+                          }
+                        >
+                          Reject
+                        </button>
+                        {onNavigate && (
+                          <button
+                            className="button secondary sm"
+                            onClick={() => onNavigate('Video Studio & Upload')}
+                          >
+                            Inspect
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* Multi-Channel Automation & Publishing Policy Table */}
       <section className="card">
         <div className="card-head">
           <div>
-            <h2>Connected Channels &amp; Automation</h2>
+            <h2>Channels &amp; Publishing Policy</h2>
             <p className="muted" style={{ margin: '4px 0 0' }}>
-              Enable/disable individual channels, tune publish windows and timezones, or assign a local Ollama model override.
+              Human review is the default on every channel. Automatic publishing requires an explicit per-channel opt-in after validation.
             </p>
           </div>
           <button className="button secondary sm" onClick={loadDashboard} disabled={loading}>
@@ -433,74 +665,193 @@ export default function AutomationDashboard({ showToast, setError, onNavigate })
               <thead>
                 <tr style={{ textAlign: 'left', borderBottom: '1px solid var(--line, rgba(255,255,255,0.1))' }}>
                   <th style={{ padding: '8px 10px' }}>Channel</th>
-                  <th style={{ padding: '8px 10px' }}>Platform</th>
                   <th style={{ padding: '8px 10px' }}>OAuth</th>
-                  <th style={{ padding: '8px 10px' }}>Mode</th>
+                  <th style={{ padding: '8px 10px' }}>Publishing Policy</th>
+                  <th style={{ padding: '8px 10px' }}>Readiness</th>
                   <th style={{ padding: '8px 10px' }}>Schedule</th>
-                  <th style={{ padding: '8px 10px' }}>AI Model</th>
                   <th style={{ padding: '8px 10px', textAlign: 'right' }}>Controls</th>
                 </tr>
               </thead>
               <tbody>
-                {(data?.channels || []).map((ch) => (
-                  <tr key={ch.id} style={{ borderBottom: '1px solid var(--line, rgba(255,255,255,0.06))' }}>
-                    <td style={{ padding: '10px' }}>
-                      <strong>{ch.name}</strong>
-                      <div className="muted" style={{ fontSize: 11 }}>
-                        {ch.language} · {ch.posts_per_day}/day
-                      </div>
-                    </td>
-                    <td style={{ padding: '10px', textTransform: 'capitalize' }}>{ch.platform}</td>
-                    <td style={{ padding: '10px' }}>
-                      <span className={`status-text ${ch.account_connected ? 'ok' : 'warn'}`}>
-                        {ch.account_connected ? ch.account_label || 'Connected' : 'Not Connected'}
-                      </span>
-                      {ch.account_last_error && (
-                        <div className="muted" style={{ fontSize: 11 }}>
-                          {ch.account_last_error}
+                {(data?.channels || []).map((ch) => {
+                  const isFullAuto = ch.publishing_mode === 'full_auto' && !ch.approval_required;
+                  const val = ch.validation || { passed_count: 0, total_count: 4, checks: [], blockers: [] };
+                  return (
+                    <tr key={ch.id} style={{ borderBottom: '1px solid var(--line, rgba(255,255,255,0.06))' }}>
+                      <td style={{ padding: '10px' }}>
+                        <strong>{ch.name}</strong>
+                        <div className="muted" style={{ fontSize: 11, textTransform: 'capitalize' }}>
+                          {ch.platform} · {ch.language} · {ch.posts_per_day}/day
                         </div>
-                      )}
-                    </td>
-                    <td style={{ padding: '10px', textTransform: 'capitalize' }}>{ch.active ? ch.automation_mode : 'disabled'}</td>
-                    <td style={{ padding: '10px' }}>
-                      {ch.publish_window_start}–{ch.publish_window_end}
-                      <div className="muted" style={{ fontSize: 11 }}>
-                        {ch.timezone}
-                        {ch.schedule_timer_time ? ` · Timer ${ch.schedule_timer_time}` : ''}
-                      </div>
-                    </td>
-                    <td style={{ padding: '10px' }}>{ch.ai_model_override || 'Workspace Default'}</td>
-                    <td style={{ padding: '10px', textAlign: 'right', whiteSpace: 'nowrap' }}>
-                      <div style={{ display: 'inline-flex', gap: 6 }}>
-                        <button
-                          className="button secondary sm"
-                          disabled={busyAction === `ch_${ch.id}`}
-                          onClick={() =>
-                            runAction(
-                              `ch_${ch.id}`,
-                              () =>
-                                api(`/automation/channels/${ch.id}/toggle`, {
-                                  method: 'POST',
-                                  body: JSON.stringify({ active: !ch.active }),
-                                }),
-                              `${ch.name} ${ch.active ? 'disabled' : 'enabled'}.`,
-                            )
-                          }
-                        >
-                          {ch.active ? 'Disable' : 'Enable'}
-                        </button>
-                        <button className="button secondary sm" onClick={() => openScheduleEditor(ch)}>
-                          Schedule
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                      <td style={{ padding: '10px' }}>
+                        <span className={`status-text ${ch.account_connected ? 'ok' : 'warn'}`}>
+                          {ch.account_connected ? ch.account_label || 'Connected' : 'Not Connected'}
+                        </span>
+                        {ch.account_last_error && (
+                          <div className="muted" style={{ fontSize: 11 }}>
+                            {ch.account_last_error}
+                          </div>
+                        )}
+                      </td>
+                      <td style={{ padding: '10px' }}>
+                        <span className={`status-text ${isFullAuto ? 'warn' : 'ok'}`}>
+                          {isFullAuto ? 'Full Auto (Opted In)' : 'Review Mode (Default)'}
+                        </span>
+                        <div className="muted" style={{ fontSize: 11 }}>
+                          {ch.active ? `Automation: ${ch.automation_mode}` : 'Channel disabled'}
+                        </div>
+                      </td>
+                      <td style={{ padding: '10px' }}>
+                        <span className={`status-text ${val.passed_count === val.total_count ? 'ok' : 'warn'}`}>
+                          {val.passed_count}/{val.total_count} checks
+                        </span>
+                        <div className="muted" style={{ fontSize: 11 }}>
+                          {ch.stage_counts?.pending_review ?? 0} in review · {ch.stage_counts?.published ?? 0} posted
+                        </div>
+                      </td>
+                      <td style={{ padding: '10px' }}>
+                        {ch.publish_window_start}–{ch.publish_window_end}
+                        <div className="muted" style={{ fontSize: 11 }}>
+                          {ch.timezone}
+                          {ch.schedule_timer_time ? ` · Timer ${ch.schedule_timer_time}` : ''}
+                        </div>
+                      </td>
+                      <td style={{ padding: '10px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                        <div style={{ display: 'inline-flex', gap: 6 }}>
+                          {isFullAuto ? (
+                            <button
+                              className="button secondary sm"
+                              disabled={busyAction === `policy_${ch.id}`}
+                              onClick={() =>
+                                runAction(
+                                  `policy_${ch.id}`,
+                                  () =>
+                                    api(`/channels/${ch.id}/agent-policy`, {
+                                      method: 'PATCH',
+                                      body: JSON.stringify({ publishing_mode: 'review' }),
+                                    }),
+                                  `${ch.name} switched back to Review Mode.`,
+                                )
+                              }
+                            >
+                              Switch to Review
+                            </button>
+                          ) : (
+                            <button className="button secondary sm" onClick={() => openOptInPanel(ch)}>
+                              Auto-Publish Opt-In
+                            </button>
+                          )}
+                          <button
+                            className="button secondary sm"
+                            disabled={busyAction === `ch_${ch.id}`}
+                            onClick={() =>
+                              runAction(
+                                `ch_${ch.id}`,
+                                () =>
+                                  api(`/automation/channels/${ch.id}/toggle`, {
+                                    method: 'POST',
+                                    body: JSON.stringify({ active: !ch.active }),
+                                  }),
+                                `${ch.name} ${ch.active ? 'disabled' : 'enabled'}.`,
+                              )
+                            }
+                          >
+                            {ch.active ? 'Disable' : 'Enable'}
+                          </button>
+                          <button className="button secondary sm" onClick={() => openScheduleEditor(ch)}>
+                            Schedule
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         )}
       </section>
+
+      {/* Explicit Per-Channel Full Auto Validation & Opt-In Panel */}
+      {optInChannel && (
+        <section className="card" style={{ borderColor: 'rgba(245, 158, 11, 0.55)' }}>
+          <div className="card-head" style={{ flexWrap: 'wrap', gap: 10 }}>
+            <div>
+              <h3>Validate Automatic Publishing Opt-In — {optInChannel.name}</h3>
+              <p className="muted" style={{ margin: '4px 0 0' }}>
+                Automatic publishing stays disabled unless you explicitly confirm below. Test Mode and existing approval controls remain available at all times.
+              </p>
+            </div>
+            <button
+              className="button secondary sm"
+              onClick={() => {
+                setOptInChannel(null);
+                setOptInConfirmed(false);
+              }}
+            >
+              Cancel
+            </button>
+          </div>
+          <div className="form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', marginTop: 12 }}>
+            {(optInChannel.validation?.checks || []).map((check) => (
+              <div key={check.key} className="checklist-item" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 4 }}>
+                <span className={`status-text ${check.ok ? 'ok' : 'warn'}`}>
+                  {check.ok ? <CheckCircle2 size={14} /> : <AlertTriangle size={14} />}
+                  <strong>{check.label}</strong>
+                </span>
+                <small className="muted">{check.detail}</small>
+              </div>
+            ))}
+          </div>
+          {!optInChannel.validation?.can_enable_full_auto && (
+            <p className="status-text warn" style={{ marginTop: 12, fontSize: 12 }}>
+              <AlertTriangle size={14} /> Resolve the required validation blockers above (active channel, connected OAuth, and ready AI engine) before enabling unattended publishing.
+            </p>
+          )}
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 14, fontSize: 13, cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={optInConfirmed}
+              disabled={!optInChannel.validation?.can_enable_full_auto}
+              onChange={(e) => setOptInConfirmed(e.target.checked)}
+            />
+            I understand that opting in allows <strong>{optInChannel.name}</strong> to approve and publish validated videos automatically (unless Test Mode is enabled).
+          </label>
+          <div style={{ marginTop: 12, display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+            <button
+              className="button secondary sm"
+              onClick={() => {
+                setOptInChannel(null);
+                setOptInConfirmed(false);
+              }}
+            >
+              Keep Review Mode
+            </button>
+            <button
+              className="button primary sm"
+              disabled={!optInChannel.validation?.can_enable_full_auto || !optInConfirmed || busyAction === 'opt_in_full_auto'}
+              onClick={async () => {
+                const res = await runAction(
+                  'opt_in_full_auto',
+                  () =>
+                    api(`/channels/${optInChannel.id}/agent-policy`, {
+                      method: 'PATCH',
+                      body: JSON.stringify({ publishing_mode: 'full_auto', confirm_full_auto: true }),
+                    }),
+                  `${optInChannel.name} opted into Full Auto publishing.`,
+                );
+                if (res) {
+                  setOptInChannel(null);
+                  setOptInConfirmed(false);
+                }
+              }}
+            >
+              Confirm Full Auto Opt-In
+            </button>
+          </div>
+        </section>
+      )}
 
       {/* Inline Schedule Editor Drawer */}
       {editingChannel && (
@@ -589,73 +940,25 @@ export default function AutomationDashboard({ showToast, setError, onNavigate })
       {/* Persistent Job Queue */}
       <section className="card">
         <div className="card-head" style={{ flexWrap: 'wrap', gap: 10 }}>
-          <div>
-            <h2>Persistent Offline &amp; Partial-Retry Queue</h2>
-            <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
-              Retry only the failed part (voiceover or video build) without wasting quota or losing built parts.
-            </p>
-          </div>
+          <h2>Persistent Job Queue</h2>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-            <button
-              className="button secondary sm"
-              disabled={busyAction === 'retry_all_failed'}
-              onClick={() =>
-                runAction(
-                  'retry_all_failed',
-                  () => api('/automation/jobs/retry-failed', { method: 'POST', body: JSON.stringify({ include_needs_review: false }) }),
-                  'Queued all failed jobs for retry.',
-                )
-              }
-            >
-              <RotateCcw size={13} /> Retry All Failed
-            </button>
-            <button
-              className="button secondary sm"
-              disabled={busyAction === 'resume_offline'}
-              onClick={() =>
-                runAction(
-                  'resume_offline',
-                  () => api('/automation/jobs/retry-offline', { method: 'POST', body: JSON.stringify({ force: false }) }),
-                  'Checked connectivity and resumed ready offline jobs.',
-                )
-              }
-            >
-              <Wifi size={13} /> Resume Offline Queue
-            </button>
-            <button
-              className="button secondary sm"
-              disabled={busyAction === 'clear_canceled'}
-              onClick={() =>
-                runAction(
-                  'clear_canceled',
-                  () => api('/automation/jobs/clear-finished', { method: 'POST', body: JSON.stringify({ include_ready: false }) }),
-                  'Cleared canceled jobs.',
-                )
-              }
-            >
-              <Trash2 size={13} /> Clear Canceled
-            </button>
+            {[
+              { key: 'production', label: `AI / Render (${(summary.ai_generation_active ?? 0) + (summary.rendering_queue ?? 0) + (summary.ready_jobs ?? 0)})` },
+              { key: 'scheduled', label: `Scheduled (${(summary.scheduled_videos ?? 0) + (summary.uploading ?? 0)})` },
+              { key: 'waiting_for_internet', label: `Offline Queue (${summary.offline_publish_queue ?? 0})` },
+              { key: 'attention', label: `Failures / Review (${attentionCount})` },
+              { key: 'published', label: `Published (${summary.published_videos ?? 0})` },
+              { key: 'all', label: 'All' },
+            ].map((tab) => (
+              <button
+                key={tab.key}
+                className={`subtab ${queueTab === tab.key ? 'active' : ''}`}
+                onClick={() => setQueueTab(tab.key)}
+              >
+                {tab.label}
+              </button>
+            ))}
           </div>
-        </div>
-
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 12 }}>
-          {[
-            { key: 'all', label: 'All' },
-            { key: 'waiting_for_internet', label: `Offline Queue (${summary.offline_publish_queue ?? 0})` },
-            { key: 'partial', label: `Part Failures (${(summary.voiceover_failed ?? 0) + (summary.video_failed ?? 0)})` },
-            { key: 'production', label: `AI / Render (${(summary.ai_generation_active ?? 0) + (summary.rendering_queue ?? 0)})` },
-            { key: 'scheduled', label: `Scheduled (${(summary.scheduled_videos ?? 0) + (summary.uploading ?? 0)})` },
-            { key: 'attention', label: `Needs Review / Failed (${(summary.needs_review_jobs ?? 0) + (summary.failed_jobs ?? 0)})` },
-            { key: 'published', label: `Published (${summary.published_videos ?? 0})` },
-          ].map((tab) => (
-            <button
-              key={tab.key}
-              className={`subtab ${queueTab === tab.key ? 'active' : ''}`}
-              onClick={() => setQueueTab(tab.key)}
-            >
-              {tab.label}
-            </button>
-          ))}
         </div>
 
         {filteredJobs.length === 0 ? (
@@ -670,214 +973,84 @@ export default function AutomationDashboard({ showToast, setError, onNavigate })
                   <th style={{ padding: '8px 10px' }}>Status</th>
                   <th style={{ padding: '8px 10px' }}>Scheduled</th>
                   <th style={{ padding: '8px 10px' }}>Attempts</th>
-                  <th style={{ padding: '8px 10px' }}>Details &amp; Parts</th>
+                  <th style={{ padding: '8px 10px' }}>Details</th>
                   <th style={{ padding: '8px 10px', textAlign: 'right' }}>Actions</th>
                 </tr>
               </thead>
               <tbody>
                 {filteredJobs.map((job) => {
                   const badge = STATUS_BADGE_MAP[job.status] || { cls: 'info', label: job.status };
-                  const canRetry = ['failed', 'needs_review', 'waiting_for_internet', 'canceled', 'pending'].includes(job.status);
-                  const canCancel = ['pending', 'running', 'generating', 'rendering', 'uploading', 'scheduled', 'waiting_for_internet'].includes(job.status);
-                  const isAwaitingWorker = job.stage === 'awaiting_local_worker';
-                  const hasContent = Boolean(job.content_id);
-                  const voiceFailed = job.narration_status === 'failed' || job.narration_status === 'offline_fallback' || job.build_parts?.voiceover?.status === 'failed';
-                  const videoFailed = job.video_status === 'failed' || job.build_parts?.video?.status === 'failed' || (job.status === 'failed' && ['render', 'retry_video'].includes(job.job_type));
+                  const canRetry = ['failed', 'needs_review', 'waiting_for_internet', 'canceled'].includes(job.status);
                   const postUrl = job.external_post_url || job.platform_url;
-                  const hasLogs = Array.isArray(job.logs) && job.logs.length > 0;
                   return (
-                    <React.Fragment key={job.id}>
-                      <tr style={{ borderBottom: '1px solid var(--line, rgba(255,255,255,0.06))' }}>
-                        <td style={{ padding: '10px' }}>
-                          <strong>#{job.id}</strong> · {job.job_type}
+                    <tr key={job.id} style={{ borderBottom: '1px solid var(--line, rgba(255,255,255,0.06))' }}>
+                      <td style={{ padding: '10px' }}>
+                        <strong>#{job.id}</strong> · {job.job_type}
+                        <div className="muted" style={{ fontSize: 11 }}>
+                          {job.content_title || `Content #${job.content_id || '—'}`}
+                        </div>
+                      </td>
+                      <td style={{ padding: '10px' }}>
+                        {job.channel_name || `Ch #${job.channel_id}`}
+                        <div className="muted" style={{ fontSize: 11, textTransform: 'capitalize' }}>
+                          {job.platform || '—'}
+                        </div>
+                      </td>
+                      <td style={{ padding: '10px' }}>
+                        <span className={`status-text ${badge.cls}`}>{badge.label}</span>
+                        {job.is_permanent_error ? (
                           <div className="muted" style={{ fontSize: 11 }}>
-                            {job.content_title || `Content #${job.content_id || '—'}`}
+                            <XCircle size={11} /> Permanent
                           </div>
-                        </td>
-                        <td style={{ padding: '10px' }}>
-                          {job.channel_name || `Ch #${job.channel_id}`}
-                          <div className="muted" style={{ fontSize: 11, textTransform: 'capitalize' }}>
-                            {job.platform || '—'}
+                        ) : null}
+                      </td>
+                      <td style={{ padding: '10px' }}>
+                        {fmtTime(job.original_scheduled_at || job.scheduled_at)}
+                        {job.network_blocked_at && (
+                          <div className="muted" style={{ fontSize: 11 }}>
+                            Offline since {fmtTime(job.network_blocked_at)}
                           </div>
-                        </td>
-                        <td style={{ padding: '10px' }}>
-                          <span className={`status-text ${badge.cls}`}>{badge.label}</span>
-                          {job.is_permanent_error ? (
-                            <div className="muted" style={{ fontSize: 11 }}>
-                              <XCircle size={11} /> Permanent
-                            </div>
-                          ) : null}
-                          {job.next_retry_at && job.status === 'pending' && (
-                            <div className="muted" style={{ fontSize: 10 }}>
-                              Retry: {fmtTime(job.next_retry_at)}
-                            </div>
+                        )}
+                      </td>
+                      <td style={{ padding: '10px' }}>
+                        {job.attempts}/{job.max_attempts}
+                      </td>
+                      <td style={{ padding: '10px', maxWidth: 320 }}>
+                        <div style={{ fontSize: 12 }}>{job.status_reason || job.error || job.stage || '—'}</div>
+                        {postUrl && (
+                          <a href={postUrl} target="_blank" rel="noreferrer" style={{ fontSize: 11 }}>
+                            Open Post
+                          </a>
+                        )}
+                      </td>
+                      <td style={{ padding: '10px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                        <div style={{ display: 'inline-flex', gap: 6 }}>
+                          {canRetry && (
+                            <button
+                              className="button secondary sm"
+                              disabled={busyAction === `retry_${job.id}`}
+                              onClick={() =>
+                                runAction(
+                                  `retry_${job.id}`,
+                                  () => api(`/automation/jobs/${job.id}/retry`, { method: 'POST' }),
+                                  `Job #${job.id} requeued safely.`,
+                                )
+                              }
+                            >
+                              Retry
+                            </button>
                           )}
-                        </td>
-                        <td style={{ padding: '10px' }}>
-                          {fmtTime(job.original_scheduled_at || job.scheduled_at)}
-                          {job.network_blocked_at && (
-                            <div className="muted" style={{ fontSize: 11 }}>
-                              Offline since {fmtTime(job.network_blocked_at)}
-                            </div>
+                          {onNavigate && (
+                            <button
+                              className="button secondary sm"
+                              onClick={() => onNavigate('Video Studio & Upload')}
+                            >
+                              Review
+                            </button>
                           )}
-                        </td>
-                        <td style={{ padding: '10px' }}>
-                          {job.attempts}/{job.max_attempts}
-                        </td>
-                        <td style={{ padding: '10px', maxWidth: 340 }}>
-                          <div style={{ fontSize: 12 }}>{job.status_reason || job.error || job.stage || '—'}</div>
-                          {job.narration_status === 'failed' && job.narration_error && (
-                            <div style={{ fontSize: 11, color: '#f87171', marginTop: 2 }}>
-                              Voice: {job.narration_error.slice(0, 120)}
-                            </div>
-                          )}
-                          <BuildPartBadges job={job} />
-                          <div style={{ display: 'flex', gap: 10, marginTop: 4 }}>
-                            {postUrl && (
-                              <a href={postUrl} target="_blank" rel="noreferrer" style={{ fontSize: 11 }}>
-                                Open Post
-                              </a>
-                            )}
-                            {hasLogs && (
-                              <button
-                                type="button"
-                                onClick={() => setExpandedLogJobId((prev) => (prev === job.id ? null : job.id))}
-                                style={{ background: 'none', border: 'none', color: '#60a5fa', cursor: 'pointer', fontSize: 11, padding: 0 }}
-                              >
-                                {expandedLogJobId === job.id ? 'Hide Logs' : `Logs (${job.logs.length})`}
-                              </button>
-                            )}
-                          </div>
-                        </td>
-                        <td style={{ padding: '10px', textAlign: 'right', whiteSpace: 'nowrap' }}>
-                          <div style={{ display: 'inline-flex', gap: 5, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-                            {hasContent && voiceFailed && (
-                              <button
-                                className="button secondary sm"
-                                title="Retry voiceover only (attaches audio to existing video without re-rendering scenes)"
-                                disabled={busyAction === `rvo_${job.content_id}`}
-                                onClick={() =>
-                                  runAction(
-                                    `rvo_${job.content_id}`,
-                                    () =>
-                                      api(`/content/${job.content_id}/retry-part`, {
-                                        method: 'POST',
-                                        body: JSON.stringify({ part: 'voiceover', allow_offline_tts: true }),
-                                      }),
-                                    `Queued voiceover retry for content #${job.content_id}.`,
-                                  )
-                                }
-                              >
-                                <Mic size={12} /> Voice
-                              </button>
-                            )}
-                            {hasContent && videoFailed && (
-                              <button
-                                className="button secondary sm"
-                                title="Retry video build (reuses saved voiceover WAV)"
-                                disabled={busyAction === `rv_${job.content_id}`}
-                                onClick={() =>
-                                  runAction(
-                                    `rv_${job.content_id}`,
-                                    () =>
-                                      api(`/content/${job.content_id}/retry-part`, {
-                                        method: 'POST',
-                                        body: JSON.stringify({ part: 'video', reuse_narration: true }),
-                                      }),
-                                    `Queued video build retry for content #${job.content_id}.`,
-                                  )
-                                }
-                              >
-                                <Film size={12} /> Video
-                              </button>
-                            )}
-                            {isAwaitingWorker && (
-                              <button
-                                className="button secondary sm"
-                                title="Switch from offline local worker to server backend"
-                                disabled={busyAction === `fs_${job.id}`}
-                                onClick={() =>
-                                  runAction(
-                                    `fs_${job.id}`,
-                                    () => api(`/automation/jobs/${job.id}/force-server`, { method: 'POST' }),
-                                    `Job #${job.id} switched to server backend.`,
-                                  )
-                                }
-                              >
-                                Run Here
-                              </button>
-                            )}
-                            {canRetry && (
-                              <button
-                                className="button secondary sm"
-                                disabled={busyAction === `retry_${job.id}`}
-                                onClick={() =>
-                                  runAction(
-                                    `retry_${job.id}`,
-                                    () => api(`/automation/jobs/${job.id}/retry`, { method: 'POST' }),
-                                    `Job #${job.id} requeued safely (attempts reset).`,
-                                  )
-                                }
-                              >
-                                {job.status === 'pending' ? 'Retry Now' : 'Retry'}
-                              </button>
-                            )}
-                            {['pending', 'waiting_for_internet'].includes(job.status) && (
-                              <button
-                                className="button secondary sm"
-                                title="Move job to front of queue"
-                                disabled={busyAction === `prio_${job.id}`}
-                                onClick={() =>
-                                  runAction(
-                                    `prio_${job.id}`,
-                                    () =>
-                                      api(`/automation/jobs/${job.id}/priority`, {
-                                        method: 'POST',
-                                        body: JSON.stringify({ priority: 10 }),
-                                      }),
-                                    `Job #${job.id} prioritized.`,
-                                  )
-                                }
-                              >
-                                <ArrowUp size={12} />
-                              </button>
-                            )}
-                            {canCancel && (
-                              <button
-                                className="button danger sm"
-                                disabled={busyAction === `cancel_${job.id}`}
-                                onClick={() =>
-                                  runAction(
-                                    `cancel_${job.id}`,
-                                    () => api(`/jobs/${job.id}/cancel`, { method: 'POST' }),
-                                    `Job #${job.id} canceled.`,
-                                  )
-                                }
-                              >
-                                Cancel
-                              </button>
-                            )}
-                            {onNavigate && (
-                              <button
-                                className="button secondary sm"
-                                onClick={() => onNavigate('Video Studio & Upload')}
-                              >
-                                Review
-                              </button>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                      {expandedLogJobId === job.id && hasLogs && (
-                        <tr style={{ background: 'rgba(15, 23, 42, 0.45)' }}>
-                          <td colSpan={7} style={{ padding: '8px 14px' }}>
-                            <pre style={{ margin: 0, fontSize: 11, whiteSpace: 'pre-wrap', maxHeight: 160, overflowY: 'auto', opacity: 0.9 }}>
-                              {job.logs.join('\n')}
-                            </pre>
-                          </td>
-                        </tr>
-                      )}
-                    </React.Fragment>
+                        </div>
+                      </td>
+                    </tr>
                   );
                 })}
               </tbody>

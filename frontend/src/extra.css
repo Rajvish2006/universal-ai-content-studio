@@ -476,6 +476,61 @@
   color: var(--err-text);
 }
 
+.live-talk-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 16px;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+
+.live-talk-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.live-talk-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  flex-shrink: 0;
+}
+
+.live-talk-dot.listening {
+  background: var(--err-text);
+  animation: liveTalkPulse 1.2s ease-in-out infinite;
+}
+
+.live-talk-dot.speaking {
+  background: var(--ok-text);
+  animation: liveTalkPulse 1.1s ease-in-out infinite;
+}
+
+.live-talk-dot.thinking,
+.live-talk-dot.transcribing {
+  background: var(--warn-text);
+  animation: liveTalkPulse 0.9s ease-in-out infinite;
+}
+
+@keyframes liveTalkPulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(1.25);
+  }
+}
+
 /* Checklists, Drafts & Video Preview */
 .checklist {
   display: grid;

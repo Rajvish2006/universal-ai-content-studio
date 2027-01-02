@@ -1,0 +1,36 @@
+# Dependencies & build output (rebuilt inside Docker stages)
+node_modules
+frontend/dist
+
+# Runtime data, media exports, and local SQLite files
+data
+*.db
+*.db-wal
+*.db-shm
+
+# Backups, reports, and IDE/workspace metadata
+backups
+.backups
+.aistudio
+.migration-reports
+.git
+.gitignore
+
+# Secrets and local environment files
+.env
+.env.*
+!.env.example
+.app_secret
+*service-account*.json
+*firebase-adminsdk*.json
+logs
+
+# Non-runtime directories & scripts
+tests
+docs
+windows-worker
+functions
+training
+*.bat
+*.ps1
+*.md

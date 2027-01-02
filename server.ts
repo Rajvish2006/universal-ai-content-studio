@@ -10,10 +10,12 @@ import {
   checkConnectivityAndResume,
   processNextPendingJob,
   recoverInterruptedJobs,
+  runScheduledDailyWorkflows,
 } from './server/services/scheduler.ts';
 import { runDueChannelAgents } from './server/services/agent.ts';
 import { reclaimExpiredWorkerLeases } from './server/services/workerQueue.ts';
 import { dispatchDueMorningReportsIST } from './server/services/reports.ts';
+import { createBackgroundTask } from './server/services/backgroundTask.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -28,13 +30,16 @@ async function startServer() {
     console.log(`Reclaimed ${reclaimed} expired worker job lease(s) on startup.`);
   }
 
+  const runEmbeddedWorker = String(process.env.WORKER_MODE || 'embedded').trim().toLowerCase() !== 'external';
+  const processJobs = createBackgroundTask('jobs', async () => {
+    await processNextPendingJob(db);
+  });
+  const runAgents = createBackgroundTask('agents', async () => {
+    await runDueChannelAgents(db);
+    await processJobs();
+  });
   const wakeAutomation = () => {
-    setImmediate(() => {
-      void runDueChannelAgents(db).then((ran) => {
-        if (ran > 0) void processNextPendingJob(db);
-        else void processNextPendingJob(db);
-      });
-    });
+    if (runEmbeddedWorker) setImmediate(() => { void runAgents(); });
   };
 
   const app = createStudioApp(db, { onAutomationWakeup: wakeAutomation });
@@ -76,50 +81,57 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
-  const runEmbeddedWorker = String(process.env.WORKER_MODE || 'embedded').trim().toLowerCase() !== 'external';
   const intervals: Array<ReturnType<typeof setInterval>> = [];
 
   if (runEmbeddedWorker) {
     intervals.push(
       setInterval(() => {
-        void processNextPendingJob(db);
+        void processJobs();
       }, 5000),
     );
 
+    const maintenance = createBackgroundTask('maintenance', async () => {
+      reclaimExpiredWorkerLeases(db);
+      await checkConnectivityAndResume(db);
+    });
+    const runDaily = createBackgroundTask('daily', async () => {
+      await runScheduledDailyWorkflows(db);
+      await processJobs();
+    });
+    const recoverConnectivity = createBackgroundTask('connectivity', async () => {
+      await checkConnectivityAndResume(db, { force: true });
+      await processJobs();
+    });
+    const sendReports = createBackgroundTask('reports', async () => {
+      await dispatchDueMorningReportsIST(db);
+    });
+
     intervals.push(
       setInterval(() => {
-        reclaimExpiredWorkerLeases(db);
-        void checkConnectivityAndResume(db).then(({ recovery }) => {
-          if (recovery.resumed > 0) void processNextPendingJob(db);
-        });
-        void dispatchDueMorningReportsIST(db);
-        void runDueChannelAgents(db).then((ran) => {
-          if (ran > 0) void processNextPendingJob(db);
-        });
+        void maintenance();
+        void runDaily();
+        void sendReports();
+        void runAgents();
       }, 60000),
     );
 
     const startupConnTimer = setTimeout(() => {
-      void checkConnectivityAndResume(db, { force: true }).then(({ recovery }) => {
-        if (recovery.resumed > 0) void processNextPendingJob(db);
-      });
+      void recoverConnectivity();
     }, 2500);
     startupConnTimer.unref?.();
 
     const startupJobTimer = setTimeout(() => {
-      void processNextPendingJob(db);
+      void processJobs();
     }, 1500);
     startupJobTimer.unref?.();
 
     const startupAgentTimer = setTimeout(() => {
-      void runDueChannelAgents(db).then((ran) => {
-        if (ran > 0) void processNextPendingJob(db);
-      });
+      void runAgents();
     }, 8000);
     startupAgentTimer.unref?.();
 
     const startupReportTimer = setTimeout(() => {
-      void dispatchDueMorningReportsIST(db);
+      void sendReports();
     }, 60000);
     startupReportTimer.unref?.();
   } else {

@@ -221,60 +221,42 @@ function pickSupportedAudioMime() {
   return '';
 }
 
-function speakWithBrowserTts(text) {
+function speakWithBrowserTts(text, onComplete) {
   try {
-    if (typeof window === 'undefined' || !window.speechSynthesis || !text) return;
+    if (typeof window === 'undefined' || !window.speechSynthesis || !text) {
+      onComplete?.();
+      return;
+    }
     window.speechSynthesis.cancel();
     const utter = new SpeechSynthesisUtterance(text);
     utter.rate = 1.02;
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      onComplete?.();
+    };
+    utter.onend = finish;
+    utter.onerror = finish;
     window.speechSynthesis.speak(utter);
   } catch {
-    // ignore speech synthesis failures
+    onComplete?.();
   }
 }
 
 function getFriendlyItemStatus(item) {
   if (item.status === 'published') return 'Published';
   if (item.status === 'canceled') return 'Canceled';
-  if (item.job_status === 'waiting_for_internet') {
-    return 'Queued offline — resumes automatically when online';
+  if (item.rendered_url || item.staged_video_url) return `Ready to upload (${item.subtitle_style || 'Bold'} captions)`;
+  if (item.job_type === 'render' && item.job_status === 'running') {
+    return `Creating video & captions (${item.job_progress || 0}%)`;
   }
-  if (item.rendered_url || item.staged_video_url) {
-    if (item.narration_status === 'failed') {
-      return `Video ready — Voiceover failed (click Retry Voiceover)`;
-    }
-    if (item.narration_status === 'offline_fallback') {
-      return `Ready (Offline voice · ${item.subtitle_style || 'Bold'} captions)`;
-    }
-    return `Ready to upload (${item.subtitle_style || 'Bold'} captions)`;
+  if (item.job_type === 'render' && item.job_status === 'pending') {
+    return item.job_error ? `Retrying video render (${item.job_progress || 0}%)` : 'Waiting to render video';
   }
-  if (['render', 'retry_video', 'retry_voiceover', 'retry_subtitles', 'retry_thumbnail'].includes(item.job_type) && ['running', 'rendering'].includes(item.job_status)) {
-    const label =
-      item.job_type === 'retry_voiceover'
-        ? 'Rebuilding voiceover'
-        : item.job_type === 'retry_subtitles'
-          ? 'Rebuilding captions'
-          : item.job_type === 'retry_thumbnail'
-            ? 'Rebuilding thumbnail'
-            : 'Creating video & captions';
-    return `${label} (${item.job_progress || 0}%)`;
+  if (item.job_type === 'render' && item.job_status === 'failed') {
+    return 'Video render failed';
   }
-  if (['generate', 'retry_script'].includes(item.job_type) && ['running', 'generating'].includes(item.job_status)) {
-    return 'Writing script & scenes';
-  }
-  if (['render', 'retry_video'].includes(item.job_type) && item.job_status === 'pending') {
-    return item.job_error
-      ? `Retrying video render (${item.job_progress || 0}%)`
-      : item.has_narration
-        ? 'Waiting to build video (voiceover saved)'
-        : 'Waiting to render video';
-  }
-  if (item.video_status === 'failed' || (['render', 'retry_video'].includes(item.job_type) && item.job_status === 'failed')) {
-    return item.has_narration
-      ? 'Video build failed (voiceover saved — retry video only)'
-      : 'Video render failed';
-  }
-  if (item.narration_status === 'failed') return 'Voiceover failed — retry voiceover';
   if (!item.has_script) return 'Writing script & scenes';
   return 'Script ready for video';
 }
@@ -1172,13 +1154,13 @@ function StudioWorkspace({ firebaseUser, verifiedMe, sessionBanner, onRefreshAut
 
   const hasActiveWork = useMemo(
     () =>
-      jobs.some((j) => ['pending', 'running', 'generating', 'rendering', 'uploading'].includes(j.status)) ||
+      jobs.some((j) => j.status === 'pending' || j.status === 'running') ||
       agentRuns.some((r) => r.status === 'running') ||
       batches.some(
         (b) =>
           b.current_phase === 'generating_scripts' ||
           b.current_phase === 'rendering_videos' ||
-          b.items?.some((it) => ['running', 'pending', 'generating', 'rendering'].includes(it.job_status)),
+          b.items?.some((it) => it.job_status === 'running' || it.job_status === 'pending'),
       ),
     [jobs, batches, agentRuns],
   );
@@ -2395,74 +2377,14 @@ function CampaignBoardPage({
                           <div className="meta-line">
                             {getFriendlyItemStatus(it)}
                             {it.job_error ? ` — ${it.job_error}` : ''}
-                            {it.narration_status === 'failed' && it.narration_error ? ` · Voice error: ${it.narration_error}` : ''}
                           </div>
-                          {!it.rendered_url && !it.staged_video_url && ['render', 'retry_video', 'retry_voiceover'].includes(it.job_type) && ['running', 'rendering'].includes(it.job_status) && (
+                          {!it.rendered_url && !it.staged_video_url && it.job_type === 'render' && it.job_status === 'running' && (
                             <div className="progress-track" style={{ marginTop: 6, height: 5 }}>
                               <div className="progress-fill" style={{ width: `${Math.max(5, it.job_progress || 0)}%` }} />
                             </div>
                           )}
                         </div>
                         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                          {it.has_script && (it.narration_status === 'failed' || it.narration_status === 'offline_fallback') && it.status !== 'canceled' && (
-                            <button
-                              type="button"
-                              className="button secondary sm"
-                              disabled={busy}
-                              title="Rebuild voiceover only (attaches audio to existing video without re-rendering scenes)"
-                              onClick={() =>
-                                act(
-                                  () =>
-                                    api(`/content/${it.id}/retry-part`, {
-                                      method: 'POST',
-                                      body: JSON.stringify({ part: 'voiceover', allow_offline_tts: true }),
-                                    }),
-                                  'Voiceover retry queued',
-                                )
-                              }
-                            >
-                              <RefreshCw size={13} /> Retry Voiceover
-                            </button>
-                          )}
-                          {(it.video_status === 'failed' || (it.job_status === 'failed' && ['render', 'retry_video'].includes(it.job_type)) || it.job_status === 'waiting_for_internet') && it.status !== 'canceled' && (
-                            <button
-                              type="button"
-                              className="button secondary sm"
-                              disabled={busy}
-                              title="Rebuild video while reusing any saved voiceover audio"
-                              onClick={() =>
-                                act(
-                                  () =>
-                                    api(`/content/${it.id}/retry-part`, {
-                                      method: 'POST',
-                                      body: JSON.stringify({ part: 'video', reuse_narration: true }),
-                                    }),
-                                  it.has_narration ? 'Video rebuild queued (reusing saved voiceover)' : 'Video rebuild queued',
-                                )
-                              }
-                            >
-                              <RefreshCw size={13} /> Retry Video Build
-                            </button>
-                          )}
-                          {!it.rendered_url && !it.staged_video_url && it.job_status === 'failed' && ['generate', 'retry_script'].includes(it.job_type) && (
-                            <button
-                              type="button"
-                              className="button secondary sm"
-                              disabled={busy}
-                              onClick={() =>
-                                act(
-                                  () =>
-                                    api(`/content/${it.id}/retry-part`, {
-                                      method: 'POST',
-                                      body: JSON.stringify({ part: 'script' }),
-                                    }),
-                                  'Script retry queued',
-                                )
-                              }
-                            >
-                              <RefreshCw size={13} /> Retry Script
-                            </button>
-                          )}
                           {it.subtitle_url && (
                             <button
                               type="button"
@@ -2562,6 +2484,8 @@ function LiveAiManagerPage({
   const [isRecording, setIsRecording] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [recSeconds, setRecSeconds] = useState(0);
+  const [liveTalkActive, setLiveTalkActive] = useState(false);
+  const [liveTalkPhase, setLiveTalkPhase] = useState('idle'); // 'idle' | 'listening' | 'transcribing' | 'thinking' | 'speaking'
   const mediaRecorderRef = useRef(null);
   const audioChunksRef = useRef([]);
   const recTimerRef = useRef(null);
@@ -2569,6 +2493,13 @@ function LiveAiManagerPage({
   const chatEndRef = useRef(null);
   const activeAudioRef = useRef(null);
   const chatAbortRef = useRef(null);
+  const liveTalkActiveRef = useRef(false);
+  const liveTalkSilentTurnsRef = useRef(0);
+  const liveTalkRestartTimerRef = useRef(null);
+  const vadCtxRef = useRef(null);
+  const vadRafRef = useRef(null);
+  const vadMaxTimerRef = useRef(null);
+  const activeMicStreamRef = useRef(null);
 
   // Channel analytics + policy side panel state
   const [liveAnalytics, setLiveAnalytics] = useState(null);
@@ -2611,15 +2542,92 @@ function LiveAiManagerPage({
     }
   }, [messages.length, sending, streamingText]);
 
+  function cleanupVadResources() {
+    if (vadRafRef.current) {
+      cancelAnimationFrame(vadRafRef.current);
+      vadRafRef.current = null;
+    }
+    if (vadMaxTimerRef.current) {
+      clearTimeout(vadMaxTimerRef.current);
+      vadMaxTimerRef.current = null;
+    }
+    if (liveTalkRestartTimerRef.current) {
+      clearTimeout(liveTalkRestartTimerRef.current);
+      liveTalkRestartTimerRef.current = null;
+    }
+    if (vadCtxRef.current) {
+      try {
+        void vadCtxRef.current.close();
+      } catch {
+        // ignore close errors
+      }
+      vadCtxRef.current = null;
+    }
+  }
+
+  function stopActivePlayback() {
+    if (activeAudioRef.current) {
+      activeAudioRef.current.onended = null;
+      activeAudioRef.current.onerror = null;
+      activeAudioRef.current.pause();
+      activeAudioRef.current = null;
+    }
+    try {
+      window.speechSynthesis?.cancel();
+    } catch {
+      // ignore
+    }
+  }
+
+  function stopLiveTalk() {
+    liveTalkActiveRef.current = false;
+    liveTalkSilentTurnsRef.current = 0;
+    setLiveTalkActive(false);
+    setLiveTalkPhase('idle');
+    cleanupVadResources();
+    stopActivePlayback();
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = null;
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        // ignore
+      }
+      recognitionRef.current = null;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      try {
+        mediaRecorderRef.current.onstop = null;
+        mediaRecorderRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    mediaRecorderRef.current = null;
+    if (activeMicStreamRef.current) {
+      activeMicStreamRef.current.getTracks().forEach((t) => t.stop());
+      activeMicStreamRef.current = null;
+    }
+    if (recTimerRef.current) {
+      clearInterval(recTimerRef.current);
+      recTimerRef.current = null;
+    }
+    setIsRecording(false);
+    setIsTranscribing(false);
+  }
+
   useEffect(() => {
     return () => {
-      chatAbortRef.current?.abort();
-      if (recTimerRef.current) clearInterval(recTimerRef.current);
-      if (activeAudioRef.current) {
-        activeAudioRef.current.pause();
-      }
+      stopLiveTalk();
     };
   }, []);
+
+  useEffect(() => {
+    if (liveTalkActiveRef.current) {
+      stopLiveTalk();
+    }
+  }, [selectedChannelId]);
 
   async function loadConversation(chId) {
     if (!chId) return;
@@ -2634,18 +2642,29 @@ function LiveAiManagerPage({
     }
   }
 
-  function playAgentAudio(msg) {
-    if (activeAudioRef.current) {
-      activeAudioRef.current.pause();
-      activeAudioRef.current = null;
-    }
+  function playAgentAudio(msg, onComplete) {
+    stopActivePlayback();
+    const finish = () => {
+      onComplete?.();
+    };
     if (msg?.audioBase64) {
       const audio = new Audio(`data:${msg.audioMime || 'audio/wav'};base64,${msg.audioBase64}`);
       activeAudioRef.current = audio;
-      audio.play().catch(() => speakWithBrowserTts(msg.text));
+      audio.onended = () => {
+        activeAudioRef.current = null;
+        finish();
+      };
+      audio.onerror = () => {
+        activeAudioRef.current = null;
+        speakWithBrowserTts(msg.text, finish);
+      };
+      audio.play().catch(() => {
+        activeAudioRef.current = null;
+        speakWithBrowserTts(msg.text, finish);
+      });
       return;
     }
-    speakWithBrowserTts(msg?.text);
+    speakWithBrowserTts(msg?.text, finish);
   }
 
   function stopChatGeneration() {
@@ -2655,14 +2674,39 @@ function LiveAiManagerPage({
     }
   }
 
-  async function sendChatMessage(customText = null) {
+  function scheduleNextLiveTalkTurn(delayMs = 350) {
+    if (!liveTalkActiveRef.current) return;
+    if (liveTalkRestartTimerRef.current) clearTimeout(liveTalkRestartTimerRef.current);
+    liveTalkRestartTimerRef.current = setTimeout(() => {
+      if (liveTalkActiveRef.current) {
+        void startLiveTalkListening();
+      }
+    }, delayMs);
+  }
+
+  function interruptLiveTalk() {
+    if (!liveTalkActiveRef.current) return;
+    stopActivePlayback();
+    if (chatAbortRef.current) {
+      chatAbortRef.current.abort();
+      chatAbortRef.current = null;
+    }
+    setSending(false);
+    setStreamStatus('');
+    setStreamingText('');
+    scheduleNextLiveTalkTurn(180);
+  }
+
+  async function sendChatMessage(customText = null, options = {}) {
     const textToSend = String(customText ?? inputText).trim();
     if (!textToSend || !selectedChannelId || sending) return;
+    const fromLiveTalk = Boolean(options?.fromLiveTalk);
 
     setError('');
     setInputText('');
     setStreamStatus('Connecting to AI Manager…');
     setStreamingText('');
+    if (fromLiveTalk) setLiveTalkPhase('thinking');
     const optimisticUser = {
       id: `temp-${Date.now()}`,
       role: 'user',
@@ -2686,7 +2730,7 @@ function LiveAiManagerPage({
           body: JSON.stringify({
             channel_id: Number(selectedChannelId),
             message: textToSend,
-            speak_reply: speakReply,
+            speak_reply: speakReply || fromLiveTalk,
             allow_live_publish: allowLivePublish,
             allow_auto_approve: agentAutoApprove,
           }),
@@ -2701,7 +2745,10 @@ function LiveAiManagerPage({
         },
       );
 
-      if (!res) return;
+      if (!res) {
+        if (fromLiveTalk && liveTalkActiveRef.current) scheduleNextLiveTalkTurn(350);
+        return;
+      }
 
       const agentMsg = {
         ...(res.agent_message || {}),
@@ -2723,7 +2770,14 @@ function LiveAiManagerPage({
       if (res.analytics) {
         setLiveAnalytics({ metrics: res.analytics, fetched_at: new Date().toISOString(), metric_source: 'AI Live Check' });
       }
-      if (speakReply) {
+      if (fromLiveTalk && liveTalkActiveRef.current) {
+        setLiveTalkPhase('speaking');
+        playAgentAudio(agentMsg, () => {
+          if (liveTalkActiveRef.current) {
+            scheduleNextLiveTalkTurn(350);
+          }
+        });
+      } else if (speakReply) {
         playAgentAudio(agentMsg);
       }
       await load();
@@ -2747,6 +2801,9 @@ function LiveAiManagerPage({
         setMessages((prev) => prev.filter((m) => m.id !== optimisticUser.id));
         setInputText(textToSend);
         setError(err.message);
+        if (fromLiveTalk && liveTalkActiveRef.current) {
+          stopLiveTalk();
+        }
       }
     } finally {
       chatAbortRef.current = null;
@@ -2855,6 +2912,159 @@ function LiveAiManagerPage({
     }
   }
 
+  async function startLiveTalkListening() {
+    if (!liveTalkActiveRef.current) return;
+    cleanupVadResources();
+    stopActivePlayback();
+    setError('');
+
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      stopLiveTalk();
+      setError('Hands-free Live Talk requires microphone access and MediaRecorder support in this browser.');
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (!liveTalkActiveRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      activeMicStreamRef.current = stream;
+      const mimeType = pickSupportedAudioMime();
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      audioChunksRef.current = [];
+      mediaRecorderRef.current = recorder;
+
+      let heardSpeech = false;
+      let speechStartedAt = 0;
+      let lastSpeechAt = 0;
+
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (AudioCtx) {
+        const ctx = new AudioCtx();
+        vadCtxRef.current = ctx;
+        const source = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 512;
+        source.connect(analyser);
+        const data = new Uint8Array(analyser.fftSize);
+
+        const tickVad = () => {
+          if (!liveTalkActiveRef.current || mediaRecorderRef.current !== recorder || recorder.state === 'inactive') {
+            return;
+          }
+          analyser.getByteTimeDomainData(data);
+          let sumSq = 0;
+          for (let i = 0; i < data.length; i += 1) {
+            const v = (data[i] - 128) / 128;
+            sumSq += v * v;
+          }
+          const rms = Math.sqrt(sumSq / data.length);
+          const now = Date.now();
+          if (rms > 0.028) {
+            if (!heardSpeech) {
+              heardSpeech = true;
+              speechStartedAt = now;
+            }
+            lastSpeechAt = now;
+          } else if (heardSpeech && now - lastSpeechAt >= 1350 && now - speechStartedAt >= 750) {
+            if (recorder.state !== 'inactive') recorder.stop();
+            return;
+          }
+          vadRafRef.current = requestAnimationFrame(tickVad);
+        };
+        vadRafRef.current = requestAnimationFrame(tickVad);
+      }
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          audioChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        cleanupVadResources();
+        if (recTimerRef.current) {
+          clearInterval(recTimerRef.current);
+          recTimerRef.current = null;
+        }
+        stream.getTracks().forEach((t) => t.stop());
+        if (activeMicStreamRef.current === stream) activeMicStreamRef.current = null;
+        setIsRecording(false);
+
+        if (!liveTalkActiveRef.current) return;
+        const blob = new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
+        if (blob.size < 350 || !heardSpeech) {
+          liveTalkSilentTurnsRef.current += 1;
+          if (liveTalkSilentTurnsRef.current >= 3) {
+            stopLiveTalk();
+            showToast('Live Talk ended after 3 silent turns. Click Live Talk whenever you are ready.');
+            return;
+          }
+          scheduleNextLiveTalkTurn(450);
+          return;
+        }
+
+        liveTalkSilentTurnsRef.current = 0;
+        setIsTranscribing(true);
+        setLiveTalkPhase('transcribing');
+        try {
+          const form = new FormData();
+          form.append('file', blob, 'live-talk-turn.webm');
+          const res = await api('/agent/transcribe', {
+            method: 'POST',
+            body: form,
+          });
+          setIsTranscribing(false);
+          if (!liveTalkActiveRef.current) return;
+          if (res?.text?.trim()) {
+            await sendChatMessage(res.text.trim(), { fromLiveTalk: true });
+          } else {
+            scheduleNextLiveTalkTurn(450);
+          }
+        } catch (err) {
+          setIsTranscribing(false);
+          setError(err.message);
+          stopLiveTalk();
+        }
+      };
+
+      recorder.start();
+      setIsRecording(true);
+      setRecSeconds(0);
+      setLiveTalkPhase('listening');
+      recTimerRef.current = setInterval(() => setRecSeconds((s) => s + 1), 1000);
+      vadMaxTimerRef.current = setTimeout(() => {
+        if (mediaRecorderRef.current === recorder && recorder.state !== 'inactive') {
+          recorder.stop();
+        }
+      }, 22000);
+    } catch {
+      stopLiveTalk();
+      setError('Microphone permission denied. Allow mic access to start Live Talk.');
+    }
+  }
+
+  function toggleLiveTalk() {
+    if (liveTalkActiveRef.current) {
+      stopLiveTalk();
+      showToast('Live Talk ended.');
+      return;
+    }
+    if (!selectedChannelId) return;
+    if (!settings?.gemini_configured) {
+      setError('Live Talk voice transcription requires Gemini to be configured on the server.');
+      return;
+    }
+    liveTalkActiveRef.current = true;
+    liveTalkSilentTurnsRef.current = 0;
+    setSpeakReply(true);
+    setLiveTalkActive(true);
+    setLiveTalkPhase('listening');
+    void startLiveTalkListening();
+  }
+
   async function clearChatHistory() {
     if (!selectedChannelId) return;
     await act(async () => {
@@ -2899,10 +3109,14 @@ function LiveAiManagerPage({
   }
 
   const quickCommands = [
+    'Full production status across all channels',
+    'Show pending review queue',
+    'Show failed jobs and how to fix them',
+    'Run daily workflow now',
+    'Check network & resume waiting queue',
     'Check my channel analytics and suggest what to post next',
-    'Publish or schedule my ready video based on analytics',
-    'Find today’s top stories and start 2 voiceover videos',
-    'Update my channel tone for higher watch time & queue 1 video',
+    'Turn Test Mode ON',
+    'Pause all automation',
   ];
 
   if (!channels.length) {
@@ -2951,15 +3165,50 @@ function LiveAiManagerPage({
               <span>Allow AI live upload</span>
             </label>
           </div>
-          <button
-            type="button"
-            className="button secondary sm"
-            disabled={loadingChat || sending || messages.length === 0}
-            onClick={clearChatHistory}
-          >
-            Clear Chat
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className={`button sm ${liveTalkActive ? 'danger' : 'primary'}`}
+              disabled={loadingChat}
+              onClick={toggleLiveTalk}
+            >
+              <Radio size={14} /> {liveTalkActive ? 'End Live Talk' : 'Live Talk'}
+            </button>
+            <button
+              type="button"
+              className="button secondary sm"
+              disabled={loadingChat || sending || messages.length === 0}
+              onClick={clearChatHistory}
+            >
+              Clear Chat
+            </button>
+          </div>
         </div>
+
+        {liveTalkActive && (
+          <div className="live-talk-banner" role="status" aria-live="polite">
+            <div className="live-talk-status">
+              <span className={`live-talk-dot ${liveTalkPhase}`} />
+              <span>
+                {liveTalkPhase === 'listening' && `Listening… (${formatDurationClock(recSeconds)}) — pause briefly to send`}
+                {liveTalkPhase === 'transcribing' && 'Transcribing your voice…'}
+                {liveTalkPhase === 'thinking' && (streamStatus || 'Acting on your studio & replying…')}
+                {liveTalkPhase === 'speaking' && 'Speaking reply…'}
+                {liveTalkPhase === 'idle' && 'Live Talk ready'}
+              </span>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              {(liveTalkPhase === 'speaking' || liveTalkPhase === 'thinking') && (
+                <button type="button" className="button secondary sm" onClick={interruptLiveTalk}>
+                  <Mic size={13} /> Interrupt
+                </button>
+              )}
+              <button type="button" className="button secondary sm" onClick={stopLiveTalk}>
+                <X size={13} /> End
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className="chat-stream">
           {loadingChat ? (
@@ -2971,9 +3220,9 @@ function LiveAiManagerPage({
               <div className="empty-icon">
                 <MessageSquare size={20} />
               </div>
-              <b>Hi! I’m {selectedChannel?.name}’s AI Manager</b>
+              <b>Hi! I’m your Live Full-Studio AI Manager</b>
               <p>
-                Ask me by typing or pressing Talk below. I inspect real analytics, write topic-focused scripts with voiceover &amp; matched scene visuals, and automatically fail over between free AI models if one hits a limit.
+                Click <strong>Live Talk</strong> for hands-free voice conversation, press <strong>Talk</strong> for a quick voice note, or type below. I can check all channels, manage the review queue, retry/cancel jobs, run daily workflows, toggle Test Mode, check network connectivity, pull analytics, and write/render videos.
               </p>
             </div>
           ) : (
@@ -3161,13 +3410,7 @@ function LiveAiManagerPage({
               <div className="checklist-item">
                 <span>AI Voiceover</span>
                 <span className="status-text info">
-                  {settings.tts_provider === 'gemini'
-                    ? `Active (${settings.tts_voice || 'Kore'})`
-                    : settings.tts_provider === 'local'
-                      ? 'Offline OS Voice'
-                      : settings.tts_provider === 'elevenlabs'
-                        ? 'ElevenLabs'
-                        : 'Off'}
+                  {settings.tts_provider === 'gemini' ? `Active (${settings.tts_voice || 'Kore'})` : 'Off'}
                 </span>
               </div>
             </div>
@@ -6946,8 +7189,7 @@ function AccountSettingsPage({
                   )
                 }
               >
-                <option value="gemini">Free Gemini Voiceover (Default, offline fallback)</option>
-                <option value="local">Free Offline OS Voice (100% Offline, No API Key)</option>
+                <option value="gemini">Free Gemini Voiceover (Default)</option>
                 <option value="none">No Voiceover</option>
               </select>
             </div>

@@ -5,6 +5,7 @@ import {
   checkConnectivityAndResume,
   processNextPendingJob,
   recoverInterruptedJobs,
+  runScheduledDailyWorkflows,
 } from './server/services/scheduler.ts';
 import { runDueChannelAgents } from './server/services/agent.ts';
 import { reclaimExpiredWorkerLeases } from './server/services/workerQueue.ts';
@@ -27,12 +28,13 @@ async function runSingleTick(): Promise<{ jobsProcessed: number; agentsRan: numb
   reclaimExpiredWorkerLeases(db);
 
   const { recovery } = await checkConnectivityAndResume(db, { force: true });
+  await runScheduledDailyWorkflows(db);
   const agentsRan = await runDueChannelAgents(db);
 
   let jobsProcessed = 0;
   for (let i = 0; i < maxJobsPerBurst; i++) {
     if (shuttingDown || getActiveRenderCount() >= 1) break;
-    const processed = await processNextPendingJob(db);
+    const processed = await processNextPendingJob(db, false);
     if (!processed && recovery.resumed === 0) break;
     if (processed) jobsProcessed += 1;
     else break;

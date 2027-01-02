@@ -38,6 +38,15 @@ export function loadFirebaseAppletConfig(): FirebaseAppletConfig {
 
 export const firebaseConfig = loadFirebaseAppletConfig();
 
+export function resolveServerPort(value: string | undefined): number {
+  if (!value?.trim()) return 3000;
+  const port = Number(value);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('PORT must be an integer between 1 and 65535.');
+  }
+  return port;
+}
+
 export function isProductionRuntime(env: NodeJS.ProcessEnv = process.env): boolean {
   const nodeEnv = (env.NODE_ENV || '').trim().toLowerCase();
   if (nodeEnv === 'production') return true;
@@ -119,7 +128,7 @@ const defaultStorageProvider: 'firebase_default' | 'gemini_files' | 's3' | 'none
       : 'none';
 
 export const config = {
-  port: 3000,
+  port: resolveServerPort(process.env.PORT),
   appName: 'Universal AI Content Studio',
   appUrl: (process.env.APP_URL || '').replace(/\/+$/, ''),
   appSecret: secretInfo.secret,

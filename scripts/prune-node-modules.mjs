@@ -169,6 +169,44 @@ function main() {
   savedBytes += safeRemove(path.join(root, 'react-dom', 'umd'));
   savedBytes += safeRemove(path.join(root, '.vite'));
 
+  // 8. Remove non-runtime markdown docs and test/doc/example/benchmark folders inside node_modules.
+  const docs = removeByPredicate(root, (_full, name) => {
+    const low = name.toLowerCase();
+    return low.endsWith('.md') || low.endsWith('.markdown');
+  });
+  savedBytes += docs.bytes;
+
+  const noiseDirs = new Set([
+    'test',
+    'tests',
+    '__tests__',
+    'docs',
+    'doc',
+    'example',
+    'examples',
+    'benchmark',
+    'benchmarks',
+  ]);
+  const stack = [root];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const fullPath = path.join(current, entry.name);
+      if (noiseDirs.has(entry.name.toLowerCase())) {
+        savedBytes += safeRemove(fullPath);
+      } else {
+        stack.push(fullPath);
+      }
+    }
+  }
+
   if (savedBytes > 0) {
     const mb = (savedBytes / (1024 * 1024)).toFixed(1);
     const mapNote = maps.removed > 0 ? `, including ${maps.removed} source map(s)` : '';

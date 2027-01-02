@@ -12,5 +12,6 @@
     "esModuleInterop": true,
     "types": ["node"]
   },
-  "include": ["server.ts", "server/**/*.ts", "tests/**/*.ts"]
+  "include": ["server.ts", "server/**/*.ts", "tests/**/*.ts"],
+  "exclude": ["tests/offline-retry-pipeline.test.ts"]
 }

@@ -6,7 +6,7 @@ if %errorlevel% neq 0 (
   echo Node.js 22+ is required. Install from https://nodejs.org/
   exit /b 1
 )
-call npm install
+call npm ci --ignore-scripts
 if %errorlevel% neq 0 exit /b %errorlevel%
 
 if not exist .env (

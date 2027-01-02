@@ -88,12 +88,9 @@ import {
   VALID_TTS_EFFECTS,
   buildSrtSubtitles,
   cancelRenderJobProcess,
-  detectLocalOfflineTts,
   detectMediaToolchain,
   extractCaptionSegments,
   getOwnerAssetDir,
-  mergeBuildParts,
-  parseBuildPartsJson,
   probeMediaDuration,
   runPersistentRenderJob,
   srtToWebVtt,
@@ -3408,9 +3405,9 @@ export function createStudioApp(
           .get(renderIdempotencyKey) as { id: number; status: string } | undefined;
         if (existingJob) {
           jobId = existingJob.id;
-          if (!['running', 'pending', 'rendering', 'generating', 'uploading'].includes(existingJob.status)) {
+          if (existingJob.status !== 'running' && existingJob.status !== 'pending') {
             db.prepare(
-              "UPDATE publishing_jobs SET status = 'pending', stage = 'queued_render', attempts = 0, error = NULL, last_error_code = NULL, is_permanent_error = 0, next_retry_at = NULL, updated_at = ? WHERE id = ?",
+              "UPDATE publishing_jobs SET status = 'pending', stage = 'queued_render', error = NULL, next_retry_at = NULL, updated_at = ? WHERE id = ?",
             ).run(now, jobId);
           }
         }
@@ -3482,142 +3479,71 @@ export function createStudioApp(
           : '9:16';
 
     try {
-      const renderRes = await runPersistentRenderJob(db, {
-        jobId,
-        ownerUid: uid,
-        channelId: project.channel_id,
-        contentId: project.id,
-        assetPath: asset?.path || null,
-        durationSeconds: project.duration_seconds || 35,
-        formatMode:
-          renderFormatMode === 'long_video'
-            ? 'long_form'
-            : renderFormatMode === 'storyteller'
-              ? 'storyteller'
-              : 'shorts',
-        aspectRatio: renderAspectRatio,
-        includeNarration,
-        ttsProvider: userSettings.tts_provider,
-        ttsVoice: userSettings.tts_voice,
-        ttsEffect,
-        presenterMode,
-        characterDesign: trainingProfile?.character_design,
-        tone: project.tone,
-        campaignStyle,
-        subtitleStyle,
-        title: project.title,
-        hook: project.hook,
-        topic: project.topic,
-        scriptText: project.script,
-        suggestedScenes,
-        reuseExistingNarration: req.body?.reuse_narration !== false,
-        allowOfflineTtsFallback: req.body?.allow_offline_tts !== false,
-        onPartUpdate: (upd) => {
-          const cur = db
-            .prepare('SELECT build_parts_json FROM content_projects WHERE id = ? AND owner_uid = ?')
-            .get(project.id, uid) as { build_parts_json?: string } | undefined;
-          const merged = JSON.stringify(mergeBuildParts(cur?.build_parts_json, upd.buildParts || {}));
-          const sets = ['build_parts_json = ?', 'updated_at = ?'];
-          const vals: unknown[] = [merged, nowIso()];
-          if (upd.narrationPath !== undefined) { sets.push('narration_path = ?'); vals.push(upd.narrationPath); }
-          if (upd.narrationStatus !== undefined) { sets.push('narration_status = ?'); vals.push(upd.narrationStatus); }
-          if (upd.narrationError !== undefined) { sets.push('narration_error = ?'); vals.push(upd.narrationError); }
-          if (upd.narrationProvider !== undefined) { sets.push('narration_provider = ?'); vals.push(upd.narrationProvider); }
-          if (upd.subtitlePath) { sets.push('subtitle_path = ?'); vals.push(upd.subtitlePath); }
-          if (upd.thumbnailPath) { sets.push('thumbnail_path = ?'); vals.push(upd.thumbnailPath); }
-          vals.push(project.id, uid);
-          db.prepare(`UPDATE content_projects SET ${sets.join(', ')} WHERE id = ? AND owner_uid = ?`).run(...vals);
-        },
-      });
+      const { outputPath, subtitlePath, thumbnailPath, encoder, mode, narrationIncluded, sceneCount, visualSources } =
+        await runPersistentRenderJob(db, {
+          jobId,
+          ownerUid: uid,
+          channelId: project.channel_id,
+          contentId: project.id,
+          assetPath: asset?.path || null,
+          durationSeconds: project.duration_seconds || 35,
+          formatMode:
+            renderFormatMode === 'long_video'
+              ? 'long_form'
+              : renderFormatMode === 'storyteller'
+                ? 'storyteller'
+                : 'shorts',
+          aspectRatio: renderAspectRatio,
+          includeNarration,
+          ttsProvider: userSettings.tts_provider,
+          ttsVoice: userSettings.tts_voice,
+          ttsEffect,
+          presenterMode,
+          characterDesign: trainingProfile?.character_design,
+          tone: project.tone,
+          campaignStyle,
+          subtitleStyle,
+          title: project.title,
+          hook: project.hook,
+          topic: project.topic,
+          scriptText: project.script,
+          suggestedScenes,
+        });
       const doneAt = nowIso();
-      const curRow = db
-        .prepare('SELECT build_parts_json FROM content_projects WHERE id = ? AND owner_uid = ?')
-        .get(project.id, uid) as { build_parts_json?: string } | undefined;
-      const mergedParts = mergeBuildParts(curRow?.build_parts_json, {
-        ...renderRes.buildParts,
-        video: { status: 'ready', provider: renderRes.encoder, updated_at: doneAt },
-      });
       db.prepare(
-        `UPDATE content_projects
-         SET rendered_path = ?, subtitle_path = ?, thumbnail_path = ?,
-             narration_path = ?, narration_status = ?, narration_error = ?, narration_provider = ?,
-             video_status = 'ready', video_error = NULL, build_parts_json = ?,
-             render_encoder = ?, subtitle_style = ?, status = 'ready', updated_at = ?
-         WHERE id = ?`,
-      ).run(
-        renderRes.outputPath,
-        renderRes.subtitlePath,
-        renderRes.thumbnailPath,
-        renderRes.narrationPath,
-        renderRes.narrationStatus,
-        renderRes.narrationError,
-        renderRes.narrationProvider,
-        JSON.stringify(mergedParts),
-        renderRes.encoder,
-        subtitleStyle,
-        doneAt,
-        project.id,
-      );
+        "UPDATE content_projects SET rendered_path = ?, subtitle_path = ?, thumbnail_path = ?, render_encoder = ?, subtitle_style = ?, status = 'ready', updated_at = ? WHERE id = ?",
+      ).run(outputPath, subtitlePath, thumbnailPath, encoder, subtitleStyle, doneAt, project.id);
       const qg = await runContentQualityGate(db, uid, project.id, { persist: true, notifyOnFail: true }).catch(() => null);
-      const finalStage =
-        renderRes.narrationStatus === 'failed'
-          ? 'rendered_voiceover_failed'
-          : renderRes.narrationStatus === 'offline_fallback'
-            ? 'rendered_offline_voice'
-            : 'rendered';
-      const finalReason =
-        renderRes.narrationStatus === 'failed'
-          ? `Video built, but voiceover failed (${(renderRes.narrationError || 'TTS error').slice(0, 120)}). Click Retry Voiceover to attach audio.`
-          : 'Video built successfully.';
-      db.prepare("UPDATE publishing_jobs SET status = 'ready', stage = ?, progress = 100, status_reason = ?, updated_at = ? WHERE id = ?").run(
-        finalStage,
-        finalReason,
+      db.prepare("UPDATE publishing_jobs SET status = 'ready', stage = 'rendered', progress = 100, updated_at = ? WHERE id = ?").run(
         doneAt,
         jobId,
       );
       res.json({
         job_id: jobId,
         content_id: project.id,
-        encoder: renderRes.encoder,
-        render_mode: renderRes.mode,
+        encoder,
+        render_mode: mode,
         aspect_ratio: renderAspectRatio,
-        narration_included: renderRes.narrationIncluded,
-        narration_status: renderRes.narrationStatus,
-        narration_error: renderRes.narrationError,
-        narration_provider: renderRes.narrationProvider,
-        video_status: 'ready',
-        build_parts: mergedParts,
-        scene_count: renderRes.sceneCount,
-        visual_sources: renderRes.visualSources,
+        narration_included: narrationIncluded,
+        scene_count: sceneCount,
+        visual_sources: visualSources,
         subtitle_style: subtitleStyle,
-        caption_alignment: renderRes.narrationIncluded ? 'audio_duration_synced' : 'estimated_from_script',
+        caption_alignment: narrationIncluded ? 'audio_duration_synced' : 'estimated_from_script',
         url: `/api/exports/${project.channel_id}/${project.id}`,
         subtitle_url: `/api/exports/${project.channel_id}/${project.id}/subtitles`,
-        thumbnail_url: renderRes.thumbnailPath ? `/api/exports/${project.channel_id}/${project.id}/thumbnail` : null,
+        thumbnail_url: thumbnailPath ? `/api/exports/${project.channel_id}/${project.id}/thumbnail` : null,
         quality_gate: qg,
       });
     } catch (err) {
       const msg = redactSecrets(err);
       const failAt = nowIso();
-      db.prepare("UPDATE publishing_jobs SET status = 'failed', error = ?, status_reason = ?, updated_at = ? WHERE id = ?").run(
+      db.prepare("UPDATE publishing_jobs SET status = 'failed', error = ?, updated_at = ? WHERE id = ?").run(
         msg.slice(0, 800),
-        'Video build failed; saved voiceover/script preserved for Retry Video Build.',
         failAt,
         jobId,
       );
-      const curRow = db
-        .prepare('SELECT build_parts_json FROM content_projects WHERE id = ? AND owner_uid = ?')
-        .get(project.id, uid) as { build_parts_json?: string } | undefined;
-      const mergedFail = mergeBuildParts(curRow?.build_parts_json, {
-        video: { status: 'failed', error: msg.slice(0, 400), updated_at: failAt },
-      });
-      db.prepare("UPDATE content_projects SET status = 'failed', video_status = 'failed', video_error = ?, build_parts_json = ?, updated_at = ? WHERE id = ?").run(
-        msg.slice(0, 500),
-        JSON.stringify(mergedFail),
-        failAt,
-        project.id,
-      );
-      res.status(500).json({ detail: msg, job_id: jobId, build_parts: mergedFail });
+      db.prepare("UPDATE content_projects SET status = 'failed', updated_at = ? WHERE id = ?").run(failAt, project.id);
+      res.status(500).json({ detail: msg, job_id: jobId });
     }
   });
 
@@ -3897,28 +3823,10 @@ export function createStudioApp(
         // ignore
       }
     }
-    const clearNarration = req.query.include_narration === 'true' || req.query.include_narration === '1';
-    if (clearNarration) {
-      const narrRow = db
-        .prepare('SELECT narration_path FROM content_projects WHERE id = ? AND owner_uid = ?')
-        .get(contentId, uid) as { narration_path?: string | null } | undefined;
-      if (narrRow?.narration_path) {
-        try {
-          const safeNarr = resolveConfinedStudioFile(EXPORTS_DIR, narrRow.narration_path, { expectedOwnerUid: uid });
-          fs.rmSync(safeNarr, { force: true });
-        } catch {
-          // ignore
-        }
-      }
-      db.prepare(
-        "UPDATE content_projects SET rendered_path = NULL, subtitle_path = NULL, narration_path = NULL, narration_status = 'pending', narration_error = NULL, video_status = 'pending', video_error = NULL, render_encoder = NULL, staged_video_url = NULL, staged_storage_path = NULL, gemini_file_name = NULL, gemini_file_uri = NULL, gemini_file_expires_at = NULL, status = 'draft', updated_at = ? WHERE id = ? AND owner_uid = ?",
-      ).run(nowIso(), contentId, uid);
-    } else {
-      db.prepare(
-        "UPDATE content_projects SET rendered_path = NULL, subtitle_path = NULL, video_status = 'pending', video_error = NULL, render_encoder = NULL, staged_video_url = NULL, staged_storage_path = NULL, gemini_file_name = NULL, gemini_file_uri = NULL, gemini_file_expires_at = NULL, status = 'draft', updated_at = ? WHERE id = ? AND owner_uid = ?",
-      ).run(nowIso(), contentId, uid);
-    }
-    res.json({ cleaned: true, narration_preserved: !clearNarration });
+    db.prepare(
+      "UPDATE content_projects SET rendered_path = NULL, subtitle_path = NULL, render_encoder = NULL, staged_video_url = NULL, staged_storage_path = NULL, gemini_file_name = NULL, gemini_file_uri = NULL, gemini_file_expires_at = NULL, status = 'draft', updated_at = ? WHERE id = ? AND owner_uid = ?",
+    ).run(nowIso(), contentId, uid);
+    res.json({ cleaned: true });
   });
 
   app.post('/api/exports/:channel_id/:content_id/media-token', requireAuth, (req: AuthedRequest, res) => {
@@ -4158,10 +4066,7 @@ export function createStudioApp(
       .prepare(
         `SELECT cp.id, cp.channel_id, cp.batch_id, cp.title, cp.topic, cp.hook, cp.duration_seconds,
                 cp.content_format, cp.aspect_ratio, cp.scenes_json, cp.status, cp.approval_status,
-                cp.script, cp.rendered_path, cp.staged_video_url, cp.subtitle_path, cp.thumbnail_path,
-                cp.narration_path, cp.narration_status, cp.narration_error, cp.narration_provider,
-                cp.video_status, cp.video_error, cp.build_parts_json,
-                cp.subtitle_style, cp.caption_text,
+                cp.script, cp.rendered_path, cp.staged_video_url, cp.subtitle_path, cp.subtitle_style, cp.caption_text,
                 cp.auto_render, cp.wave_index, cp.generate_at, cp.scheduled_publish_at, cp.production_brief_json,
                 cp.created_at, cp.updated_at,
                 c.name AS channel_name, c.platform AS channel_platform,
@@ -4216,13 +4121,8 @@ export function createStudioApp(
           (i) => String(i.script || '').trim().length === 0 && i.status !== 'canceled' && i.status !== 'failed',
         ).length;
         const videosCompleted = sortedItems.filter((i) => isNotCanceled(i) && hasItemVideo(i)).length;
-        const activeJobStatuses = new Set(['pending', 'running', 'generating', 'rendering']);
-        const renderJobTypes = new Set(['render', 'retry_video', 'retry_voiceover', 'retry_subtitles', 'retry_thumbnail']);
         const videosRendering = sortedItems.filter(
-          (i) =>
-            isNotCanceled(i) &&
-            (i.status === 'rendering' ||
-              (renderJobTypes.has(String(i.job_type || '')) && activeJobStatuses.has(String(i.job_status || '')))),
+          (i) => isNotCanceled(i) && (i.status === 'rendering' || (i.job_type === 'render' && (i.job_status === 'pending' || i.job_status === 'running'))),
         ).length;
         const publishedCount = sortedItems.filter((i) => i.status === 'published').length;
         const approvedCount = sortedItems.filter((i) => isNotCanceled(i) && i.approval_status === 'approved').length;
@@ -4236,22 +4136,14 @@ export function createStudioApp(
           }
           return false;
         }).length;
-        const expectsRender = sortedItems.some((i) => isNotCanceled(i) && (Number(i.auto_render) === 1 || hasItemVideo(i) || renderJobTypes.has(String(i.job_type || ''))));
+        const expectsRender = sortedItems.some((i) => isNotCanceled(i) && (Number(i.auto_render) === 1 || hasItemVideo(i) || i.job_type === 'render'));
 
         let currentPhase = 'ready_for_review';
         if (canceledCount === totalItems) {
           currentPhase = 'canceled';
         } else if (activeTarget > 0 && publishedCount >= activeTarget) {
           currentPhase = 'published';
-        } else if (
-          scriptsPending > 0 &&
-          sortedItems.some(
-            (i) =>
-              isNotCanceled(i) &&
-              ['generate', 'retry_script'].includes(String(i.job_type || '')) &&
-              activeJobStatuses.has(String(i.job_status || '')),
-          )
-        ) {
+        } else if (scriptsPending > 0 && sortedItems.some((i) => isNotCanceled(i) && i.job_type === 'generate' && (i.job_status === 'pending' || i.job_status === 'running'))) {
           currentPhase = 'generating_scripts';
         } else if (videosRendering > 0) {
           currentPhase = 'rendering_videos';
@@ -4264,7 +4156,7 @@ export function createStudioApp(
         const activeDenom = Math.max(1, totalItems - canceledCount);
         const partialRenderFraction = sortedItems.reduce((sum, it) => {
           if (it.status === 'canceled' || hasItemVideo(it)) return sum;
-          if (renderJobTypes.has(String(it.job_type || '')) && ['running', 'rendering'].includes(String(it.job_status || ''))) {
+          if (it.job_type === 'render' && it.job_status === 'running') {
             const p = Math.max(0, Math.min(99, Number(it.job_progress || 0)));
             return sum + p / 100;
           }
@@ -4348,14 +4240,6 @@ export function createStudioApp(
               it.subtitle_path || it.rendered_path || String(it.script || '').trim()
                 ? `/api/exports/${it.channel_id}/${it.id}/subtitles`
                 : null,
-            has_narration: Boolean(it.narration_path),
-            narration_status: String(it.narration_status || 'pending'),
-            narration_error: it.narration_error ? String(it.narration_error) : null,
-            narration_provider: String(it.narration_provider || ''),
-            video_status: String(it.video_status || (hasItemVideo(it) ? 'ready' : 'pending')),
-            video_error: it.video_error ? String(it.video_error) : null,
-            has_thumbnail: Boolean(it.thumbnail_path),
-            build_parts: parseBuildPartsJson(it.build_parts_json),
             job_id: it.job_id ? Number(it.job_id) : null,
             job_type: it.job_type ? String(it.job_type) : null,
             job_status: it.job_status ? String(it.job_status) : null,
@@ -4388,47 +4272,18 @@ export function createStudioApp(
     const uid = req.authUser!.uid;
     const jobId = Number(req.params.job_id);
     const job = db
-      .prepare('SELECT id, channel_id, content_id, job_type, status, history_json FROM publishing_jobs WHERE id = ? AND owner_uid = ?')
-      .get(jobId, uid) as
-      | { id: number; channel_id: number; content_id: number | null; job_type: string; status: string; history_json: string }
-      | undefined;
+      .prepare('SELECT * FROM publishing_jobs WHERE id = ? AND owner_uid = ?')
+      .get(jobId, uid) as { id: number; status: string } | undefined;
     if (!job) return res.status(404).json({ detail: 'Job not found' });
-    if (!['failed', 'canceled', 'needs_review', 'waiting_for_internet', 'pending'].includes(job.status)) {
+    if (!['failed', 'canceled'].includes(job.status)) {
       return res.status(409).json({ detail: `Cannot retry job in "${job.status}" state` });
     }
-    if (job.content_id && job.job_type.startsWith('publish_')) {
-      const platform = job.job_type === 'publish_youtube' ? 'youtube' : 'instagram';
-      const existingPost = db
-        .prepare('SELECT platform_post_id, platform_url FROM published_posts WHERE owner_uid = ? AND channel_id = ? AND content_id = ? AND platform = ?')
-        .get(uid, job.channel_id, job.content_id, platform) as { platform_post_id: string; platform_url: string } | undefined;
-      if (existingPost?.platform_post_id) {
-        return res.status(409).json({ detail: `Already published (${existingPost.platform_url || existingPost.platform_post_id}). Duplicate retry blocked.` });
-      }
-    }
-    const ts = nowIso();
-    const nextStatus = job.job_type.startsWith('publish_') ? 'scheduled' : 'pending';
-    const history = JSON.parse(job.history_json || '[]') as Array<{ at: string; event: string }>;
-    history.push({ at: ts, event: `Manual retry requested from ${job.status} -> ${nextStatus} (attempts reset to 0).` });
-    db.prepare(
-      `UPDATE publishing_jobs
-       SET status = ?, stage = 'manual_retry_queued', attempts = 0,
-           error = NULL, last_error_code = NULL, is_permanent_error = 0,
-           status_reason = 'Manual retry queued', network_blocked_at = NULL,
-           next_retry_at = NULL, dead_letter_at = NULL,
-           history_json = ?, updated_at = ?
-       WHERE id = ? AND owner_uid = ?`,
-    ).run(nextStatus, JSON.stringify(history.slice(-30)), ts, jobId, uid);
-    if (job.content_id && ['generate', 'retry_script', 'render', 'retry_video'].includes(job.job_type)) {
-      db.prepare("UPDATE content_projects SET status = CASE WHEN status = 'failed' THEN 'draft' ELSE status END, updated_at = ? WHERE id = ? AND owner_uid = ?").run(
-        ts,
-        job.content_id,
-        uid,
-      );
-    }
-    if (getAutomationRuntimeControl(db) === 'running') {
-      void processNextPendingJob(db);
-    }
-    res.json({ id: jobId, status: nextStatus });
+    db.prepare("UPDATE publishing_jobs SET status = 'pending', error = NULL, next_retry_at = NULL, updated_at = ? WHERE id = ?").run(
+      nowIso(),
+      jobId,
+    );
+    void processNextPendingJob(db);
+    res.json({ id: jobId, status: 'pending' });
   });
 
   app.post('/api/jobs/:job_id/cancel', requireAuth, (req: AuthedRequest, res) => {
@@ -4454,11 +4309,11 @@ export function createStudioApp(
       jobIds.length > 0
         ? (db
             .prepare(
-              `SELECT id FROM publishing_jobs WHERE owner_uid = ? AND id IN (${jobIds.map(() => '?').join(',')}) AND status IN ('pending', 'running', 'generating', 'rendering', 'uploading', 'scheduled', 'waiting_for_internet')`,
+              `SELECT id FROM publishing_jobs WHERE owner_uid = ? AND id IN (${jobIds.map(() => '?').join(',')}) AND status IN ('pending', 'running', 'scheduled')`,
             )
             .all(uid, ...jobIds) as Array<{ id: number }>)
         : (db
-            .prepare("SELECT id FROM publishing_jobs WHERE owner_uid = ? AND status IN ('pending', 'running', 'generating', 'rendering', 'uploading', 'scheduled', 'waiting_for_internet')")
+            .prepare("SELECT id FROM publishing_jobs WHERE owner_uid = ? AND status IN ('pending', 'running', 'scheduled')")
             .all(uid) as Array<{ id: number }>);
 
     for (const r of rows) {
@@ -4738,7 +4593,7 @@ export function createStudioApp(
     });
   });
 
-  app.get('/api/automation/dashboard', requireAuth, async (req: AuthedRequest, res) => {
+  app.get('/api/automation/dashboard', requireAuth, (req: AuthedRequest, res) => {
     const uid = req.authUser!.uid;
     const userSettings = getOrInitUserSettings(db, uid);
     const runtime = getRuntimeState(db);
@@ -4749,17 +4604,18 @@ export function createStudioApp(
     } catch {
       ollamaModels = [];
     }
-    const [toolchain, localTts] = await Promise.all([
-      detectMediaToolchain().catch(() => ({ ffmpegAvailable: false, recommendedEncoder: null, ttsConfigured: false, ttsProvider: 'none' })),
-      detectLocalOfflineTts().catch(() => ({ available: false, engine: 'none' as const })),
-    ]);
+
+    const geminiStatus = getGeminiQuotaStatus(db);
+    const aiEngineReady =
+      Boolean(geminiStatus.api_key_configured && !geminiStatus.exhausted) || Boolean(runtime.ollama_online);
 
     const channelsRaw = db
       .prepare(
         `SELECT c.id, c.name, c.platform, c.language, c.active, c.automation_mode,
-                c.posts_per_day, c.timezone, c.publish_window_start, c.publish_window_end,
-                c.schedule_timer_time, c.content_format, c.ai_model_override, c.default_privacy_status,
-                c.execution_preference,
+                c.publishing_mode, c.approval_required, c.agent_enabled, c.agent_auto_approve,
+                c.agent_last_run_at, c.posts_per_day, c.timezone, c.publish_window_start,
+                c.publish_window_end, c.schedule_timer_time, c.content_format,
+                c.ai_model_override, c.default_privacy_status, c.execution_preference,
                 pa.connected AS account_connected, pa.account_label, pa.account_type,
                 pa.expires_at AS token_expires_at, pa.last_error AS account_last_error
          FROM channels c
@@ -4769,28 +4625,173 @@ export function createStudioApp(
       )
       .all(uid) as Array<Record<string, unknown>>;
 
-    const channels = channelsRaw.map((ch) => ({
-      id: Number(ch.id),
-      name: String(ch.name),
-      platform: String(ch.platform),
-      language: String(ch.language || 'English'),
-      active: Boolean(ch.active),
-      automation_mode: String(ch.automation_mode || 'manual'),
-      posts_per_day: Number(ch.posts_per_day || 1),
-      timezone: String(ch.timezone || userSettings.timezone || 'Asia/Kolkata'),
-      publish_window_start: String(ch.publish_window_start || '09:00'),
-      publish_window_end: String(ch.publish_window_end || '21:00'),
-      schedule_timer_time: String(ch.schedule_timer_time || ''),
-      content_format: String(ch.content_format || 'short'),
-      ai_model_override: String(ch.ai_model_override || ''),
-      default_privacy_status: String(ch.default_privacy_status || 'private'),
-      execution_preference: String(ch.execution_preference || 'auto'),
-      account_connected: Boolean(ch.account_connected),
-      account_label: String(ch.account_label || ''),
-      account_type: String(ch.account_type || ''),
-      token_expires_at: ch.token_expires_at ? String(ch.token_expires_at) : null,
-      account_last_error: ch.account_last_error ? String(ch.account_last_error) : null,
-    }));
+    const projectCountsRows = db
+      .prepare(
+        `SELECT channel_id, id, status, approval_status, rendered_path, staged_video_url
+         FROM content_projects
+         WHERE owner_uid = ? AND status != 'canceled'`,
+      )
+      .all(uid) as Array<{
+        channel_id: number;
+        id: number;
+        status: string;
+        approval_status: string;
+        rendered_path: string | null;
+        staged_video_url: string | null;
+      }>;
+
+    const projectFileReadyById = new Map<number, boolean>();
+    const channelProjectStats = new Map<
+      number,
+      { pending_review: number; ready_media: number; approved_ready_media: number; drafts: number }
+    >();
+    let totalPendingReview = 0;
+    let totalReadyMedia = 0;
+
+    for (const p of projectCountsRows) {
+      let hasFile = Boolean(p.staged_video_url);
+      if (!hasFile && p.rendered_path) {
+        try {
+          hasFile = fs.existsSync(p.rendered_path) && fs.statSync(p.rendered_path).isFile();
+        } catch {
+          hasFile = false;
+        }
+      }
+      projectFileReadyById.set(p.id, hasFile);
+
+      const stats = channelProjectStats.get(p.channel_id) || {
+        pending_review: 0,
+        ready_media: 0,
+        approved_ready_media: 0,
+        drafts: 0,
+      };
+      if (p.approval_status === 'pending_review') {
+        stats.pending_review += 1;
+        totalPendingReview += 1;
+      }
+      if (hasFile) {
+        stats.ready_media += 1;
+        totalReadyMedia += 1;
+        if (p.approval_status === 'approved') stats.approved_ready_media += 1;
+      }
+      if (p.status === 'draft') stats.drafts += 1;
+      channelProjectStats.set(p.channel_id, stats);
+    }
+
+    const channelJobCountsRows = db
+      .prepare(
+        'SELECT channel_id, status, COUNT(*) AS cnt FROM publishing_jobs WHERE owner_uid = ? GROUP BY channel_id, status',
+      )
+      .all(uid) as Array<{ channel_id: number; status: string; cnt: number }>;
+
+    const channelJobStats = new Map<number, Record<string, number>>();
+    for (const row of channelJobCountsRows) {
+      const m = channelJobStats.get(row.channel_id) || {};
+      m[row.status] = Number(row.cnt || 0);
+      channelJobStats.set(row.channel_id, m);
+    }
+
+    const channels = channelsRaw.map((ch) => {
+      const id = Number(ch.id);
+      const active = Boolean(ch.active);
+      const accountConnected = Boolean(ch.account_connected);
+      const publishingMode = String(ch.publishing_mode || 'review') === 'full_auto' ? 'full_auto' : 'review';
+      const approvalRequired =
+        ch.approval_required === undefined || ch.approval_required === null
+          ? true
+          : Boolean(Number(ch.approval_required));
+      const pStats = channelProjectStats.get(id) || {
+        pending_review: 0,
+        ready_media: 0,
+        approved_ready_media: 0,
+        drafts: 0,
+      };
+      const jStats = channelJobStats.get(id) || {};
+
+      const checks = [
+        {
+          key: 'channel_active',
+          label: 'Channel active',
+          ok: active,
+          detail: active ? 'Channel is enabled for automation.' : 'Channel is currently disabled.',
+        },
+        {
+          key: 'oauth_connected',
+          label: `${String(ch.platform) === 'youtube' ? 'YouTube' : 'Instagram'} OAuth connected`,
+          ok: accountConnected,
+          detail: accountConnected
+            ? `Connected as ${String(ch.account_label || 'account')}.`
+            : 'Connect OAuth in Channels & Insights before allowing live publishing.',
+        },
+        {
+          key: 'ai_engine_ready',
+          label: 'AI engine ready',
+          ok: aiEngineReady,
+          detail: aiEngineReady
+            ? geminiStatus.api_key_configured && !geminiStatus.exhausted
+              ? `Gemini Cloud ready (${geminiStatus.used_today}/${geminiStatus.limit} today).`
+              : 'Local Ollama online.'
+            : geminiStatus.exhausted
+              ? 'Gemini daily quota exhausted and Ollama is offline.'
+              : 'Gemini API key missing and Ollama is offline.',
+        },
+        {
+          key: 'rendered_media',
+          label: 'Rendered media verified on disk',
+          ok: pStats.ready_media > 0,
+          detail:
+            pStats.ready_media > 0
+              ? `${pStats.ready_media} rendered video file(s) available (${pStats.approved_ready_media} approved).`
+              : 'No rendered MP4 files currently present on disk; render or stage a video first.',
+        },
+      ];
+      const blockers = checks.filter((c) => !c.ok).map((c) => `${c.label}: ${c.detail}`);
+      const passedCount = checks.filter((c) => c.ok).length;
+
+      return {
+        id,
+        name: String(ch.name),
+        platform: String(ch.platform),
+        language: String(ch.language || 'English'),
+        active,
+        automation_mode: String(ch.automation_mode || 'manual'),
+        publishing_mode: publishingMode,
+        approval_required: approvalRequired,
+        agent_enabled: Boolean(ch.agent_enabled),
+        agent_auto_approve: Boolean(ch.agent_auto_approve),
+        agent_last_run_at: ch.agent_last_run_at ? String(ch.agent_last_run_at) : null,
+        posts_per_day: Number(ch.posts_per_day || 1),
+        timezone: String(ch.timezone || userSettings.timezone || 'Asia/Kolkata'),
+        publish_window_start: String(ch.publish_window_start || '09:00'),
+        publish_window_end: String(ch.publish_window_end || '21:00'),
+        schedule_timer_time: String(ch.schedule_timer_time || ''),
+        content_format: String(ch.content_format || 'short'),
+        ai_model_override: String(ch.ai_model_override || ''),
+        default_privacy_status: String(ch.default_privacy_status || 'private'),
+        execution_preference: String(ch.execution_preference || 'auto'),
+        account_connected: accountConnected,
+        account_label: String(ch.account_label || ''),
+        account_type: String(ch.account_type || ''),
+        token_expires_at: ch.token_expires_at ? String(ch.token_expires_at) : null,
+        account_last_error: ch.account_last_error ? String(ch.account_last_error) : null,
+        stage_counts: {
+          generating: jStats.generating || 0,
+          rendering: (jStats.rendering || 0) + (jStats.pending || 0),
+          pending_review: pStats.pending_review,
+          scheduled: (jStats.scheduled || 0) + (jStats.uploading || 0) + (jStats.waiting_for_internet || 0),
+          published: jStats.published || 0,
+          failed: jStats.failed || 0,
+          needs_review: jStats.needs_review || 0,
+        },
+        validation: {
+          can_enable_full_auto: active && accountConnected && aiEngineReady,
+          passed_count: passedCount,
+          total_count: checks.length,
+          checks,
+          blockers,
+        },
+      };
+    });
 
     const statusCountsRows = db
       .prepare('SELECT status, COUNT(*) AS cnt FROM publishing_jobs WHERE owner_uid = ? GROUP BY status')
@@ -4814,68 +4815,108 @@ export function createStudioApp(
       statusCounts[row.status] = Number(row.cnt || 0);
     }
 
-    const jobsRaw = db
+    const jobs = db
       .prepare(
         `SELECT j.id, j.channel_id, c.name AS channel_name, c.platform, j.content_id,
-                p.title AS content_title, p.approval_status,
-                p.rendered_path, p.staged_video_url, p.narration_path, p.narration_status,
-                p.narration_error, p.narration_provider, p.video_status, p.video_error,
-                p.subtitle_path, p.thumbnail_path, p.build_parts_json,
-                j.job_type, j.status, j.stage,
-                j.progress, j.priority, j.scheduled_at, j.original_scheduled_at, j.next_retry_at,
+                p.title AS content_title, p.approval_status, j.job_type, j.status, j.stage,
+                j.progress, j.scheduled_at, j.original_scheduled_at, j.next_retry_at,
                 j.attempts, j.max_attempts, j.error, j.last_error_code, j.is_permanent_error,
                 j.status_reason, j.network_blocked_at, j.external_post_id, j.external_post_url,
-                j.platform_post_id, j.platform_url, j.execution_target, j.logs_json, j.updated_at, j.created_at
+                j.platform_post_id, j.platform_url, j.execution_target, j.updated_at, j.created_at
          FROM publishing_jobs j
          LEFT JOIN channels c ON c.id = j.channel_id
          LEFT JOIN content_projects p ON p.id = j.content_id
          WHERE j.owner_uid = ?
          ORDER BY j.updated_at DESC, j.id DESC
-         LIMIT 150`,
+         LIMIT 120`,
       )
       .all(uid) as Array<Record<string, unknown>>;
 
-    const jobs = jobsRaw.map((j) => {
-      let logs: string[] = [];
-      try {
-        const parsed = JSON.parse(String(j.logs_json || '[]'));
-        if (Array.isArray(parsed)) logs = parsed.slice(-12).map(String);
-      } catch {
-        logs = [];
+    const classifyFailureAction = (job: Record<string, unknown>): { recommended_action: string; action_target: 'channels' | 'studio' | 'retry' } => {
+      const stage = String(job.stage || '');
+      const code = String(job.last_error_code || '');
+      const errText = `${String(job.error || '')} ${String(job.status_reason || '')}`;
+      if (stage === 'oauth_required' || code === 'AUTH_MISSING' || /oauth|reconnect/i.test(errText)) {
+        return {
+          recommended_action: 'Connect or reconnect this channel via OAuth in Channels & Insights, then retry.',
+          action_target: 'channels',
+        };
+      }
+      if (code === 'AUTH_403' || /gemini api key|401\/403|api_key_invalid/i.test(errText)) {
+        return {
+          recommended_action: 'Verify GEMINI_API_KEY permissions in server Secrets (or switch model) before retrying.',
+          action_target: 'retry',
+        };
+      }
+      if (/missing on disk|enoent|no rendered/i.test(errText)) {
+        return {
+          recommended_action: 'Re-render this video in Video Studio & Upload to regenerate the MP4 file.',
+          action_target: 'studio',
+        };
+      }
+      if (stage === 'duplicate_blocked' || /duplicate/i.test(errText)) {
+        return {
+          recommended_action: 'Already posted or duplicated — verify the live channel before retrying.',
+          action_target: 'studio',
+        };
+      }
+      if (stage === 'approval_required' || /not approved/i.test(errText)) {
+        return {
+          recommended_action: 'Approve this draft in the Human Review Queue or Video Studio before publishing.',
+          action_target: 'studio',
+        };
+      }
+      if (stage === 'interrupted_upload_review') {
+        return {
+          recommended_action: 'Confirm on YouTube/Instagram whether the interrupted upload succeeded before retrying.',
+          action_target: 'studio',
+        };
       }
       return {
-        ...j,
-        priority: Number(j.priority ?? 100),
-        has_rendered_video: Boolean(j.rendered_path || j.staged_video_url),
-        has_narration: Boolean(j.narration_path),
-        has_subtitles: Boolean(j.subtitle_path),
-        has_thumbnail: Boolean(j.thumbnail_path),
-        narration_status: String(j.narration_status || 'pending'),
-        narration_error: j.narration_error ? String(j.narration_error) : null,
-        narration_provider: String(j.narration_provider || ''),
-        video_status: String(j.video_status || (j.rendered_path || j.staged_video_url ? 'ready' : 'pending')),
-        video_error: j.video_error ? String(j.video_error) : null,
-        build_parts: parseBuildPartsJson(j.build_parts_json),
-        logs,
+        recommended_action: 'Review the error details and retry once resolved.',
+        action_target: 'retry',
       };
-    });
+    };
 
-    const partialStats = db
+    const recentFailures = jobs
+      .filter((j) => j.status === 'failed' || j.status === 'needs_review')
+      .slice(0, 25)
+      .map((j) => {
+        const hint = classifyFailureAction(j);
+        return {
+          ...j,
+          recommended_action: hint.recommended_action,
+          action_target: hint.action_target,
+        };
+      });
+
+    const reviewItemsRaw = db
       .prepare(
-        `SELECT
-           SUM(CASE WHEN narration_status = 'failed' THEN 1 ELSE 0 END) AS voiceover_failed,
-           SUM(CASE WHEN video_status = 'failed' THEN 1 ELSE 0 END) AS video_failed,
-           SUM(CASE WHEN narration_status = 'failed' AND (rendered_path IS NOT NULL OR staged_video_url IS NOT NULL) THEN 1 ELSE 0 END) AS partial_failures
-         FROM content_projects
-         WHERE owner_uid = ? AND status != 'canceled'`,
+        `SELECT cp.id, cp.channel_id, c.name AS channel_name, c.platform, cp.title,
+                cp.status, cp.approval_status, cp.rendered_path, cp.staged_video_url,
+                cp.quality_checked, cp.updated_at
+         FROM content_projects cp
+         LEFT JOIN channels c ON c.id = cp.channel_id
+         WHERE cp.owner_uid = ?
+           AND cp.approval_status = 'pending_review'
+           AND cp.status != 'canceled'
+         ORDER BY cp.updated_at DESC, cp.id DESC
+         LIMIT 30`,
       )
-      .get(uid) as { voiceover_failed?: number; video_failed?: number; partial_failures?: number } | undefined;
+      .all(uid) as Array<Record<string, unknown>>;
 
-    const pendingBackoff = (
-      db
-        .prepare("SELECT COUNT(*) AS cnt FROM publishing_jobs WHERE owner_uid = ? AND status = 'pending' AND next_retry_at IS NOT NULL AND next_retry_at > ?")
-        .get(uid, nowIso()) as { cnt?: number } | undefined
-    )?.cnt || 0;
+    const reviewItems = reviewItemsRaw.map((item) => ({
+      id: Number(item.id),
+      channel_id: Number(item.channel_id),
+      channel_name: String(item.channel_name || `Ch #${item.channel_id}`),
+      platform: String(item.platform || ''),
+      title: String(item.title || `Draft #${item.id}`),
+      status: String(item.status || 'draft'),
+      approval_status: String(item.approval_status || 'pending_review'),
+      has_rendered_file: Boolean(projectFileReadyById.get(Number(item.id))),
+      quality_checked: Boolean(item.quality_checked),
+      updated_at: String(item.updated_at || ''),
+    }));
 
     const lastPublished = db
       .prepare(
@@ -4905,14 +4946,23 @@ export function createStudioApp(
       )
       .get(uid) as Record<string, unknown> | undefined;
 
+    const automationState = getAutomationRuntimeControl(db);
     res.json({
-      automation_state: getAutomationRuntimeControl(db),
+      automation_state: automationState,
       global_automation_enabled: Boolean(userSettings.automation_enabled),
       simulation_mode: Boolean(userSettings.simulation_mode),
       emergency_stop: Boolean(userSettings.emergency_stop ?? 0),
       routing_mode: String(userSettings.routing_mode || 'intelligent'),
       ollama_selected_model: String(userSettings.ollama_model || config.ollamaModel || ''),
-      gemini_status: getGeminiQuotaStatus(db),
+      gemini_status: geminiStatus,
+      server_status: {
+        status: 'online',
+        worker_mode: String(process.env.WORKER_MODE || 'embedded').trim().toLowerCase() === 'external' ? 'external' : 'embedded',
+        automation_state: automationState,
+        data_backend: String(process.env.DATA_BACKEND || 'sqlite').trim().toLowerCase(),
+        uptime_seconds: Math.floor(process.uptime()),
+        last_heartbeat_at: nowIso(),
+      },
       connectivity: {
         internet_online: Boolean(runtime.internet_online),
         youtube_api_status: runtime.youtube_api_status,
@@ -4930,7 +4980,12 @@ export function createStudioApp(
         connected_channels: channels.filter((c) => c.account_connected).length,
         active_automated_channels: channels.filter((c) => c.active && c.automation_mode !== 'manual').length,
         ai_generation_active: statusCounts.generating,
+        generating: statusCounts.generating,
+        rendering: statusCounts.rendering,
+        pending_jobs: statusCounts.pending,
         rendering_queue: statusCounts.rendering + statusCounts.pending,
+        pending_review: totalPendingReview,
+        ready_media_files: totalReadyMedia,
         scheduled_videos: statusCounts.scheduled,
         offline_publish_queue: statusCounts.waiting_for_internet,
         uploading: statusCounts.uploading,
@@ -4938,25 +4993,12 @@ export function createStudioApp(
         failed_jobs: statusCounts.failed,
         needs_review_jobs: statusCounts.needs_review,
         ready_jobs: statusCounts.ready,
-        voiceover_failed: Number(partialStats?.voiceover_failed || 0),
-        video_failed: Number(partialStats?.video_failed || 0),
-        partial_failures: Number(partialStats?.partial_failures || 0),
-        pending_backoff: Number(pendingBackoff || 0),
-      },
-      free_backend_status: {
-        ffmpeg_available: Boolean(toolchain.ffmpegAvailable),
-        recommended_encoder: toolchain.recommendedEncoder || null,
-        local_tts_available: Boolean(localTts.available),
-        local_tts_engine: localTts.engine,
-        ollama_online: Boolean(runtime.ollama_online),
-        legacy_ollama_enabled: Boolean(config.enableLegacyOllama),
-        gemini_configured: Boolean(config.geminiApiKey),
-        free_tier_only: isGeminiFreeTierOnly(Boolean(userSettings.free_tier_only)),
-        tts_provider: userSettings.tts_provider || 'none',
       },
       status_counts: statusCounts,
       last_successful_publication: lastPublished || null,
       next_scheduled_publication: nextScheduled || null,
+      review_items: reviewItems,
+      recent_failures: recentFailures,
       channels,
       jobs,
     });
@@ -5144,7 +5186,7 @@ export function createStudioApp(
       | { id: number; channel_id: number; content_id: number | null; job_type: string; status: string; history_json: string }
       | undefined;
     if (!job) return res.status(404).json({ detail: 'Job not found' });
-    if (!['failed', 'needs_review', 'waiting_for_internet', 'canceled', 'pending'].includes(job.status)) {
+    if (!['failed', 'needs_review', 'waiting_for_internet', 'canceled'].includes(job.status)) {
       return res.status(409).json({ detail: `Cannot retry job in "${job.status}" state.` });
     }
     if (job.content_id && job.job_type.startsWith('publish_')) {
@@ -5159,23 +5201,14 @@ export function createStudioApp(
     const nextStatus = job.job_type.startsWith('publish_') ? 'scheduled' : 'pending';
     const history = JSON.parse(job.history_json || '[]') as Array<{ at: string; event: string }>;
     const ts = nowIso();
-    history.push({ at: ts, event: `Manual retry requested from ${job.status} -> ${nextStatus} (attempts reset to 0).` });
+    history.push({ at: ts, event: `Manual retry requested from ${job.status} -> ${nextStatus}.` });
     db.prepare(
       `UPDATE publishing_jobs
-       SET status = ?, stage = 'manual_retry_queued', attempts = 0,
-           error = NULL, last_error_code = NULL,
+       SET status = ?, stage = 'manual_retry_queued', error = NULL, last_error_code = NULL,
            is_permanent_error = 0, status_reason = 'Manual retry queued by operator',
-           network_blocked_at = NULL, next_retry_at = NULL, dead_letter_at = NULL,
-           history_json = ?, updated_at = ?
+           network_blocked_at = NULL, next_retry_at = NULL, history_json = ?, updated_at = ?
        WHERE id = ? AND owner_uid = ?`,
     ).run(nextStatus, JSON.stringify(history.slice(-30)), ts, jobId, uid);
-    if (job.content_id && ['generate', 'retry_script', 'render', 'retry_video'].includes(job.job_type)) {
-      db.prepare("UPDATE content_projects SET status = CASE WHEN status = 'failed' THEN 'draft' ELSE status END, updated_at = ? WHERE id = ? AND owner_uid = ?").run(
-        ts,
-        job.content_id,
-        uid,
-      );
-    }
     recordAuditLog(db, {
       ownerUid: uid,
       action: 'automation.job_retry',
@@ -5187,266 +5220,6 @@ export function createStudioApp(
       void processNextPendingJob(db);
     }
     res.json({ id: jobId, status: nextStatus });
-  });
-
-  // Per-part retry endpoint: retry ONLY voiceover, video build, subtitles, thumbnail, script, or full rebuild
-  app.post('/api/content/:content_id/retry-part', requireAuth, async (req: AuthedRequest, res) => {
-    const uid = req.authUser!.uid;
-    const contentId = Number(req.params.content_id);
-    const partRaw = String(req.body?.part || 'video').trim().toLowerCase();
-    const allowedParts = new Set(['voiceover', 'video', 'subtitles', 'thumbnail', 'script', 'full']);
-    if (!allowedParts.has(partRaw)) {
-      return res.status(422).json({ detail: 'Invalid part. Use one of: voiceover, video, subtitles, thumbnail, script, full.' });
-    }
-    const project = db
-      .prepare('SELECT id, channel_id, tenant_id, status, rendered_path, narration_path, script, build_parts_json FROM content_projects WHERE id = ? AND owner_uid = ?')
-      .get(contentId, uid) as
-      | {
-          id: number;
-          channel_id: number;
-          tenant_id: string;
-          status: string;
-          rendered_path: string | null;
-          narration_path: string | null;
-          script: string;
-          build_parts_json: string;
-        }
-      | undefined;
-    if (!project) return res.status(404).json({ detail: 'Content project not found' });
-    if (partRaw === 'voiceover' && !String(project.script || '').trim()) {
-      return res.status(409).json({ detail: 'Script is empty. Retry the Script part first before generating voiceover.' });
-    }
-
-    const jobType =
-      partRaw === 'voiceover'
-        ? 'retry_voiceover'
-        : partRaw === 'subtitles'
-          ? 'retry_subtitles'
-          : partRaw === 'thumbnail'
-            ? 'retry_thumbnail'
-            : partRaw === 'script'
-              ? 'retry_script'
-              : partRaw === 'full'
-                ? 'render'
-                : 'retry_video';
-    const stageLabel = `queued_${jobType}`;
-    const ts = nowIso();
-    const reuseNarration = partRaw === 'full' ? Boolean(req.body?.reuse_narration === true) : req.body?.reuse_narration !== false;
-    const ttsProvider = typeof req.body?.tts_provider === 'string' ? req.body.tts_provider.trim().toLowerCase() : 'auto';
-    const allowOfflineTts = req.body?.use_offline_tts !== false && req.body?.allow_offline_tts !== false;
-    const priority = req.body?.priority !== undefined ? Math.max(1, Math.min(200, Math.round(Number(req.body.priority) || 50))) : 50;
-
-    const payload = {
-      retry_part: partRaw,
-      reuse_narration: reuseNarration,
-      tts_provider: ['auto', 'gemini', 'local', 'elevenlabs'].includes(ttsProvider) ? ttsProvider : 'auto',
-      allow_offline_tts: allowOfflineTts,
-      rebuild_video_if_missing: req.body?.rebuild_video_if_missing !== false,
-    };
-
-    const idempotencyKey = createDeterministicIdempotencyKey(
-      {
-        ownerUid: uid,
-        channelId: project.channel_id,
-        contentId: project.id,
-        platform: 'local',
-        jobType,
-        scheduledSlot: 'manual_part_retry',
-      },
-      `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-    );
-
-    const ins = db
-      .prepare(
-        `INSERT INTO publishing_jobs (
-           tenant_id, owner_uid, channel_id, content_id, job_type, execution_target,
-           status, stage, progress, priority, attempts, max_attempts,
-           status_reason, payload_json, idempotency_key, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, 'cloud', 'pending', ?, 0, ?, 0, 3, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        project.tenant_id || '',
-        uid,
-        project.channel_id,
-        project.id,
-        jobType,
-        stageLabel,
-        priority,
-        `Queued ${partRaw} rebuild${partRaw === 'video' && project.narration_path ? ' (reusing saved voiceover)' : ''}.`,
-        JSON.stringify(payload),
-        idempotencyKey,
-        ts,
-        ts,
-      );
-    const jobId = Number(ins.lastInsertRowid);
-
-    const partKey = partRaw === 'full' ? 'video' : partRaw;
-    const mergedParts = mergeBuildParts(project.build_parts_json, {
-      [partKey]: { status: 'pending', error: null, updated_at: ts },
-    });
-    const extraSql =
-      partRaw === 'voiceover'
-        ? ", narration_status = 'pending', narration_error = NULL, include_narration = 1"
-        : partRaw === 'video' || partRaw === 'full'
-          ? ", video_status = 'pending', video_error = NULL, status = CASE WHEN status = 'failed' THEN 'rendering' ELSE status END"
-          : '';
-    db.prepare(`UPDATE content_projects SET build_parts_json = ?${extraSql}, updated_at = ? WHERE id = ? AND owner_uid = ?`).run(
-      JSON.stringify(mergedParts),
-      ts,
-      project.id,
-      uid,
-    );
-
-    addOwnerLog(db, uid, 'pipeline', `Queued partial retry (${partRaw}) for content #${project.id} (job #${jobId}).`, project.channel_id);
-    if (getAutomationRuntimeControl(db) === 'running') {
-      void processNextPendingJob(db);
-    }
-    res.status(202).json({
-      queued: true,
-      job_id: jobId,
-      content_id: project.id,
-      part: partRaw,
-      job_type: jobType,
-      reusing_narration: Boolean(reuseNarration && project.narration_path),
-      status: 'pending',
-    });
-  });
-
-  app.post('/api/automation/jobs/retry-failed', requireAuth, (req: AuthedRequest, res) => {
-    const uid = req.authUser!.uid;
-    const channelId = req.body?.channel_id ? Number(req.body.channel_id) : null;
-    const jobTypeFilter = typeof req.body?.job_type === 'string' && req.body.job_type.trim() ? req.body.job_type.trim() : null;
-    const includeNeedsReview = req.body?.include_needs_review === true;
-    const statuses = includeNeedsReview ? ['failed', 'needs_review'] : ['failed'];
-    const ts = nowIso();
-
-    const whereParts = [`owner_uid = ?`, `status IN (${statuses.map(() => '?').join(', ')})`];
-    const whereParams: unknown[] = [uid, ...statuses];
-    if (channelId && Number.isInteger(channelId) && channelId > 0) {
-      whereParts.push('channel_id = ?');
-      whereParams.push(channelId);
-    }
-    if (jobTypeFilter) {
-      whereParts.push('job_type = ?');
-      whereParams.push(jobTypeFilter);
-    }
-
-    const candidates = db
-      .prepare(`SELECT id, channel_id, content_id, job_type FROM publishing_jobs WHERE ${whereParts.join(' AND ')}`)
-      .all(...whereParams) as Array<{ id: number; channel_id: number; content_id: number | null; job_type: string }>;
-
-    let retried = 0;
-    let skippedDuplicate = 0;
-    const tx = db.transaction(() => {
-      for (const j of candidates) {
-        if (j.content_id && j.job_type.startsWith('publish_')) {
-          const platform = j.job_type === 'publish_youtube' ? 'youtube' : 'instagram';
-          const pub = db
-            .prepare('SELECT platform_post_id FROM published_posts WHERE owner_uid = ? AND channel_id = ? AND content_id = ? AND platform = ?')
-            .get(uid, j.channel_id, j.content_id, platform) as { platform_post_id?: string } | undefined;
-          if (pub?.platform_post_id) {
-            skippedDuplicate += 1;
-            continue;
-          }
-        }
-        const nextStatus = j.job_type.startsWith('publish_') ? 'scheduled' : 'pending';
-        db.prepare(
-          `UPDATE publishing_jobs
-           SET status = ?, stage = 'bulk_retry_queued', attempts = 0,
-               error = NULL, last_error_code = NULL, is_permanent_error = 0,
-               status_reason = 'Requeued via Retry All Failed',
-               network_blocked_at = NULL, next_retry_at = NULL, dead_letter_at = NULL, updated_at = ?
-           WHERE id = ? AND owner_uid = ?`,
-        ).run(nextStatus, ts, j.id, uid);
-        if (j.content_id && ['generate', 'retry_script', 'render', 'retry_video'].includes(j.job_type)) {
-          db.prepare("UPDATE content_projects SET status = CASE WHEN status = 'failed' THEN 'draft' ELSE status END, updated_at = ? WHERE id = ? AND owner_uid = ?").run(
-            ts,
-            j.content_id,
-            uid,
-          );
-        }
-        retried += 1;
-      }
-    });
-    tx();
-    if (retried > 0 && getAutomationRuntimeControl(db) === 'running') {
-      void processNextPendingJob(db);
-    }
-    res.json({ retried, skipped_duplicate: skippedDuplicate });
-  });
-
-  app.post('/api/automation/jobs/retry-offline', requireAuth, async (req: AuthedRequest, res) => {
-    const uid = req.authUser!.uid;
-    const forceResume = req.body?.force === true;
-    const userSettings = getOrInitUserSettings(db, uid);
-    const result = await checkConnectivityAndResume(db, {
-      force: true,
-      ollamaUrl: userSettings.ollama_url || config.ollamaUrl,
-      fetchFn: options?.fetchFn || fetch,
-    });
-    let forced = 0;
-    if (forceResume) {
-      const ts = nowIso();
-      const rows = db
-        .prepare("SELECT id, job_type FROM publishing_jobs WHERE owner_uid = ? AND status = 'waiting_for_internet'")
-        .all(uid) as Array<{ id: number; job_type: string }>;
-      for (const r of rows) {
-        const nextStatus = r.job_type.startsWith('publish_') ? 'scheduled' : 'pending';
-        db.prepare(
-          `UPDATE publishing_jobs
-           SET status = ?, stage = 'manual_offline_resume', next_retry_at = NULL,
-               network_blocked_at = NULL, status_reason = 'Manually resumed from offline queue', updated_at = ?
-           WHERE id = ? AND owner_uid = ?`,
-        ).run(nextStatus, ts, r.id, uid);
-        forced += 1;
-      }
-    }
-    if ((result.recovery.resumed > 0 || forced > 0) && getAutomationRuntimeControl(db) === 'running') {
-      void processNextPendingJob(db);
-    }
-    res.json({ ...result, forced_resumed: forced });
-  });
-
-  app.post('/api/automation/jobs/clear-finished', requireAuth, (req: AuthedRequest, res) => {
-    const uid = req.authUser!.uid;
-    const includeReady = req.body?.include_ready === true;
-    const statuses = includeReady ? ['canceled', 'ready'] : ['canceled'];
-    const info = db
-      .prepare(`DELETE FROM publishing_jobs WHERE owner_uid = ? AND status IN (${statuses.map(() => '?').join(', ')})`)
-      .run(uid, ...statuses);
-    res.json({ cleared: info.changes });
-  });
-
-  app.post('/api/automation/jobs/:job_id/force-server', requireAuth, (req: AuthedRequest, res) => {
-    const uid = req.authUser!.uid;
-    const jobId = Number(req.params.job_id);
-    const job = db
-      .prepare('SELECT id, status FROM publishing_jobs WHERE id = ? AND owner_uid = ?')
-      .get(jobId, uid) as { id: number; status: string } | undefined;
-    if (!job) return res.status(404).json({ detail: 'Job not found' });
-    const ts = nowIso();
-    db.prepare(
-      `UPDATE publishing_jobs
-       SET execution_target = 'cloud', status = 'pending', stage = 'forced_server_queue',
-           worker_id = NULL, lease_token = NULL, lease_expires_at = NULL,
-           error = NULL, next_retry_at = NULL, status_reason = 'Switched from offline local worker to server backend.', updated_at = ?
-       WHERE id = ? AND owner_uid = ?`,
-    ).run(ts, jobId, uid);
-    if (getAutomationRuntimeControl(db) === 'running') {
-      void processNextPendingJob(db);
-    }
-    res.json({ id: jobId, execution_target: 'cloud', status: 'pending' });
-  });
-
-  app.post('/api/automation/jobs/:job_id/priority', requireAuth, (req: AuthedRequest, res) => {
-    const uid = req.authUser!.uid;
-    const jobId = Number(req.params.job_id);
-    const priority = Math.max(1, Math.min(200, Math.round(Number(req.body?.priority) || 10)));
-    const info = db
-      .prepare('UPDATE publishing_jobs SET priority = ?, updated_at = ? WHERE id = ? AND owner_uid = ?')
-      .run(priority, nowIso(), jobId, uid);
-    if (info.changes === 0) return res.status(404).json({ detail: 'Job not found' });
-    res.json({ id: jobId, priority });
   });
 
   app.post('/api/automation/daily-workflow/run', requireAuth, async (req: AuthedRequest, res) => {
@@ -5649,12 +5422,7 @@ export function createStudioApp(
       updates.push('ollama_model = ?');
       params.push(req.body.ollama_model.trim().slice(0, 120));
     }
-    if (
-      req.body?.tts_provider === 'none' ||
-      req.body?.tts_provider === 'gemini' ||
-      req.body?.tts_provider === 'elevenlabs' ||
-      req.body?.tts_provider === 'local'
-    ) {
+    if (req.body?.tts_provider === 'none' || req.body?.tts_provider === 'gemini' || req.body?.tts_provider === 'elevenlabs') {
       updates.push('tts_provider = ?');
       params.push(req.body.tts_provider);
     }
@@ -5836,6 +5604,18 @@ export function createStudioApp(
       updates.push('updated_at = ?');
       params.push(nowIso(), channelId, uid);
       db.prepare(`UPDATE channels SET ${updates.join(', ')} WHERE id = ? AND owner_uid = ?`).run(...params);
+      if (req.body?.publishing_mode === 'review' || req.body?.publishing_mode === 'full_auto') {
+        recordAuditLog(db, {
+          ownerUid: uid,
+          action: 'channel.publishing_mode_change',
+          resourceType: 'channel',
+          resourceId: channelId,
+          details: {
+            publishing_mode: String(req.body.publishing_mode),
+            confirm_full_auto: req.body?.confirm_full_auto === true,
+          },
+        });
+      }
     }
     if (req.body?.agent_enabled === true || req.body?.automation_mode === 'auto') {
       options?.onAutomationWakeup?.();

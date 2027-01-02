@@ -30,7 +30,11 @@ import { createDeterministicIdempotencyKey, publishToInstagramReel, publishToYou
 import { fetchChannelAnalytics } from './analytics.ts';
 import { cancelRenderJobProcess, synthesizeShortVoiceReply } from './media.ts';
 import { buildTrainedPromptBlock, resolveEffectiveTrainingProfile } from './training.ts';
-import { getChannelLocalDayStartIso } from './timezone.ts';
+import { getGeminiQuotaStatus } from './geminiGateway.ts';
+import { getRuntimeState } from './connectivity.ts';
+import { computePublishContentHash, recordHumanPublishApproval } from './publishApproval.ts';
+import { recordAuditLog } from './tenant.ts';
+import { getChannelLocalDayStartIso, isValidIanaTimeZone } from './timezone.ts';
 
 export interface AgentStepRecord {
   step: number;
@@ -229,6 +233,95 @@ const CHANNEL_AGENT_DECLARATIONS: FunctionDeclaration[] = [
       required: ['action'],
     },
   },
+  {
+    name: 'get_production_overview',
+    description:
+      'Get a complete studio-wide overview across ALL channels owned by the user: 5-stage pipeline counts (generating, rendering, pending_review, scheduled, waiting_for_internet, published, failed, needs_review), safety flags (simulation_mode, emergency_stop, automation_state), network/API connectivity, Gemini quota status, and recent actionable failures.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
+  {
+    name: 'list_and_manage_jobs',
+    description:
+      'List, retry, or cancel publishing/generation/render jobs across the user’s studio. Retry prevents duplicate already-published posts. Cancel only stops non-published jobs.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: { type: Type.STRING, description: 'list, retry, or cancel' },
+        job_id: { type: Type.INTEGER, description: 'Required for retry or cancel' },
+        channel_id: { type: Type.INTEGER, description: 'Optional filter for list' },
+        status: { type: Type.STRING, description: 'Optional status filter for list (failed, needs_review, pending, scheduled, waiting_for_internet, running, active)' },
+        limit: { type: Type.INTEGER, description: 'Max jobs to return when listing (1 to 25, default 15)' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'list_and_review_drafts',
+    description:
+      'List drafts awaiting human review across all channels, or record an explicit human approve/reject decision during an authenticated chat/voice turn. Blocked automatically during background autonomous runs.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: { type: Type.STRING, description: 'list, approve, or reject' },
+        content_id: { type: Type.INTEGER, description: 'Required for approve or reject' },
+        channel_id: { type: Type.INTEGER, description: 'Optional channel filter for list' },
+        note: { type: Type.STRING, description: 'Optional reviewer note' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'manage_channel_settings',
+    description:
+      'List all channels, inspect per-channel Full Auto readiness validation, or update a channel’s schedule, active status, automation mode, default privacy, or publishing mode. Switching publishing_mode to full_auto strictly requires confirm_full_auto: true.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: { type: Type.STRING, description: 'list, check_readiness, or update' },
+        channel_id: { type: Type.INTEGER, description: 'Target channel ID (defaults to active channel)' },
+        timezone: { type: Type.STRING, description: 'IANA timezone e.g. Asia/Kolkata or UTC' },
+        publish_window_start: { type: Type.STRING, description: 'HH:MM 24h format' },
+        publish_window_end: { type: Type.STRING, description: 'HH:MM 24h format' },
+        schedule_timer_time: { type: Type.STRING, description: 'HH:MM 24h daily trigger time' },
+        posts_per_day: { type: Type.INTEGER, description: 'Daily video limit (1 to 20)' },
+        active: { type: Type.BOOLEAN },
+        agent_enabled: { type: Type.BOOLEAN },
+        automation_mode: { type: Type.STRING, description: 'manual, semi, or auto' },
+        default_privacy_status: { type: Type.STRING, description: 'private, unlisted, or public' },
+        publishing_mode: { type: Type.STRING, description: 'review (human approval required) or full_auto (requires confirm_full_auto: true)' },
+        confirm_full_auto: { type: Type.BOOLEAN, description: 'Must be true only after the creator explicitly confirms enabling automatic live publishing' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'trigger_daily_workflow',
+    description:
+      'Run the full daily autonomous workflow (connectivity check, resume waiting jobs, trend discovery, and drafting/rendering) for all active auto channels or one specific channel.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        channel_id: { type: Type.INTEGER, description: 'Optional specific channel ID; omit to run all active auto channels' },
+      },
+    },
+  },
+  {
+    name: 'manage_safety_controls',
+    description:
+      'Toggle Test/Simulation Mode, trigger or clear the global Emergency Stop, or force a live network/API connectivity check that automatically resumes waiting-for-internet jobs.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: { type: Type.STRING, description: 'set_test_mode, emergency_stop, clear_emergency_stop, or check_network' },
+        enabled: { type: Type.BOOLEAN, description: 'For set_test_mode: true to enable simulation safety, false to turn it off' },
+        reason: { type: Type.STRING, description: 'Optional note/reason recorded in audit log' },
+      },
+      required: ['action'],
+    },
+  },
 ];
 
 const MUTATING_AGENT_TOOLS = new Set([
@@ -239,6 +332,11 @@ const MUTATING_AGENT_TOOLS = new Set([
   'schedule_ready_uploads',
   'publish_or_schedule_by_analytics',
   'pause_or_resume_automation',
+  'list_and_manage_jobs',
+  'list_and_review_drafts',
+  'manage_channel_settings',
+  'trigger_daily_workflow',
+  'manage_safety_controls',
 ]);
 
 export function pauseOrResumeAutomation(
@@ -516,7 +614,7 @@ export function getChannelPlanQuota(
   };
 }
 
-function createAgentToolset(
+export function createAgentToolset(
   db: Database.Database,
   ownerUid: string,
   channel: ChannelRow,
@@ -1116,7 +1214,7 @@ function createAgentToolset(
             .get(cid, channel.id, ownerUid) as { id: number; status: string } | undefined;
           if (!exists) continue;
           const hasPendingRender = db
-            .prepare("SELECT id FROM publishing_jobs WHERE content_id = ? AND job_type IN ('render', 'retry_video') AND status IN ('pending', 'running', 'rendering', 'generating') LIMIT 1")
+            .prepare("SELECT id FROM publishing_jobs WHERE content_id = ? AND job_type = 'render' AND status IN ('pending', 'running') LIMIT 1")
             .get(cid);
           if (hasPendingRender) continue;
 
@@ -1449,6 +1547,772 @@ function createAgentToolset(
         }
 
         return result;
+      }
+
+      case 'get_production_overview': {
+        const allChannels = db
+          .prepare(
+            `SELECT c.id, c.name, c.platform, c.active, c.agent_enabled, c.automation_mode,
+                    c.publishing_mode, c.approval_required, c.agent_auto_approve, c.posts_per_day,
+                    c.timezone, c.publish_window_start, c.publish_window_end, c.schedule_timer_time,
+                    c.default_privacy_status, c.agent_last_run_at,
+                    COALESCE(pa.connected, 0) as oauth_connected,
+                    COALESCE(pa.account_label, '') as oauth_label
+             FROM channels c
+             LEFT JOIN platform_accounts pa ON pa.channel_id = c.id AND pa.owner_uid = c.owner_uid
+             WHERE c.owner_uid = ?
+             ORDER BY c.id ASC`,
+          )
+          .all(ownerUid) as Array<Record<string, unknown>>;
+
+        const countProject = (whereSql: string) =>
+          (
+            db
+              .prepare(`SELECT COUNT(*) as c FROM content_projects WHERE owner_uid = ? AND ${whereSql}`)
+              .get(ownerUid) as { c: number }
+          ).c;
+
+        const countJob = (whereSql: string) =>
+          (
+            db
+              .prepare(`SELECT COUNT(*) as c FROM publishing_jobs WHERE owner_uid = ? AND ${whereSql}`)
+              .get(ownerUid) as { c: number }
+          ).c;
+
+        const publishedCount = (
+          db.prepare('SELECT COUNT(*) as c FROM published_posts WHERE owner_uid = ?').get(ownerUid) as { c: number }
+        ).c;
+
+        const runtime = getRuntimeState(db);
+        const quota = getGeminiQuotaStatus(db);
+        const freshSettings = getOrInitUserSettings(db, ownerUid);
+
+        const recentFailures = db
+          .prepare(
+            `SELECT j.id, j.channel_id, c.name as channel_name, j.content_id, j.job_type, j.status,
+                    j.attempts, j.max_attempts, j.error, j.last_error_code, j.is_permanent_error, j.updated_at
+             FROM publishing_jobs j
+             LEFT JOIN channels c ON c.id = j.channel_id
+             WHERE j.owner_uid = ? AND j.status IN ('failed', 'needs_review', 'waiting_for_internet')
+             ORDER BY j.updated_at DESC
+             LIMIT 8`,
+          )
+          .all(ownerUid) as Array<Record<string, unknown>>;
+
+        return {
+          channels: allChannels.map((ch) => ({
+            id: ch.id,
+            name: ch.name,
+            platform: ch.platform,
+            active: Boolean(ch.active),
+            agent_enabled: Boolean(ch.agent_enabled),
+            automation_mode: ch.automation_mode || 'manual',
+            publishing_mode: ch.publishing_mode || 'review',
+            approval_required: Boolean(ch.approval_required),
+            oauth_connected: Boolean(ch.oauth_connected),
+            oauth_label: ch.oauth_label || '',
+            posts_per_day: ch.posts_per_day,
+            timezone: ch.timezone,
+            window: `${ch.publish_window_start}-${ch.publish_window_end}`,
+            schedule_timer_time: ch.schedule_timer_time || '',
+            default_privacy_status: ch.default_privacy_status || 'private',
+            agent_last_run_at: ch.agent_last_run_at || null,
+          })),
+          pipeline_counts: {
+            generating: countProject("status IN ('queued', 'generating', 'drafting')"),
+            rendering: countProject("status = 'rendering'") + countJob("job_type = 'render' AND status = 'running'"),
+            pending_review: countProject("approval_status = 'pending_review' AND status NOT IN ('canceled', 'published', 'failed')"),
+            scheduled: countJob("job_type IN ('publish_youtube', 'publish_instagram') AND status IN ('pending', 'scheduled')"),
+            waiting_for_internet: countJob("status = 'waiting_for_internet'"),
+            published: publishedCount,
+            failed: countJob("status = 'failed'"),
+            needs_review: countJob("status = 'needs_review'"),
+          },
+          safety: {
+            simulation_mode: Boolean(freshSettings.simulation_mode),
+            emergency_stop: Boolean(freshSettings.emergency_stop),
+            automation_enabled: Boolean(freshSettings.automation_enabled),
+            automation_state: runtime.automation_state,
+            free_tier_only: Boolean(freshSettings.free_tier_only),
+          },
+          connectivity: {
+            internet_online: Boolean(runtime.internet_online),
+            youtube_api_status: runtime.youtube_api_status,
+            instagram_api_status: runtime.instagram_api_status,
+            ollama_online: Boolean(runtime.ollama_online),
+            last_connectivity_check_at: runtime.last_connectivity_check_at,
+          },
+          gemini_quota: quota,
+          recent_failures: recentFailures.map((f) => ({
+            ...f,
+            recommended_action:
+              f.status === 'waiting_for_internet'
+                ? 'Run check_network to reconnect & resume automatically'
+                : f.is_permanent_error
+                  ? 'Inspect error or OAuth credentials before retrying'
+                  : 'Retry this job via list_and_manage_jobs',
+          })),
+        };
+      }
+
+      case 'list_and_manage_jobs': {
+        const action = String(args.action || 'list').toLowerCase();
+        if (action === 'list') {
+          const limit = Math.max(1, Math.min(25, Number(args.limit) || 15));
+          const clauses: string[] = ['j.owner_uid = ?'];
+          const paramsList: unknown[] = [ownerUid];
+
+          const filterChannelId = args.channel_id ? Number(args.channel_id) : null;
+          if (filterChannelId && Number.isInteger(filterChannelId)) {
+            clauses.push('j.channel_id = ?');
+            paramsList.push(filterChannelId);
+          }
+
+          const statusFilter = String(args.status || '').trim().toLowerCase();
+          if (statusFilter === 'active') {
+            clauses.push("j.status IN ('pending', 'scheduled', 'running', 'waiting_for_internet')");
+          } else if (statusFilter) {
+            clauses.push('j.status = ?');
+            paramsList.push(statusFilter);
+          }
+
+          const rows = db
+            .prepare(
+              `SELECT j.id, j.channel_id, c.name as channel_name, j.content_id, j.job_type, j.status,
+                      j.stage, j.progress, j.attempts, j.max_attempts, j.error, j.scheduled_at, j.updated_at
+               FROM publishing_jobs j
+               LEFT JOIN channels c ON c.id = j.channel_id
+               WHERE ${clauses.join(' AND ')}
+               ORDER BY j.updated_at DESC
+               LIMIT ?`,
+            )
+            .all(...paramsList, limit) as Array<Record<string, unknown>>;
+
+          return { count: rows.length, jobs: rows };
+        }
+
+        const jobId = Number(args.job_id);
+        if (!Number.isInteger(jobId) || jobId <= 0) {
+          return { error: 'A valid integer job_id is required for retry or cancel.' };
+        }
+
+        const job = db
+          .prepare('SELECT * FROM publishing_jobs WHERE id = ? AND owner_uid = ?')
+          .get(jobId, ownerUid) as
+          | {
+              id: number;
+              channel_id: number;
+              content_id: number | null;
+              job_type: string;
+              status: string;
+              platform_post_id?: string | null;
+            }
+          | undefined;
+
+        if (!job) {
+          return { error: `Job #${jobId} not found for this account.` };
+        }
+
+        if (action === 'retry') {
+          if (job.status === 'published' || job.platform_post_id) {
+            return {
+              error: `Job #${jobId} is already published — retry blocked to prevent duplicate uploads.`,
+              code: 'DUPLICATE_PREVENTED',
+            };
+          }
+          if (job.content_id && (job.job_type === 'publish_youtube' || job.job_type === 'publish_instagram')) {
+            const targetPlatform = job.job_type === 'publish_youtube' ? 'youtube' : 'instagram';
+            const existingPost = db
+              .prepare(
+                'SELECT id, platform_post_id, platform_url FROM published_posts WHERE owner_uid = ? AND content_id = ? AND platform = ?',
+              )
+              .get(ownerUid, job.content_id, targetPlatform) as
+              | { id: number; platform_post_id: string; platform_url: string }
+              | undefined;
+            if (existingPost) {
+              return {
+                error: `Content #${job.content_id} is already published on ${targetPlatform} — retry blocked to prevent duplicate uploads.`,
+                code: 'DUPLICATE_PREVENTED',
+                published_post: existingPost,
+              };
+            }
+          }
+
+          if (!['failed', 'needs_review', 'waiting_for_internet', 'canceled'].includes(job.status)) {
+            return { error: `Job #${jobId} is currently "${job.status}" and cannot be retried right now.` };
+          }
+
+          const ts = nowIso();
+          const nextStatus =
+            job.job_type === 'publish_youtube' || job.job_type === 'publish_instagram' ? 'scheduled' : 'pending';
+          db.prepare(
+            `UPDATE publishing_jobs
+             SET status = ?, attempts = 0, error = '', last_error_code = '', is_permanent_error = 0,
+                 status_reason = 'retried_by_agent', next_retry_at = ?, scheduled_at = ?, updated_at = ?
+             WHERE id = ? AND owner_uid = ?`,
+          ).run(nextStatus, ts, ts, ts, jobId, ownerUid);
+
+          recordAuditLog(db, {
+            ownerUid,
+            actorUid: ownerUid,
+            actorRole: 'creator',
+            action: 'job.retry_via_agent',
+            resourceType: 'publishing_job',
+            resourceId: jobId,
+            details: { previous_status: job.status, next_status: nextStatus, job_type: job.job_type },
+          });
+          actions.push(`Retried job #${jobId} (${job.job_type}) → ${nextStatus}`);
+          return { retried: true, job_id: jobId, job_type: job.job_type, status: nextStatus };
+        }
+
+        if (action === 'cancel') {
+          if (['published', 'canceled'].includes(job.status)) {
+            return { error: `Job #${jobId} is already "${job.status}".` };
+          }
+          const ts = nowIso();
+          try {
+            cancelRenderJobProcess(jobId);
+          } catch {
+            // ignore if no active child process
+          }
+          db.prepare(
+            `UPDATE publishing_jobs
+             SET status = 'canceled', status_reason = 'canceled_by_agent', updated_at = ?
+             WHERE id = ? AND owner_uid = ?`,
+          ).run(ts, jobId, ownerUid);
+
+          if (job.content_id) {
+            db.prepare(
+              `UPDATE content_projects
+               SET status = 'canceled', auto_publish = 0, updated_at = ?
+               WHERE id = ? AND owner_uid = ? AND status IN ('queued', 'rendering', 'generating')`,
+            ).run(ts, job.content_id, ownerUid);
+          }
+
+          recordAuditLog(db, {
+            ownerUid,
+            actorUid: ownerUid,
+            actorRole: 'creator',
+            action: 'job.cancel_via_agent',
+            resourceType: 'publishing_job',
+            resourceId: jobId,
+            details: { previous_status: job.status, job_type: job.job_type },
+          });
+          actions.push(`Canceled job #${jobId} (${job.job_type})`);
+          return { canceled: true, job_id: jobId, job_type: job.job_type, status: 'canceled' };
+        }
+
+        return { error: `Unsupported action "${action}". Use list, retry, or cancel.` };
+      }
+
+      case 'list_and_review_drafts': {
+        const action = String(args.action || 'list').toLowerCase();
+        if (action === 'list') {
+          const clauses: string[] = [
+            'cp.owner_uid = ?',
+            "cp.approval_status = 'pending_review'",
+            "cp.status NOT IN ('canceled', 'published')",
+          ];
+          const paramsList: unknown[] = [ownerUid];
+          const filterChannelId = args.channel_id ? Number(args.channel_id) : null;
+          if (filterChannelId && Number.isInteger(filterChannelId)) {
+            clauses.push('cp.channel_id = ?');
+            paramsList.push(filterChannelId);
+          }
+
+          const rows = db
+            .prepare(
+              `SELECT cp.id, cp.channel_id, c.name as channel_name, c.platform, cp.title, cp.status,
+                      cp.approval_status, cp.rendered_path, cp.staged_video_url, cp.created_at
+               FROM content_projects cp
+               JOIN channels c ON c.id = cp.channel_id
+               WHERE ${clauses.join(' AND ')}
+               ORDER BY cp.created_at DESC
+               LIMIT 20`,
+            )
+            .all(...paramsList) as Array<Record<string, unknown>>;
+
+          return {
+            count: rows.length,
+            drafts: rows.map((r) => ({
+              id: r.id,
+              channel_id: r.channel_id,
+              channel_name: r.channel_name,
+              platform: r.platform,
+              title: r.title,
+              status: r.status,
+              approval_status: r.approval_status,
+              has_rendered_media: Boolean(r.rendered_path || r.staged_video_url),
+              created_at: r.created_at,
+            })),
+          };
+        }
+
+        if (action !== 'approve' && action !== 'reject') {
+          return { error: `Unsupported action "${action}". Use list, approve, or reject.` };
+        }
+
+        if (options?.triggerType !== 'manual') {
+          return {
+            error: 'Review approvals and rejections are blocked during autonomous background runs. Explicit human review is required.',
+            code: 'NON_HUMAN_APPROVAL_BLOCKED',
+          };
+        }
+
+        const contentId = Number(args.content_id);
+        if (!Number.isInteger(contentId) || contentId <= 0) {
+          return { error: 'A valid integer content_id is required for approve or reject.' };
+        }
+
+        const draft = db
+          .prepare(
+            `SELECT cp.*, c.platform as channel_platform, c.tenant_id as channel_tenant_id
+             FROM content_projects cp
+             JOIN channels c ON c.id = cp.channel_id
+             WHERE cp.id = ? AND cp.owner_uid = ?`,
+          )
+          .get(contentId, ownerUid) as
+          | {
+              id: number;
+              channel_id: number;
+              channel_platform: 'youtube' | 'instagram';
+              channel_tenant_id?: string;
+              tenant_id?: string;
+              title: string;
+              caption_text?: string;
+              description?: string;
+              script?: string;
+              rendered_path?: string;
+              staged_video_url?: string;
+              status: string;
+            }
+          | undefined;
+
+        if (!draft) {
+          return { error: `Draft #${contentId} not found for this account.` };
+        }
+
+        const userRow = db
+          .prepare('SELECT role FROM users WHERE uid = ?')
+          .get(ownerUid) as { role?: string } | undefined;
+        const memberRow = db
+          .prepare('SELECT role FROM tenant_members WHERE uid = ? AND active = 1 LIMIT 1')
+          .get(ownerUid) as { role?: string } | undefined;
+        const candidateRole = String(memberRow?.role || userRow?.role || 'creator').trim();
+        const approverRole = ['admin', 'creator', 'user', 'Super Admin', 'Tenant Admin', 'Channel Manager'].includes(
+          candidateRole,
+        )
+          ? candidateRole
+          : 'creator';
+
+        const decision: 'approved' | 'rejected' = action === 'approve' ? 'approved' : 'rejected';
+        const contentSha256 = computePublishContentHash({
+          contentId: draft.id,
+          channelId: draft.channel_id,
+          platform: draft.channel_platform,
+          title: draft.title,
+          caption: draft.caption_text || draft.description || '',
+          script: draft.script || '',
+          renderedPath: draft.rendered_path || '',
+        });
+
+        const note = String(args.note || `Recorded via authenticated AI Manager chat (${decision})`).slice(0, 400);
+        const approvalRec = recordHumanPublishApproval(db, {
+          tenantId: draft.tenant_id || draft.channel_tenant_id || '',
+          ownerUid,
+          channelId: draft.channel_id,
+          contentId: draft.id,
+          platform: draft.channel_platform,
+          contentSha256,
+          approverUid: ownerUid,
+          approverRole,
+          actorType: 'human',
+          decision,
+          note,
+        });
+
+        const ts = nowIso();
+        if (decision === 'approved') {
+          db.prepare(
+            `UPDATE content_projects
+             SET approval_status = 'approved', approved_at = ?, approved_by = ?, updated_at = ?
+             WHERE id = ? AND owner_uid = ?`,
+          ).run(ts, ownerUid, ts, draft.id, ownerUid);
+        } else {
+          db.prepare(
+            `UPDATE content_projects
+             SET approval_status = 'rejected', auto_publish = 0, updated_at = ?
+             WHERE id = ? AND owner_uid = ?`,
+          ).run(ts, draft.id, ownerUid);
+        }
+
+        recordAuditLog(db, {
+          ownerUid,
+          actorUid: ownerUid,
+          actorRole: approverRole,
+          action: decision === 'approved' ? 'content.approve_via_agent' : 'content.reject_via_agent',
+          resourceType: 'content_project',
+          resourceId: draft.id,
+          details: { approval_id: approvalRec.id, channel_id: draft.channel_id, platform: draft.channel_platform, note },
+        });
+
+        const hasMedia = Boolean(draft.rendered_path || draft.staged_video_url);
+        actions.push(`${decision === 'approved' ? 'Approved' : 'Rejected'} draft #${draft.id} ("${draft.title}")`);
+        return {
+          decision,
+          content_id: draft.id,
+          title: draft.title,
+          approval_id: approvalRec.id,
+          has_rendered_media: hasMedia,
+          note:
+            decision === 'approved' && !hasMedia
+              ? 'Draft approved, but it still needs rendering to MP4 before it can be uploaded.'
+              : note,
+        };
+      }
+
+      case 'manage_channel_settings': {
+        const action = String(args.action || 'list').toLowerCase();
+        const evaluateReadiness = (target: ChannelRow & { oauth_connected?: number }) => {
+          const acc = db
+            .prepare('SELECT connected FROM platform_accounts WHERE channel_id = ? AND owner_uid = ?')
+            .get(target.id, ownerUid) as { connected: number } | undefined;
+          const permErrors = (
+            db
+              .prepare(
+                `SELECT COUNT(*) as c FROM publishing_jobs
+                 WHERE owner_uid = ? AND channel_id = ? AND is_permanent_error = 1 AND status = 'failed'`,
+              )
+              .get(ownerUid, target.id) as { c: number }
+          ).c;
+          const checks = [
+            { id: 'oauth', label: `${target.platform} OAuth connected`, passed: Boolean(acc?.connected) },
+            { id: 'timezone', label: 'Valid schedule timezone', passed: Boolean(target.timezone && isValidIanaTimeZone(target.timezone)) },
+            { id: 'daily_limit', label: 'Daily quota between 1 and 20', passed: target.posts_per_day >= 1 && target.posts_per_day <= 20 },
+            { id: 'publish_window', label: 'Publish window configured', passed: Boolean(target.publish_window_start && target.publish_window_end) },
+            { id: 'no_permanent_errors', label: 'No unresolved permanent job failures', passed: permErrors === 0 },
+          ];
+          const blockers = checks.filter((c) => !c.passed).map((c) => c.label);
+          return {
+            can_enable_full_auto: blockers.length === 0,
+            passed_count: checks.filter((c) => c.passed).length,
+            total_count: checks.length,
+            checks,
+            blockers,
+          };
+        };
+
+        if (action === 'list') {
+          const rows = db
+            .prepare(
+              `SELECT c.*, COALESCE(pa.connected, 0) as oauth_connected
+               FROM channels c
+               LEFT JOIN platform_accounts pa ON pa.channel_id = c.id AND pa.owner_uid = c.owner_uid
+               WHERE c.owner_uid = ?
+               ORDER BY c.id ASC`,
+            )
+            .all(ownerUid) as Array<ChannelRow & { oauth_connected: number; schedule_timer_time?: string; default_privacy_status?: string }>;
+          return {
+            channels: rows.map((r) => ({
+              id: r.id,
+              name: r.name,
+              platform: r.platform,
+              active: Boolean(r.active),
+              agent_enabled: Boolean(r.agent_enabled),
+              automation_mode: r.automation_mode || 'manual',
+              publishing_mode: r.publishing_mode || 'review',
+              approval_required: Boolean(r.approval_required),
+              oauth_connected: Boolean(r.oauth_connected),
+              posts_per_day: r.posts_per_day,
+              timezone: r.timezone,
+              publish_window_start: r.publish_window_start,
+              publish_window_end: r.publish_window_end,
+              schedule_timer_time: r.schedule_timer_time || '',
+              default_privacy_status: r.default_privacy_status || 'private',
+            })),
+          };
+        }
+
+        const targetId = args.channel_id ? Number(args.channel_id) : channel.id;
+        const targetChannel = db
+          .prepare('SELECT * FROM channels WHERE id = ? AND owner_uid = ?')
+          .get(targetId, ownerUid) as (ChannelRow & { schedule_timer_time?: string; default_privacy_status?: string }) | undefined;
+        if (!targetChannel) {
+          return { error: `Channel #${targetId} not found for this account.` };
+        }
+
+        if (action === 'check_readiness') {
+          return {
+            channel_id: targetChannel.id,
+            name: targetChannel.name,
+            publishing_mode: targetChannel.publishing_mode || 'review',
+            readiness: evaluateReadiness(targetChannel),
+          };
+        }
+
+        if (action !== 'update') {
+          return { error: `Unsupported action "${action}". Use list, check_readiness, or update.` };
+        }
+
+        const updates: string[] = [];
+        const vals: unknown[] = [];
+        const changedSummary: Record<string, unknown> = {};
+
+        if (typeof args.timezone === 'string' && args.timezone.trim()) {
+          const tz = args.timezone.trim();
+          if (!isValidIanaTimeZone(tz)) {
+            return { error: `Invalid IANA timezone "${tz}".` };
+          }
+          updates.push('timezone = ?');
+          vals.push(tz);
+          changedSummary.timezone = tz;
+        }
+
+        const timeRe = /^([01]\d|2[0-3]):[0-5]\d$/;
+        for (const field of ['publish_window_start', 'publish_window_end', 'schedule_timer_time'] as const) {
+          if (typeof args[field] === 'string' && String(args[field]).trim()) {
+            const tv = String(args[field]).trim();
+            if (!timeRe.test(tv)) {
+              return { error: `${field} must be HH:MM 24-hour format (got "${tv}").` };
+            }
+            updates.push(`${field} = ?`);
+            vals.push(tv);
+            changedSummary[field] = tv;
+          }
+        }
+
+        if (args.posts_per_day !== undefined) {
+          const ppd = Math.round(Number(args.posts_per_day));
+          if (!Number.isFinite(ppd) || ppd < 1 || ppd > 20) {
+            return { error: 'posts_per_day must be between 1 and 20.' };
+          }
+          updates.push('posts_per_day = ?');
+          vals.push(ppd);
+          changedSummary.posts_per_day = ppd;
+        }
+
+        if (typeof args.active === 'boolean') {
+          updates.push('active = ?');
+          vals.push(args.active ? 1 : 0);
+          changedSummary.active = args.active;
+        }
+
+        if (typeof args.agent_enabled === 'boolean') {
+          updates.push('agent_enabled = ?');
+          vals.push(args.agent_enabled ? 1 : 0);
+          changedSummary.agent_enabled = args.agent_enabled;
+        }
+
+        if (typeof args.automation_mode === 'string') {
+          const am = args.automation_mode.trim().toLowerCase();
+          if (!['manual', 'semi', 'auto'].includes(am)) {
+            return { error: `automation_mode must be manual, semi, or auto.` };
+          }
+          updates.push('automation_mode = ?');
+          vals.push(am);
+          changedSummary.automation_mode = am;
+        }
+
+        if (typeof args.default_privacy_status === 'string') {
+          const ps = args.default_privacy_status.trim().toLowerCase();
+          if (!['private', 'unlisted', 'public'].includes(ps)) {
+            return { error: 'default_privacy_status must be private, unlisted, or public.' };
+          }
+          updates.push('default_privacy_status = ?');
+          vals.push(ps);
+          changedSummary.default_privacy_status = ps;
+        }
+
+        let readinessResult: ReturnType<typeof evaluateReadiness> | null = null;
+        if (typeof args.publishing_mode === 'string') {
+          const pm = args.publishing_mode.trim().toLowerCase();
+          if (pm !== 'review' && pm !== 'full_auto') {
+            return { error: 'publishing_mode must be review or full_auto.' };
+          }
+          if (pm === 'full_auto') {
+            readinessResult = evaluateReadiness(targetChannel);
+            if (args.confirm_full_auto !== true) {
+              return {
+                error: 'Explicit confirmation (confirm_full_auto: true) is required to enable Full Auto publishing.',
+                code: 'CONFIRMATION_REQUIRED',
+                channel_id: targetChannel.id,
+                readiness: readinessResult,
+              };
+            }
+            updates.push('publishing_mode = ?', 'approval_required = ?', 'agent_auto_approve = ?');
+            vals.push('full_auto', 0, 1);
+            changedSummary.publishing_mode = 'full_auto';
+            changedSummary.approval_required = false;
+          } else {
+            updates.push('publishing_mode = ?', 'approval_required = ?', 'agent_auto_approve = ?');
+            vals.push('review', 1, 0);
+            changedSummary.publishing_mode = 'review';
+            changedSummary.approval_required = true;
+          }
+        }
+
+        if (updates.length === 0) {
+          return { error: 'No valid channel settings provided to update.' };
+        }
+
+        const ts = nowIso();
+        updates.push('updated_at = ?');
+        vals.push(ts, targetChannel.id, ownerUid);
+        db.prepare(`UPDATE channels SET ${updates.join(', ')} WHERE id = ? AND owner_uid = ?`).run(...vals);
+
+        if (targetChannel.id === channel.id) {
+          Object.assign(channel, changedSummary, {
+            ...(changedSummary.approval_required !== undefined
+              ? { approval_required: changedSummary.approval_required ? 1 : 0 }
+              : {}),
+            ...(changedSummary.agent_enabled !== undefined ? { agent_enabled: changedSummary.agent_enabled ? 1 : 0 } : {}),
+            ...(changedSummary.active !== undefined ? { active: changedSummary.active ? 1 : 0 } : {}),
+          });
+        }
+
+        recordAuditLog(db, {
+          ownerUid,
+          actorUid: ownerUid,
+          actorRole: 'creator',
+          action: changedSummary.publishing_mode ? 'channel.publishing_mode_change' : 'channel.settings_update_via_agent',
+          resourceType: 'channel',
+          resourceId: targetChannel.id,
+          details: changedSummary,
+        });
+        actions.push(`Updated settings for "${targetChannel.name}" (${Object.keys(changedSummary).join(', ')})`);
+        return {
+          updated: true,
+          channel_id: targetChannel.id,
+          name: targetChannel.name,
+          changes: changedSummary,
+          ...(readinessResult ? { readiness: readinessResult } : {}),
+        };
+      }
+
+      case 'trigger_daily_workflow': {
+        const { runDailyWorkflowForOwner } = await import('./scheduler.ts');
+        const targetChannelId = args.channel_id ? Number(args.channel_id) : undefined;
+        const workflowRes = await runDailyWorkflowForOwner(db, ownerUid, {
+          channelId: targetChannelId && Number.isInteger(targetChannelId) ? targetChannelId : undefined,
+          includeReport: false,
+          fetchFn,
+        });
+
+        recordAuditLog(db, {
+          ownerUid,
+          actorUid: ownerUid,
+          actorRole: 'creator',
+          action: 'workflow.daily_triggered_via_agent',
+          resourceType: 'channel',
+          resourceId: targetChannelId || 'all',
+          details: {
+            channels_processed: workflowRes.channels_processed,
+            trends_discovered: workflowRes.trends_discovered,
+            drafts_queued: workflowRes.drafts_queued,
+            resumed_jobs: workflowRes.waiting_for_internet_resumed,
+          },
+        });
+        actions.push(
+          `Ran daily workflow across ${workflowRes.channels_processed} channel(s): ${workflowRes.trends_discovered} trend(s), ${workflowRes.drafts_queued} draft(s) queued`,
+        );
+        return {
+          internet_online: workflowRes.internet_online,
+          channels_processed: workflowRes.channels_processed,
+          trends_found: workflowRes.trends_discovered,
+          drafts_queued: workflowRes.drafts_queued,
+          resumed_jobs: workflowRes.waiting_for_internet_resumed,
+          channel_summaries: workflowRes.channel_summaries,
+        };
+      }
+
+      case 'manage_safety_controls': {
+        const action = String(args.action || '').toLowerCase();
+        const reason = String(args.reason || 'Updated via live AI Manager').slice(0, 300);
+        const ts = nowIso();
+        const { checkConnectivityAndResume, setAutomationRuntimeControl } = await import('./scheduler.ts');
+
+        if (action === 'set_test_mode') {
+          if (typeof args.enabled !== 'boolean') {
+            return { error: 'enabled (boolean) is required for set_test_mode.' };
+          }
+          db.prepare('UPDATE user_settings SET simulation_mode = ?, updated_at = ? WHERE owner_uid = ?').run(
+            args.enabled ? 1 : 0,
+            ts,
+            ownerUid,
+          );
+          userSettings.simulation_mode = args.enabled ? 1 : 0;
+          recordAuditLog(db, {
+            ownerUid,
+            actorUid: ownerUid,
+            actorRole: 'creator',
+            action: 'safety.test_mode_change',
+            resourceType: 'user_settings',
+            resourceId: ownerUid,
+            details: { simulation_mode: args.enabled, reason },
+          });
+          actions.push(`Turned Test/Simulation Mode ${args.enabled ? 'ON' : 'OFF'}`);
+          return { simulation_mode: args.enabled, reason };
+        }
+
+        if (action === 'emergency_stop') {
+          db.prepare(
+            'UPDATE user_settings SET emergency_stop = 1, automation_enabled = 0, updated_at = ? WHERE owner_uid = ?',
+          ).run(ts, ownerUid);
+          userSettings.emergency_stop = 1;
+          userSettings.automation_enabled = 0;
+          const automationState = setAutomationRuntimeControl(db, 'stopped', reason);
+          recordAuditLog(db, {
+            ownerUid,
+            actorUid: ownerUid,
+            actorRole: 'creator',
+            action: 'safety.emergency_stop',
+            resourceType: 'system_runtime_state',
+            resourceId: '1',
+            details: { reason },
+          });
+          actions.push('Activated Emergency Stop — all automation halted');
+          return { emergency_stop: true, automation_enabled: false, automation_state: automationState, reason };
+        }
+
+        if (action === 'clear_emergency_stop') {
+          db.prepare(
+            'UPDATE user_settings SET emergency_stop = 0, automation_enabled = 1, updated_at = ? WHERE owner_uid = ?',
+          ).run(ts, ownerUid);
+          userSettings.emergency_stop = 0;
+          userSettings.automation_enabled = 1;
+          const automationState = setAutomationRuntimeControl(db, 'running', reason);
+          recordAuditLog(db, {
+            ownerUid,
+            actorUid: ownerUid,
+            actorRole: 'creator',
+            action: 'safety.emergency_stop_cleared',
+            resourceType: 'system_runtime_state',
+            resourceId: '1',
+            details: { reason },
+          });
+          actions.push('Cleared Emergency Stop — automation ready to run');
+          return { emergency_stop: false, automation_enabled: true, automation_state: automationState, reason };
+        }
+
+        if (action === 'check_network') {
+          const { snapshot, recovery } = await checkConnectivityAndResume(db, { force: true, fetchFn });
+          actions.push(
+            snapshot.internet_online
+              ? `Network online — resumed ${recovery.resumed} waiting job(s)`
+              : 'Network offline — waiting jobs remain parked safely',
+          );
+          return {
+            internet_online: snapshot.internet_online,
+            youtube_api_status: snapshot.youtube_api_status,
+            instagram_api_status: snapshot.instagram_api_status,
+            ollama_online: snapshot.ollama_online,
+            resumed_jobs: recovery.resumed,
+          };
+        }
+
+        return {
+          error: `Unsupported action "${action}". Use set_test_mode, emergency_stop, clear_emergency_stop, or check_network.`,
+        };
       }
 
       default:
@@ -1849,7 +2713,7 @@ export async function runChannelAutomationAgent(
            WHERE cp.owner_uid = ? AND cp.channel_id = ? AND cp.status IN ('draft', 'ready') AND cp.rendered_path IS NULL AND cp.staged_video_url IS NULL AND cp.approval_status != 'rejected'
              AND NOT EXISTS (
                SELECT 1 FROM publishing_jobs pj
-               WHERE pj.content_id = cp.id AND pj.job_type IN ('render', 'retry_video') AND pj.status IN ('pending', 'running', 'rendering', 'generating')
+               WHERE pj.content_id = cp.id AND pj.job_type = 'render' AND pj.status IN ('pending', 'running')
              )
            ORDER BY cp.created_at DESC LIMIT ?`,
         )
@@ -2114,15 +2978,20 @@ export async function converseWithChannelAgent(
   const trainedBlock = buildTrainedPromptBlock(activeTraining);
 
   const systemInstruction = [
-    `You are "${channel.name}"'s live AI Channel Manager. Talk warmly, clearly, and concisely in plain everyday English (like a smart creative partner, never robotic or jargon-heavy).`,
-    `Active channel: "${channel.name}" (${channel.platform}), language: ${channel.language}, duration: ${channel.duration_seconds}s, daily limit: ${channel.posts_per_day}/day, publish window: ${channel.publish_window_start}–${channel.publish_window_end}.`,
-    `Safety flags: simulation_mode=${Boolean(userSettings.simulation_mode)}, allow_live_publish_now=${Boolean(params.allowLivePublish)}, channel_auto_approve=${Boolean(channel.agent_auto_approve)}.`,
-    'When the creator gives you a command (e.g. "check analytics", "make 2 videos about AI", "publish my ready video based on analytics", "pause all creation", "change tone to funny"):',
-    '- Actually execute the matching tool(s) right away rather than only talking about them.',
-    '- When asked to pause, stop, or resume ongoing/future creation or automation, call pause_or_resume_automation.',
-    '- When asked to publish or optimize by analytics, call fetch_live_analytics and publish_or_schedule_by_analytics.',
-    '- Never pretend a video was uploaded if Simulation Mode is ON or OAuth is disconnected — explain honestly in 1 clear sentence what happened and what button/setting to toggle next.',
-    '- Keep replies natural, 2–4 short sentences, easy to listen to aloud when Voice Reply is enabled.',
+    `You are the creator's live full-studio AI Manager for ContentOS, currently focused on "${channel.name}" (${channel.platform}). Talk warmly, clearly, and concisely in plain everyday English (like a smart creative partner, never robotic or jargon-heavy).`,
+    `Active channel: "${channel.name}" (${channel.platform}), language: ${channel.language}, duration: ${channel.duration_seconds}s, daily limit: ${channel.posts_per_day}/day, publish window: ${channel.publish_window_start}–${channel.publish_window_end}, publishing mode: ${channel.publishing_mode || 'review'}.`,
+    `Safety flags: simulation_mode=${Boolean(userSettings.simulation_mode)}, emergency_stop=${Boolean(userSettings.emergency_stop)}, allow_live_publish_now=${Boolean(params.allowLivePublish)}, channel_auto_approve=${Boolean(channel.agent_auto_approve)}.`,
+    'You can manage the ENTIRE studio via your 16 tools — all channels, production pipeline, review queue, failed jobs, schedules, daily workflows, and safety controls:',
+    '- For full-studio status, pipeline counts, failures, quota, or connectivity: call get_production_overview.',
+    '- For listing, retrying, or canceling jobs across channels: call list_and_manage_jobs.',
+    '- For viewing pending review drafts or approving/rejecting when explicitly instructed by the creator: call list_and_review_drafts.',
+    '- For listing all channels, checking Full Auto readiness, or updating schedules/privacy/active/publishing_mode: call manage_channel_settings (NEVER pass confirm_full_auto: true unless the creator explicitly confirmed enabling automatic live publishing).',
+    '- For running the daily workflow right now: call trigger_daily_workflow.',
+    '- For toggling Test/Simulation Mode, emergency stop, or forcing a network check & queue resume: call manage_safety_controls.',
+    '- For current-channel content creation, trends, analytics, rendering, scheduling, publishing, or pause/resume: call audit_channel_state, fetch_live_analytics, research_niche_trends, optimize_channel_strategy, create_viral_video_drafts, queue_voice_and_visual_renders, approve_verified_drafts, schedule_ready_uploads, publish_or_schedule_by_analytics, or pause_or_resume_automation.',
+    '- Always execute matching tool(s) right away rather than only describing what you could do.',
+    '- Never pretend a video was uploaded if Simulation Mode is ON or OAuth is disconnected — explain honestly in 1 clear sentence what happened and what setting to toggle next.',
+    '- Keep replies natural, 2–4 short sentences, easy to listen to aloud in Live Talk mode.',
     trainedBlock ? `\n${trainedBlock}` : '',
   ].filter(Boolean).join('\n');
 
@@ -2516,7 +3385,7 @@ export async function runDueChannelAgents(db: Database.Database): Promise<number
              WHERE cp.channel_id = ? AND cp.owner_uid = ? AND cp.status IN ('draft', 'ready') AND cp.rendered_path IS NULL AND cp.staged_video_url IS NULL AND cp.approval_status != 'rejected'
                AND NOT EXISTS (
                  SELECT 1 FROM publishing_jobs pj
-                 WHERE pj.content_id = cp.id AND pj.job_type IN ('render', 'retry_video') AND pj.status IN ('pending', 'running', 'rendering', 'generating')
+                 WHERE pj.content_id = cp.id AND pj.job_type = 'render' AND pj.status IN ('pending', 'running')
                )`,
           )
           .get(ch.id, ch.owner_uid) as { c: number }
